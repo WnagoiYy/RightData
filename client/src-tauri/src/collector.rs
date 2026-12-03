@@ -2136,7 +2136,7 @@ mod tests {
             target: "collector".into(),
             options: json!({"script": "emit({'type':'rowBatch','payload':{'rows':[{'n':1}]}})"}),
         };
-        let events = super::run_python(std::path::PathBuf::from("python3.12.exe"), manifest)
+        let events = super::run_python(test_python().into(), manifest)
             .await
             .unwrap();
         assert!(events.iter().any(
@@ -2156,7 +2156,7 @@ mod tests {
                 "script": "def main(arg1, arg2):\n    return {'result': arg1 + arg2}"
             }),
         };
-        let events = super::run_python(std::path::PathBuf::from("python3.12.exe"), manifest)
+        let events = super::run_python(test_python().into(), manifest)
             .await
             .unwrap();
         assert!(events.iter().any(|event| matches!(
@@ -2168,8 +2168,14 @@ mod tests {
 
     #[tokio::test]
     async fn executes_python_transform() {
-        let flow = json!({"nodes": [{"data": {"kind": "transform", "config": {"runtimeId": "python3.12.exe", "code": "rows=manifest['options']['inputRows']; rows[0]['n']=rows[0]['n']+1; emit({'type':'rowBatch','payload':{'rows':rows}})"}}}]});
+        let flow = json!({"nodes": [{"data": {"kind": "transform", "config": {"runtimeId": test_python(), "code": "rows=manifest['options']['inputRows']; rows[0]['n']=rows[0]['n']+1; emit({'type':'rowBatch','payload':{'rows':rows}})"}}}]});
         let rows = apply_transform(&flow, vec![json!({"n": 1})]).await.unwrap();
         assert_eq!(rows[0].get("n").and_then(Value::as_i64), Some(2));
+    }
+
+    fn test_python() -> String {
+        std::env::var("RIGHTDATA_TEST_PYTHON").unwrap_or_else(|_| {
+            if cfg!(windows) { "python".into() } else { "python3".into() }
+        })
     }
 }

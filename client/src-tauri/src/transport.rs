@@ -75,6 +75,11 @@ struct RefreshPayload<'a> {
 }
 
 impl AppState {
+    #[cfg(test)]
+    pub(crate) async fn set_test_session(&self, session: StoredSession) {
+        self.inner.lock().await.session = Some(session);
+    }
+
     pub fn new(root: PathBuf) -> Result<Self> {
         let storage = Storage::new(root)?;
         let settings_were_explicit = storage.has_settings();

@@ -344,14 +344,16 @@ func TestPermissionMenuCatalogSeparatesSystemGroups(t *testing.T) {
 	if err := json.Unmarshal(catalogEnvelope.Data, &catalog); err != nil {
 		t.Fatalf("decode permission menu catalog: %s: %v", catalogEnvelope.Data, err)
 	}
-	if len(catalog.Groups) != 6 {
-		t.Fatalf("permission menu groups = %d, want 6: %#v", len(catalog.Groups), catalog.Groups)
+	if len(catalog.Groups) != 5 {
+		t.Fatalf("permission menu groups = %d, want 5: %#v", len(catalog.Groups), catalog.Groups)
 	}
 	var configGroup *app.PermissionMenu
 	for index := range catalog.Groups {
+		if catalog.Groups[index].ID == "group:home" {
+			t.Fatal("permission menu groups still include the removed workbench")
+		}
 		if catalog.Groups[index].ID == "group:config" {
 			configGroup = &catalog.Groups[index]
-			break
 		}
 	}
 	if configGroup == nil {

@@ -2280,17 +2280,17 @@ mod tests {
                 bound_instance_id: Some("instance-a".into()),
             })
             .unwrap();
-        storage
-            .save_session(&crate::storage::StoredSession {
+        let state = AppState::new(state_root).unwrap();
+        state
+            .set_test_session(crate::storage::StoredSession {
                 instance_id: "instance-a".into(),
                 access_token: "cached-test-only".into(),
                 refresh_token: "cached-test-only".into(),
                 access_expires_at_ms: u64::MAX,
                 user: serde_json::json!({"id": "user-a"}),
-                remember: true,
+                remember: false,
             })
-            .unwrap();
-        let state = AppState::new(state_root).unwrap();
+            .await;
         let prepared = restarted
             .prepare(
                 &state,

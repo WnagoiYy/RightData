@@ -1420,9 +1420,9 @@ mod tests {
             }
         });
         let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../test/runtime")
-            .canonicalize()
-            .unwrap();
+            .join("../../test/runtime");
+        tokio::fs::create_dir_all(&runtime).await.unwrap();
+        let runtime = runtime.canonicalize().unwrap();
         let root = runtime.join(format!("network-health-{}", uuid::Uuid::new_v4()));
         tokio::fs::create_dir(&root).await.unwrap();
         let config = Config {
