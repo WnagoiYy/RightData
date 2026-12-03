@@ -35,24 +35,32 @@ func resourceQueryDefinition(datasetID string, fields []string, permissions ...s
 	}
 }
 
+func resourceFilteredQueryDefinition(datasetID string, fields []string, filters []app.Filter, permissions ...string) map[string]any {
+	definition := resourceQueryDefinition(datasetID, fields, permissions...)
+	query := definition["query"].(app.QueryRequest)
+	query.Filters = filters
+	definition["query"] = query
+	return definition
+}
+
 func TestResourceUserExecutesBoundQueryWithoutConfigRead(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
 	reader := persistedUser(t, a, "resource-reader",
-		"resources.read", "data.read", "resource.view", "resource.query", "menu.parent", "menu.child",
+		"resources.read", "data.read",
 	)
 	grantTable(t, a, reader.ID, "sales-db", "sales", []string{"read"}, []string{"id", "region", "amount"}, app.Filter{Field: "region", Op: "eq", Value: "north"})
 
-	insertResourceConfig(t, a, "north-query", "query", "North query",
+	insertResourceConfig(t, a, "all-sales-query", "query", "All sales query",
 		resourceQueryDefinition("sales-db", []string{"id", "region", "amount"}, "resource.query"))
 	insertResourceConfig(t, a, "sales-report", "report", "Sales report", app.ResourcePolicy{
-		Enabled: true, Permissions: []string{"resource.view"}, DefinitionIDs: []string{"north-query"},
+		Enabled: true, DefinitionIDs: []string{"all-sales-query"},
 	})
 	insertResourceConfig(t, a, "reports-menu", "menu", "Reports", app.MenuPolicy{
-		Enabled: true, Permissions: []string{"menu.parent"}, Order: 1,
+		Enabled: true, Order: 1,
 	})
 	insertResourceConfig(t, a, "sales-menu", "menu", "Sales", app.MenuPolicy{
-		Enabled: true, Permissions: []string{"menu.child"}, ParentID: "reports-menu", Order: 2,
+		Enabled: true, ParentID: "reports-menu", Order: 2,
 		ResourceID: "sales-report", ResourceKind: "report",
 	})
 
@@ -68,19 +76,19 @@ func TestResourceUserExecutesBoundQueryWithoutConfigRead(t *testing.T) {
 		t.Fatalf("authorized menu path was not returned: %#v", menus.Items)
 	}
 	result, err := controller.Execute(userContext(t, reader), &app.ResourceExecuteReq{
-		ID: "sales-report", DefinitionID: "north-query",
+		ID: "sales-report", DefinitionID: "all-sales-query",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Total != 1 || len(result.Rows) != 1 || result.Rows[0]["region"] != "north" {
-		t.Fatalf("resource query did not apply the reader's row policy: %#v", result)
+	if result.Total != 2 || len(result.Rows) != 2 || result.Rows[0]["region"] != "north" || result.Rows[1]["region"] != "south" {
+		t.Fatalf("resource query was restricted by a legacy row grant: %#v", result)
 	}
 	if _, exposed := result.Rows[0]["secret"]; exposed {
-		t.Fatalf("resource query exposed a column outside the reader's grant: %#v", result.Rows[0])
+		t.Fatalf("resource query returned an unrequested column: %#v", result.Rows[0])
 	}
 
-	_, err = (&app.ConfigController{App: a}).Execute(userContext(t, reader), &app.DefinitionExecuteReq{ID: "north-query"})
+	_, err = (&app.ConfigController{App: a}).Execute(userContext(t, reader), &app.DefinitionExecuteReq{ID: "all-sales-query"})
 	requireAPIError(t, err, 403, "forbidden")
 }
 
@@ -97,12 +105,12 @@ func TestResourceExecutionRejectsInaccessibleBindings(t *testing.T) {
 		id     string
 		policy app.ResourcePolicy
 	}{
-		{"unbound-resource", app.ResourcePolicy{Enabled: true, Permissions: []string{"resource.view"}, DefinitionIDs: []string{"bound-query"}}},
-		{"disabled-resource", app.ResourcePolicy{Enabled: false, Permissions: []string{"resource.view"}, DefinitionIDs: []string{"bound-query"}}},
-		{"disabled-menu-resource", app.ResourcePolicy{Enabled: true, Permissions: []string{"resource.view"}, DefinitionIDs: []string{"bound-query"}}},
-		{"disabled-ancestor-resource", app.ResourcePolicy{Enabled: true, Permissions: []string{"resource.view"}, DefinitionIDs: []string{"bound-query"}}},
-		{"permission-resource", app.ResourcePolicy{Enabled: true, Permissions: []string{"resource.restricted"}, DefinitionIDs: []string{"bound-query"}}},
-		{"visible-resource", app.ResourcePolicy{Enabled: true, Permissions: []string{"resource.view"}, DefinitionIDs: []string{"bound-query", "restricted-query"}}},
+		{"unbound-resource", app.ResourcePolicy{Enabled: true, DefinitionIDs: []string{"bound-query"}}},
+		{"disabled-resource", app.ResourcePolicy{Enabled: false, DefinitionIDs: []string{"bound-query"}}},
+		{"disabled-menu-resource", app.ResourcePolicy{Enabled: true, DefinitionIDs: []string{"bound-query"}}},
+		{"disabled-ancestor-resource", app.ResourcePolicy{Enabled: true, DefinitionIDs: []string{"bound-query"}}},
+		{"permission-resource", app.ResourcePolicy{Enabled: true, DefinitionIDs: []string{"bound-query"}}},
+		{"visible-resource", app.ResourcePolicy{Enabled: true, DefinitionIDs: []string{"bound-query", "restricted-query"}}},
 	}
 	for _, resource := range resources {
 		insertResourceConfig(t, a, resource.id, "report", resource.id, resource.policy)
@@ -119,7 +127,7 @@ func TestResourceExecutionRejectsInaccessibleBindings(t *testing.T) {
 		Enabled: true, ParentID: "disabled-parent", ResourceID: "disabled-ancestor-resource", ResourceKind: "report",
 	})
 	insertResourceConfig(t, a, "permission-menu", "menu", "Permission entry", app.MenuPolicy{
-		Enabled: true, ResourceID: "permission-resource", ResourceKind: "report",
+		Enabled: true, RoleIDs: []string{"restricted-role"}, ResourceID: "permission-resource", ResourceKind: "report",
 	})
 	insertResourceConfig(t, a, "visible-menu", "menu", "Visible entry", app.MenuPolicy{
 		Enabled: true, ResourceID: "visible-resource", ResourceKind: "report",
@@ -143,15 +151,15 @@ func TestResourceExecutionRejectsInaccessibleBindings(t *testing.T) {
 		requireAPIError(t, err, 403, "definition_forbidden")
 	})
 
-	t.Run("definition permission is missing", func(t *testing.T) {
+	t.Run("data capability is missing", func(t *testing.T) {
 		_, err := controller.Execute(userContext(t, reader), &app.ResourceExecuteReq{
 			ID: "visible-resource", DefinitionID: "restricted-query",
 		})
-		requireAPIError(t, err, 403, "definition_forbidden")
+		requireAPIError(t, err, 403, "forbidden")
 	})
 }
 
-func TestResourcePreviewRequiresConfigWriteAndPreservesDataPolicy(t *testing.T) {
+func TestResourcePreviewRequiresConfigWriteAndIgnoresLegacyGrant(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
 	ordinary := persistedUser(t, a, "ordinary-resource-user", "resources.read", "data.read", "resource.query")
@@ -161,9 +169,11 @@ func TestResourcePreviewRequiresConfigWriteAndPreservesDataPolicy(t *testing.T) 
 	insertResourceConfig(t, a, "preview-query", "query", "Preview query",
 		resourceQueryDefinition("sales-db", []string{"id", "region", "amount"}, "resource.query"))
 	insertResourceConfig(t, a, "secret-query", "query", "Secret query",
-		resourceQueryDefinition("sales-db", []string{"secret"}, "resource.query"))
+		resourceQueryDefinition("sales-db", []string{"id", "secret"}, "resource.query"))
+	insertResourceConfig(t, a, "south-query", "query", "South query",
+		resourceFilteredQueryDefinition("sales-db", []string{"id", "region", "amount"}, []app.Filter{{Field: "region", Op: "eq", Value: "south"}}, "resource.query"))
 	insertResourceConfig(t, a, "disabled-preview-report", "report", "Disabled preview report", app.ResourcePolicy{
-		Enabled: false, DefinitionIDs: []string{"preview-query", "secret-query"},
+		Enabled: false, DefinitionIDs: []string{"preview-query", "secret-query", "south-query"},
 	})
 
 	controller := &app.ResourceController{App: a}
@@ -179,9 +189,9 @@ func TestResourcePreviewRequiresConfigWriteAndPreservesDataPolicy(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	assertNorthPreviewResult(t, saved.Data)
+	assertAllSalesPreviewResult(t, &saved.Data.QueryResult)
 
-	unsavedBody := json.RawMessage(`{"enabled":false,"definitionIds":["preview-query","secret-query"],"layout":{"columns":3}}`)
+	unsavedBody := json.RawMessage(`{"enabled":false,"definitionIds":["preview-query","secret-query","south-query"],"layout":{"columns":3}}`)
 	unsaved, err := controller.Preview(userContext(t, writer), &app.ResourcePreviewReq{
 		ID: "unsaved-dashboard", Kind: "dashboard", Body: unsavedBody, DefinitionID: "preview-query",
 	})
@@ -191,7 +201,17 @@ func TestResourcePreviewRequiresConfigWriteAndPreservesDataPolicy(t *testing.T) 
 	if string(unsaved.Body) != string(unsavedBody) {
 		t.Fatalf("preview changed the unsaved layout: got %s want %s", unsaved.Body, unsavedBody)
 	}
-	assertNorthPreviewResult(t, unsaved.Data)
+	assertAllSalesPreviewResult(t, &unsaved.Data.QueryResult)
+
+	filtered, err := controller.Preview(userContext(t, writer), &app.ResourcePreviewReq{
+		Kind: "dashboard", Body: unsavedBody, DefinitionID: "south-query",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if filtered.Data == nil || filtered.Data.Total != 1 || len(filtered.Data.Rows) != 1 || filtered.Data.Rows[0]["region"] != "south" {
+		t.Fatalf("preview did not apply the query's business filter: %#v", filtered.Data)
+	}
 
 	var persisted int
 	if err = a.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM configs WHERE id=?`, "unsaved-dashboard").Scan(&persisted); err != nil {
@@ -201,19 +221,24 @@ func TestResourcePreviewRequiresConfigWriteAndPreservesDataPolicy(t *testing.T) 
 		t.Fatalf("unsaved preview persisted %d config row(s)", persisted)
 	}
 
-	_, err = controller.Preview(userContext(t, writer), &app.ResourcePreviewReq{
+	secret, err := controller.Preview(userContext(t, writer), &app.ResourcePreviewReq{
 		Kind: "dashboard", Body: unsavedBody, DefinitionID: "secret-query",
 	})
-	requireAPIError(t, err, 403, "column_forbidden")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secret.Data == nil || secret.Data.Total != 2 || len(secret.Data.Rows) != 2 || secret.Data.Rows[0]["secret"] != "north-secret" || secret.Data.Rows[1]["secret"] != "south-secret" {
+		t.Fatalf("preview was restricted by legacy column or row grants: %#v", secret.Data)
+	}
 }
 
-func assertNorthPreviewResult(t *testing.T, result *app.QueryResult) {
+func assertAllSalesPreviewResult(t *testing.T, result *app.QueryResult) {
 	t.Helper()
-	if result == nil || result.Total != 1 || len(result.Rows) != 1 || result.Rows[0]["region"] != "north" {
-		t.Fatalf("preview did not apply the writer's row policy: %#v", result)
+	if result == nil || result.Total != 2 || len(result.Rows) != 2 || result.Rows[0]["region"] != "north" || result.Rows[1]["region"] != "south" {
+		t.Fatalf("preview was restricted by the writer's legacy row grant: %#v", result)
 	}
 	if _, exposed := result.Rows[0]["secret"]; exposed {
-		t.Fatalf("preview exposed a column outside the writer's grant: %#v", result.Rows[0])
+		t.Fatalf("preview returned an unrequested column: %#v", result.Rows[0])
 	}
 }
 

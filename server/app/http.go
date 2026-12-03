@@ -71,6 +71,19 @@ type rateWindow struct {
 	count int
 }
 
+// Successful navigation and status polls do not need individual access records.
+func auditSuccessfulAccess(method, path string) bool {
+	if method != http.MethodGet && method != http.MethodHead {
+		return path != "/api/v1/client-events" && path != "/api/v1/collector/runs/log"
+	}
+	path = strings.TrimSuffix(path, "/")
+	switch path {
+	case "/api/v1/users", "/api/v1/logs", "/api/v1/query-logs", "/api/v1/client-events":
+		return true
+	}
+	return strings.HasPrefix(path, "/api/v1/users/") || strings.HasSuffix(path, "/password") || strings.HasSuffix(path, "/download")
+}
+
 func (a *App) middleware() ghttp.HandlerFunc {
 	var rateMu sync.Mutex
 	rates := map[string]rateWindow{}
@@ -93,6 +106,24 @@ func (a *App) middleware() ghttp.HandlerFunc {
 		if path != "/api" && !strings.HasPrefix(path, "/api/") {
 			r.Response.WriteStatus(404)
 			return
+		}
+		public := path == "/api/probe" || path == "/api/v1/auth/login" || path == "/api/v1/auth/refresh" || path == "/api/docs/session"
+		docs := path == "/api/api.json" || path == "/api/swagger" || strings.HasPrefix(path, "/api/swagger/")
+		if !public && !docs {
+			defer func() {
+				userID := ""
+				if u := CurrentUser(r.Context()); u != nil {
+					userID = u.ID
+				}
+				outcome := "ok"
+				if r.GetError() != nil || r.Response.Status >= 400 {
+					outcome = "failed"
+				}
+				if outcome == "ok" && !auditSuccessfulAccess(r.Method, path) {
+					return
+				}
+				a.Audit(r.Context(), userID, "access", r.Method, path, outcome, time.Since(started))
+			}()
 		}
 		select {
 		case requestSlots <- struct{}{}:
@@ -138,8 +169,6 @@ func (a *App) middleware() ghttp.HandlerFunc {
 				return
 			}
 		}
-		public := path == "/api/probe" || path == "/api/v1/auth/login" || path == "/api/v1/auth/refresh" || path == "/api/docs/session"
-		docs := path == "/api/api.json" || path == "/api/swagger" || strings.HasPrefix(path, "/api/swagger/")
 		if !public {
 			var ctx context.Context
 			var err error
@@ -174,17 +203,7 @@ func (a *App) middleware() ghttp.HandlerFunc {
 			return
 		}
 		r.Middleware.Next()
-		if !public && !docs {
-			userID := ""
-			if u := CurrentUser(r.Context()); u != nil {
-				userID = u.ID
-			}
-			outcome := "ok"
-			if r.GetError() != nil || r.Response.Status >= 400 {
-				outcome = "failed"
-			}
-			a.Audit(r.Context(), userID, "access", r.Method, path, outcome, time.Since(started))
-		}
+
 	}
 }
 
@@ -226,7 +245,7 @@ func NewServer(a *App) *ghttp.Server {
 	})
 	s.Group("/", func(group *ghttp.RouterGroup) {
 		group.Middleware(responseMiddleware)
-		group.Bind(&SystemController{App: a}, &AuthController{App: a}, &ConfigController{App: a}, &DataController{App: a}, &FilesController{App: a}, &JobsController{App: a}, &ResourceController{App: a}, &ScreensController{App: a}, &UpdatesController{App: a})
+		group.Bind(&SystemController{App: a}, &AuthController{App: a}, &ConfigController{App: a}, &OnlineLinkController{App: a}, &DataController{App: a}, &FilesController{App: a}, &JobsController{App: a}, &ResourceController{App: a}, &ScreensController{App: a}, &UpdatesController{App: a}, &CollectorController{App: a})
 	})
 	return s
 }
@@ -239,14 +258,18 @@ type ProbeRes struct {
 	Service    string `json:"service"`
 	InstanceID string `json:"instanceId"`
 	APIVersion string `json:"apiVersion"`
+	Version    string `json:"version,omitempty"`
 	Ready      bool   `json:"ready"`
 }
+
+// ReleaseVersion is set by the package builders.
+var ReleaseVersion string
 
 func (c *SystemController) Probe(ctx context.Context, r *ProbeReq) (*ProbeRes, error) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	err := c.App.DB.PingContext(ctx)
-	return &ProbeRes{"RightData", c.App.InstanceID, "1", err == nil}, nil
+	return &ProbeRes{Service: "RightData", InstanceID: c.App.InstanceID, APIVersion: "1", Version: ReleaseVersion, Ready: err == nil}, nil
 }
 
 type HealthReq struct {

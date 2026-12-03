@@ -336,7 +336,8 @@ fn service_start_error(error: u32) -> TransportError {
 }
 
 #[cfg(target_os = "macos")]
-static MACOS_LAYOUT: std::sync::OnceLock<crate::launch_agent::AgentLayout> = std::sync::OnceLock::new();
+static MACOS_LAYOUT: std::sync::OnceLock<crate::launch_agent::AgentLayout> =
+    std::sync::OnceLock::new();
 
 #[cfg(target_os = "macos")]
 pub fn initialize_macos(resource_dir: &std::path::Path) -> Result<()> {
@@ -344,8 +345,11 @@ pub fn initialize_macos(resource_dir: &std::path::Path) -> Result<()> {
     let mut source = resource_dir.join("rightdata-network-service");
     #[cfg(debug_assertions)]
     if !source.is_file() {
-        source = std::env::current_exe().map_err(macos_service_error)?.parent()
-            .ok_or_else(service_unavailable)?.join("rightdata-network-service");
+        source = std::env::current_exe()
+            .map_err(macos_service_error)?
+            .parent()
+            .ok_or_else(service_unavailable)?
+            .join("rightdata-network-service");
     }
     let auto_start = match std::fs::read(layout.root.join("startup.json")) {
         Ok(bytes) => {
@@ -354,19 +358,28 @@ pub fn initialize_macos(resource_dir: &std::path::Path) -> Result<()> {
             if document.get("version").and_then(Value::as_u64) != Some(1) {
                 return Err(TransportError::storage("网络服务启动偏好版本不兼容"));
             }
-            document.get("autoStart").and_then(Value::as_bool)
+            document
+                .get("autoStart")
+                .and_then(Value::as_bool)
                 .ok_or_else(|| TransportError::storage("网络服务启动偏好无效"))?
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(macos_service_error(error)),
     };
-    crate::launch_agent::install_helper(&layout, &source, auto_start).map_err(macos_service_error)?;
-    MACOS_LAYOUT.set(layout).map_err(|_| TransportError::storage("网络服务已经初始化"))
+    crate::launch_agent::install_helper(&layout, &source, auto_start)
+        .map_err(macos_service_error)?;
+    MACOS_LAYOUT
+        .set(layout)
+        .map_err(|_| TransportError::storage("网络服务已经初始化"))
 }
 
 #[cfg(target_os = "macos")]
 fn macos_service_error(error: std::io::Error) -> TransportError {
-    TransportError::new(ErrorKind::Network, "network_service_start_failed", format!("无法启动本机网络服务：{error}"))
+    TransportError::new(
+        ErrorKind::Network,
+        "network_service_start_failed",
+        format!("无法启动本机网络服务：{error}"),
+    )
 }
 
 #[cfg(target_os = "macos")]
@@ -381,25 +394,38 @@ async fn exchange(request: &[u8], op: &str) -> Result<Vec<u8>> {
     if let Some(path) = std::env::var_os("RIGHTDATA_NETWORK_SOCKET") {
         socket_path = std::path::PathBuf::from(path);
         if !socket_path.is_absolute() {
-            return Err(TransportError::validation("invalid_network_socket", "测试套接字必须是绝对路径"));
+            return Err(TransportError::validation(
+                "invalid_network_socket",
+                "测试套接字必须是绝对路径",
+            ));
         }
         custom_socket = true;
     }
     let mut socket = match UnixStream::connect(&socket_path).await {
         Ok(stream) => stream,
-        Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused)
-            && should_start_installed_service(op, custom_socket) => {
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+            ) && should_start_installed_service(op, custom_socket) =>
+        {
             let _start_guard = START_LOCK.lock().await;
             if let Ok(stream) = UnixStream::connect(&socket_path).await {
                 stream
             } else {
                 let layout = layout.clone();
                 tokio::task::spawn_blocking(move || crate::launch_agent::start(&layout))
-                    .await.map_err(|_| service_unavailable())?.map_err(macos_service_error)?;
+                    .await
+                    .map_err(|_| service_unavailable())?
+                    .map_err(macos_service_error)?;
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(8);
                 loop {
-                    if let Ok(stream) = UnixStream::connect(&socket_path).await { break stream; }
-                    if tokio::time::Instant::now() >= deadline { return Err(service_unavailable()); }
+                    if let Ok(stream) = UnixStream::connect(&socket_path).await {
+                        break stream;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(service_unavailable());
+                    }
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
             }
@@ -407,17 +433,34 @@ async fn exchange(request: &[u8], op: &str) -> Result<Vec<u8>> {
         Err(_) => return Err(service_unavailable()),
     };
     if socket.peer_cred().map_err(|_| service_unavailable())?.uid() != unsafe { libc::geteuid() } {
-        return Err(TransportError::new(ErrorKind::Network, "network_service_owner_mismatch", "本机网络服务不属于当前用户"));
+        return Err(TransportError::new(
+            ErrorKind::Network,
+            "network_service_owner_mismatch",
+            "本机网络服务不属于当前用户",
+        ));
     }
-    socket.write_u32(request.len() as u32).await.map_err(|_| service_unavailable())?;
-    socket.write_all(request).await.map_err(|_| service_unavailable())?;
+    socket
+        .write_u32(request.len() as u32)
+        .await
+        .map_err(|_| service_unavailable())?;
+    socket
+        .write_all(request)
+        .await
+        .map_err(|_| service_unavailable())?;
     socket.flush().await.map_err(|_| service_unavailable())?;
     let length = socket.read_u32().await.map_err(|_| service_unavailable())? as usize;
     if length == 0 || length > MAX_FRAME_SIZE {
-        return Err(TransportError::new(ErrorKind::Network, "service_response_too_large", "本机网络服务响应大小无效"));
+        return Err(TransportError::new(
+            ErrorKind::Network,
+            "service_response_too_large",
+            "本机网络服务响应大小无效",
+        ));
     }
     let mut response = vec![0; length];
-    socket.read_exact(&mut response).await.map_err(|_| service_unavailable())?;
+    socket
+        .read_exact(&mut response)
+        .await
+        .map_err(|_| service_unavailable())?;
     Ok(response)
 }
 

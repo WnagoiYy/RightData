@@ -110,7 +110,7 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 
 	var existingFingerprint string
 	var receipt ClientEventReceipt
-	err = tx.QueryRowContext(ctx, `SELECT fingerprint,received_at,applied FROM client_events WHERE actor_id=? AND event_id=?`, user.ID, input.EventID).
+	err = tx.QueryRowContext(ctx, `SELECT fingerprint,received_at,applied FROM rdlog.main.client_events WHERE actor_id=? AND event_id=?`, user.ID, input.EventID).
 		Scan(&existingFingerprint, &receipt.ReceivedAt, &receipt.Applied)
 	if err == nil {
 		if existingFingerprint != fingerprint {
@@ -141,7 +141,7 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 		}
 		var latestEventID string
 		var latestOccurredRaw string
-		err = tx.QueryRowContext(ctx, `SELECT event_id,occurred_at FROM client_event_latest WHERE actor_id=? AND target_id=? AND stage=?`, user.ID, input.TargetID, input.Action).
+		err = tx.QueryRowContext(ctx, `SELECT event_id,occurred_at FROM rdlog.main.client_event_latest WHERE actor_id=? AND target_id=? AND stage=?`, user.ID, input.TargetID, input.Action).
 			Scan(&latestEventID, &latestOccurredRaw)
 		if err == nil {
 			latestOccurredAt, parseErr := time.Parse(time.RFC3339Nano, latestOccurredRaw)
@@ -155,21 +155,27 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 	}
 
 	receivedAt := time.Now().UTC().Truncate(time.Microsecond)
+	actorName := user.Username
+	if actorName == "" {
+		if err = tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT username FROM users WHERE id=?),'')`, user.ID).Scan(&actorName); err != nil {
+			return ClientEventReceipt{}, err
+		}
+	}
 	auditID := NewID()
-	_, err = tx.ExecContext(ctx, `INSERT INTO client_events(actor_id,event_id,fingerprint,instance_id,category,action,target_id,outcome,occurred_at,received_at,applied,audit_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-		user.ID, input.EventID, fingerprint, input.InstanceID, input.Category, input.Action, input.TargetID, input.Outcome, occurredAt.Format(time.RFC3339Nano), receivedAt, applied, auditID)
+	_, err = tx.ExecContext(ctx, `INSERT INTO rdlog.main.client_events(actor_id,event_id,fingerprint,instance_id,category,action,target_id,outcome,occurred_at,received_at,applied,audit_id,actor_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		user.ID, input.EventID, fingerprint, input.InstanceID, input.Category, input.Action, input.TargetID, input.Outcome, occurredAt.Format(time.RFC3339Nano), receivedAt, applied, auditID, actorName)
 	if err != nil {
 		return ClientEventReceipt{}, err
 	}
 	if input.Category == "client_export" && applied {
-		_, err = tx.ExecContext(ctx, `INSERT INTO client_event_latest(actor_id,target_id,stage,event_id,occurred_at) VALUES(?,?,?,?,?) ON CONFLICT(actor_id,target_id,stage) DO UPDATE SET event_id=excluded.event_id,occurred_at=excluded.occurred_at`,
+		_, err = tx.ExecContext(ctx, `INSERT INTO rdlog.main.client_event_latest(actor_id,target_id,stage,event_id,occurred_at) VALUES(?,?,?,?,?) ON CONFLICT(actor_id,target_id,stage) DO UPDATE SET event_id=excluded.event_id,occurred_at=excluded.occurred_at`,
 			user.ID, input.TargetID, input.Action, input.EventID, occurredAt.Format(time.RFC3339Nano))
 		if err != nil {
 			return ClientEventReceipt{}, err
 		}
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO audit(id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id) VALUES(?,?,?,?,?,?,?,?,?)`,
-		auditID, receivedAt, user.ID, input.Category, input.Action, input.TargetID, input.Outcome, 0, RequestID(ctx))
+	_, err = tx.ExecContext(ctx, `INSERT INTO rdlog.main.audit(id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id,actor_name) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		auditID, receivedAt, user.ID, input.Category, input.Action, input.TargetID, input.Outcome, 0, RequestID(ctx), actorName)
 	if err != nil {
 		return ClientEventReceipt{}, err
 	}
@@ -183,7 +189,7 @@ func (a *App) ClientReportForJob(ctx context.Context, actorID, jobID string) (*C
 	report := &ClientReport{Stage: "file_generation", Outcome: "unknown"}
 	var occurredRaw string
 	var receivedAt time.Time
-	err := a.DB.QueryRowContext(ctx, `SELECT e.event_id,e.outcome,e.occurred_at,e.received_at FROM client_event_latest l JOIN client_events e ON e.actor_id=l.actor_id AND e.event_id=l.event_id WHERE l.actor_id=? AND l.target_id=? AND l.stage='file_generation'`, actorID, jobID).
+	err := a.DB.QueryRowContext(ctx, `SELECT e.event_id,e.outcome,e.occurred_at,e.received_at FROM rdlog.main.client_event_latest l JOIN rdlog.main.client_events e ON e.actor_id=l.actor_id AND e.event_id=l.event_id WHERE l.actor_id=? AND l.target_id=? AND l.stage='file_generation'`, actorID, jobID).
 		Scan(&report.EventID, &report.Outcome, &occurredRaw, &receivedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return report, nil

@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -40,8 +40,11 @@ const PEER_BACKOFF_BASE_MS: u64 = 250;
 const PEER_BACKOFF_MAX_MS: u64 = 8_000;
 const PEER_EWMA_NEW_SAMPLE_WEIGHT: f64 = 0.25;
 const STARTUP_PREFERENCE_VERSION: u8 = 1;
-const HEALTH_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(20);
+const DISCOVERY_RENEWAL_INTERVAL: Duration = Duration::from_secs(30);
+const MAINTENANCE_RETRY_INTERVAL: Duration = Duration::from_secs(20);
 const ON_DEMAND_HEALTH_MAX_AGE: Duration = Duration::from_secs(25);
+const DIRECT_PROBE_GRACE: Duration = Duration::from_secs(60);
+const FAILED_PROBE_RETRY: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -87,6 +90,8 @@ pub struct Config {
     pub bound_instance_id: Option<String>,
     pub allow_public_relay: bool,
     pub enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    published_addresses: Option<String>,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -96,6 +101,7 @@ impl Default for Config {
             bound_instance_id: None,
             allow_public_relay: false,
             enabled: true,
+            published_addresses: None,
         }
     }
 }
@@ -174,10 +180,13 @@ struct Health {
     error: Option<String>,
     checked: Option<Instant>,
     direct_successes: u8,
+    direct_validated: Option<Instant>,
+    instance_id: Option<String>,
 }
 
 fn record_direct_probe_success(health: &mut Health) {
     health.checked = Some(Instant::now());
+    health.direct_validated = health.checked;
     health.reachable = true;
     health.error = None;
     if health.ready && health.mode == "peer" && health.direct_successes == 0 {
@@ -194,6 +203,8 @@ fn record_direct_probe_failure(health: &mut Health, reachable: bool, error: Stri
     health.checked = Some(Instant::now());
     health.reachable = reachable;
     health.direct_successes = 0;
+    health.direct_validated = None;
+    health.instance_id = None;
     if health.ready && health.mode == "peer" {
         health.error = None;
         return;
@@ -202,6 +213,22 @@ fn record_direct_probe_failure(health: &mut Health, reachable: bool, error: Stri
     health.mode = "disconnected".into();
     health.peer_id = None;
     health.error = Some(error);
+}
+
+fn record_transient_probe_failure(health: &mut Health, reachable: bool, error: String) {
+    // A recently verified route remains usable during a transient probe failure.
+    // This never extends identity verification indefinitely or replays a request.
+    if health.ready
+        && health.mode == "direct"
+        && health
+            .direct_validated
+            .is_some_and(|at| at.elapsed() <= DIRECT_PROBE_GRACE)
+    {
+        health.checked = Some(Instant::now());
+        health.error = Some(error);
+        return;
+    }
+    record_direct_probe_failure(health, reachable, error);
 }
 
 pub trait TunnelIo: AsyncRead + AsyncWrite + Unpin + Send {}
@@ -407,6 +434,7 @@ pub struct Network {
     pub key: SecretKey,
     pub client: reqwest::Client,
     health: RwLock<Health>,
+    probe_lock: Mutex<()>,
     proxy_address: RwLock<Option<SocketAddr>>,
     proxy_token: String,
     transition: RwLock<()>,
@@ -417,6 +445,10 @@ pub struct Network {
     peer_connection_limits: Mutex<HashMap<String, Weak<Semaphore>>>,
     peer_selector: Mutex<PeerSelector>,
     logs: Mutex<VecDeque<Value>>,
+    logs_dirty: AtomicBool,
+    config_changes: watch::Sender<()>,
+    log_changes: watch::Sender<()>,
+    log_flush_lock: Mutex<()>,
     auto_start: RwLock<bool>,
     startup_preference: RwLock<Option<bool>>,
 }
@@ -427,12 +459,26 @@ impl Network {
         #[cfg(unix)]
         crate::launch_agent::ensure_private_dir(&root)?;
         let config_file = root.join("network.json");
-        let mut config: Config = match tokio::fs::read(&config_file).await {
-            Ok(bytes) => serde_json::from_slice(&bytes).context("网络服务配置损坏")?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Config::default(),
+        let stored_config = match tokio::fs::read(&config_file).await {
+            Ok(bytes) => Some(bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
         };
+        let mut config: Config = match &stored_config {
+            Some(bytes) => crate::connection_address::decode_document(bytes).context("网络服务配置损坏")?,
+            None => Config::default(),
+        };
+        crate::build_defaults::apply_published_addresses(
+            &mut config.published_addresses,
+            &mut config.server_url,
+            &mut config.discovery_url,
+            &mut config.bound_instance_id,
+        );
         config.validate()?;
+        let encoded_config = crate::connection_address::encode_document(&config)?;
+        if stored_config.as_deref() != Some(encoded_config.as_slice()) {
+            write_atomic(&config_file, &encoded_config).await?;
+        }
         let key_path = root.join("device.key");
         let key = match tokio::fs::read(&key_path).await {
             Ok(bytes) => SecretKey::from_bytes(
@@ -463,12 +509,25 @@ impl Network {
             )?);
         }
         let client = client_builder.build()?;
-        let existing_logs = tokio::fs::read_to_string(root.join("network.jsonl"))
+        let log_path = root.join("network.jsonl");
+        let log_file_size = tokio::fs::metadata(&log_path)
             .await
-            .unwrap_or_default()
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let existing_logs = if log_file_size <= 8 * 1024 * 1024 {
+            tokio::fs::read_to_string(log_path)
+                .await
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut existing_logs = existing_logs
             .lines()
+            .rev()
+            .take(LOG_LIMIT)
             .filter_map(|line| serde_json::from_str(line).ok())
-            .collect::<VecDeque<Value>>();
+            .collect::<Vec<Value>>();
+        existing_logs.reverse();
         let startup_preference = read_startup_preference(&root).await?;
         #[cfg(windows)]
         let auto_start = crate::windows_service::query_auto_start().unwrap_or(false);
@@ -476,6 +535,7 @@ impl Network {
         let auto_start = startup_preference.unwrap_or(false);
         #[cfg(not(any(windows, target_os = "macos")))]
         let auto_start = false;
+        let (log_changes, mut changed) = watch::channel(());
         let network = Arc::new(Self {
             root,
             config: RwLock::new(config),
@@ -483,6 +543,7 @@ impl Network {
             key,
             client,
             health: RwLock::new(Health::default()),
+            probe_lock: Mutex::new(()),
             proxy_address: RwLock::new(None),
             proxy_token: STANDARD.encode(token),
             transition: RwLock::new(()),
@@ -492,11 +553,25 @@ impl Network {
             peer_stream_limits: Mutex::new(HashMap::new()),
             peer_connection_limits: Mutex::new(HashMap::new()),
             peer_selector: Mutex::new(PeerSelector::default()),
-            logs: Mutex::new(existing_logs),
+            logs: Mutex::new(existing_logs.into()),
+            logs_dirty: AtomicBool::new(false),
+            config_changes: watch::channel(()).0,
+            log_changes,
+            log_flush_lock: Mutex::new(()),
             auto_start: RwLock::new(auto_start),
             startup_preference: RwLock::new(startup_preference),
         });
         network.rebind().await?;
+        let logger = Arc::downgrade(&network);
+        tokio::spawn(async move {
+            while changed.changed().await.is_ok() {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                let Some(service) = logger.upgrade() else {
+                    break;
+                };
+                service.flush_logs().await;
+            }
+        });
         Ok(network)
     }
 
@@ -535,6 +610,7 @@ impl Network {
     pub async fn configure(self: &Arc<Self>, mut config: Config) -> Result<Value> {
         config.validate()?;
         let _guard = self.transition.write().await;
+        config.published_addresses = self.config.read().await.published_addresses.clone();
         self.apply_config(config).await?;
         Ok(self.status().await)
     }
@@ -549,10 +625,11 @@ impl Network {
         };
         write_atomic(
             &self.root.join("network.json"),
-            &serde_json::to_vec_pretty(&config)?,
+            &crate::connection_address::encode_document(&config)?,
         )
         .await?;
         *self.config.write().await = config;
+        self.config_changes.send_replace(());
         *self.health.write().await = Health::default();
         *self.peer_selector.lock().await = PeerSelector::default();
         if changed {
@@ -578,7 +655,11 @@ impl Network {
         {
             let _guard = self.transition.write().await;
             crate::launch_agent::set_auto_start(&self.root, enabled)?;
-            write_atomic(&self.root.join("startup.json"), &startup_preference_bytes(enabled)?).await?;
+            write_atomic(
+                &self.root.join("startup.json"),
+                &startup_preference_bytes(enabled)?,
+            )
+            .await?;
             *self.startup_preference.write().await = Some(enabled);
             *self.auto_start.write().await = enabled;
             Ok(self.status().await)
@@ -624,39 +705,63 @@ impl Network {
         Ok(())
     }
     pub async fn refresh_health(&self) -> Result<String> {
+        let started = Instant::now();
+        let _probe = self.probe_lock.lock().await;
+        {
+            let health = self.health.read().await;
+            if health.checked.is_some_and(|at| at >= started) {
+                if health.error.is_none() {
+                    if let Some(instance) = &health.instance_id {
+                        return Ok(instance.clone());
+                    }
+                }
+                bail!("{}", health.error.as_deref().unwrap_or("服务探测未成功"));
+            }
+        }
         let config = self.config.read().await.clone();
         ensure!(config.enabled, "本机网络服务已暂停");
-        let response = self
-            .client
-            .get(format!("{}/api/probe", config.server_url))
-            .send()
-            .await;
-        let mut response = match response {
-            Ok(value) => value,
-            Err(error) => {
-                let mut health = self.health.write().await;
-                record_direct_probe_failure(&mut health, false, "内网服务暂不可达".into());
-                return Err(error.into());
-            }
-        };
-        let status = response.status();
-        ensure!(
-            response
-                .content_length()
-                .is_none_or(|length| length <= 65536),
-            "服务探测响应超限"
-        );
-        let mut body = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
-            ensure!(body.len() + chunk.len() <= 65536, "服务探测响应超限");
-            body.extend_from_slice(&chunk);
-        }
-        let checked = (|| -> Result<String> {
+        let mut transient = false;
+        let mut reachable = false;
+        let checked: Result<String> = async {
+            let mut response = self
+                .client
+                .get(format!("{}/api/probe", config.server_url))
+                .send()
+                .await
+                .map_err(|error| {
+                    transient = true;
+                    anyhow::anyhow!(if error.is_timeout() {
+                        "服务探测超时"
+                    } else if error.is_connect() {
+                        "服务探测连接失败"
+                    } else {
+                        "服务探测请求失败"
+                    })
+                })?;
+            reachable = true;
+            let status = response.status();
+            transient = status.is_server_error() || matches!(status.as_u16(), 408 | 429);
+            ensure!(status.is_success(), "服务探测返回 HTTP {}", status.as_u16());
             ensure!(
-                status.is_success() && body.len() <= 65536,
-                "服务探测响应无效"
+                response
+                    .content_length()
+                    .is_none_or(|length| length <= 65536),
+                "服务探测响应超限"
             );
-            let envelope: Value = serde_json::from_slice(&body)?;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.map_err(|error| {
+                transient = true;
+                anyhow::anyhow!(if error.is_timeout() {
+                    "服务探测读取超时"
+                } else {
+                    "服务探测读取中断"
+                })
+            })? {
+                ensure!(body.len() + chunk.len() <= 65536, "服务探测响应超限");
+                body.extend_from_slice(&chunk);
+            }
+            let envelope: Value =
+                serde_json::from_slice(&body).context("服务探测响应不是有效 JSON")?;
             let value = envelope
                 .get("data")
                 .filter(|_| envelope.get("code").and_then(Value::as_str) == Some("ok"))
@@ -682,11 +787,36 @@ impl Network {
                 ensure!(expected == instance, "服务实例不匹配");
             }
             Ok(instance.into())
-        })();
-        let mut health = self.health.write().await;
-        match &checked {
-            Ok(_) => record_direct_probe_success(&mut health),
-            Err(error) => record_direct_probe_failure(&mut health, true, error.to_string()),
+        }
+        .await;
+        {
+            let current_config = self.config.read().await;
+            ensure!(*current_config == config, "网络设置已变更，请重试请求");
+            let mut health = self.health.write().await;
+            match &checked {
+                Ok(instance) => {
+                    record_direct_probe_success(&mut health);
+                    health.instance_id = Some(instance.clone());
+                }
+                Err(error) if transient => {
+                    record_transient_probe_failure(&mut health, reachable, error.to_string())
+                }
+                Err(error) => {
+                    record_direct_probe_failure(&mut health, reachable, error.to_string())
+                }
+            }
+        }
+        if let Err(error) = &checked {
+            self.log(
+                "probe",
+                &error.to_string(),
+                "failed",
+                started.elapsed(),
+                None,
+                0,
+                0,
+            )
+            .await;
         }
         checked
     }
@@ -720,8 +850,31 @@ impl Network {
                 return Ok((Box::new(stream), "direct".into(), None));
             }
             let mut current = self.health.write().await;
-            current.ready = false;
-            current.reachable = false;
+            record_direct_probe_failure(
+                &mut current,
+                false,
+                if connected.is_err() {
+                    "直连连接超时"
+                } else {
+                    "直连连接失败"
+                }
+                .into(),
+            );
+            drop(current);
+            self.log(
+                "connect",
+                if connected.is_err() {
+                    "直连连接超时"
+                } else {
+                    "直连连接失败"
+                },
+                "failed",
+                Duration::from_secs(0),
+                None,
+                0,
+                0,
+            )
+            .await;
         } else if health.reachable && !health.ready {
             bail!(
                 "{}",
@@ -985,6 +1138,19 @@ impl Network {
         while logs.len() > LOG_LIMIT {
             logs.pop_front();
         }
+        self.mark_logs_dirty();
+    }
+    fn mark_logs_dirty(&self) {
+        if !self.logs_dirty.swap(true, Ordering::AcqRel) {
+            self.log_changes.send_replace(());
+        }
+    }
+    async fn flush_logs(&self) {
+        let _flush = self.log_flush_lock.lock().await;
+        if !self.logs_dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let logs = self.logs.lock().await;
         let mut bytes = Vec::new();
         for item in logs.iter() {
             if let Ok(mut line) = serde_json::to_vec(item) {
@@ -992,7 +1158,13 @@ impl Network {
                 bytes.push(b'\n');
             }
         }
-        let _ = write_atomic(&self.root.join("network.jsonl"), &bytes).await;
+        drop(logs);
+        if write_atomic(&self.root.join("network.jsonl"), &bytes)
+            .await
+            .is_err()
+        {
+            self.mark_logs_dirty();
+        }
     }
     pub async fn logs(&self, limit: usize, offset: usize) -> Value {
         json!({"items":self.logs.lock().await.iter().rev().skip(offset).take(limit.min(100)).cloned().collect::<Vec<_>>()})
@@ -1007,6 +1179,7 @@ impl Network {
         if let Some(endpoint) = self.endpoint.write().await.take() {
             endpoint.close().await;
         }
+        self.flush_logs().await;
     }
 }
 
@@ -1072,75 +1245,244 @@ pub async fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub async fn maintain(service: Arc<Network>) {
-    let mut interval = tokio::time::interval(HEALTH_MAINTENANCE_INTERVAL);
+    let mut changes = service.config_changes.subscribe();
     loop {
-        interval.tick().await;
-        // Keep configuration stable while maintaining health, but allow proxy
-        // connections to use the last known route during the network probe.
-        let _guard = service.transition.read().await;
-        let mut config = service.config.read().await.clone();
-        if !config.enabled {
-            continue;
-        }
-        match service.refresh_health().await {
-            Ok(instance) => {
-                // Bind automatically only to the directly reached local service.
-                if config.bound_instance_id.is_none() {
-                    config.bound_instance_id = Some(instance);
-                    *service.config.write().await = config.clone();
-                    let _ = write_atomic(
-                        &service.root.join("network.json"),
-                        &serde_json::to_vec_pretty(&config).unwrap_or_default(),
-                    )
-                    .await;
-                }
-                if discovery::register(&service, &config).await.is_ok()
-                    && config.discovery_url.is_some()
-                {
-                    #[cfg(windows)]
-                    {
-                        let preference = *service.startup_preference.read().await;
-                        let actual = *service.auto_start.read().await;
-                        if should_default_enable_autostart(preference, actual)
-                            && crate::windows_service::set_auto_start(true).is_ok()
-                        {
-                            *service.auto_start.write().await = true;
-                        }
-                    }
-                    #[cfg(target_os = "macos")]
-                    {
-                        let preference = *service.startup_preference.read().await;
-                        let actual = *service.auto_start.read().await;
-                        if should_default_enable_autostart(preference, actual)
-                            && crate::launch_agent::set_auto_start(&service.root, true).is_ok()
-                            && write_atomic(&service.root.join("startup.json"), &startup_preference_bytes(true).unwrap_or_default()).await.is_ok()
-                        {
-                            *service.startup_preference.write().await = Some(true);
-                            *service.auto_start.write().await = true;
-                        }
-                    }
-                }
+        let (started, delay) = {
+            let _guard = service.transition.read().await;
+            changes.borrow_and_update();
+            (tokio::time::Instant::now(), maintain_node(&service).await)
+        };
+        if let Some(delay) = delay {
+            tokio::select! {
+                _ = tokio::time::sleep_until(started + delay) => {},
+                _ = changes.changed() => {},
             }
-            Err(_) => {
-                let _ = discovery::unregister(&service, &config).await;
-            }
+        } else {
+            let _ = changes.changed().await;
         }
     }
 }
 
+// The maintenance worker holds the transition read lock throughout this check.
+async fn maintain_node(service: &Network) -> Option<Duration> {
+    let mut config = service.config.read().await.clone();
+    if !config.enabled {
+        return None;
+    }
+
+    // Reuse a recent direct identity check from a request or config change.
+    let recent = {
+        let health = service.health.read().await;
+        if health.ready
+            && health.mode == "direct"
+            && health.error.is_none()
+            && health.direct_validated.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
+        {
+            health.instance_id.clone()
+        } else {
+            None
+        }
+    };
+    let instance = match recent {
+        Some(instance) => instance,
+        None => match service.refresh_health().await {
+            Ok(instance) => instance,
+            Err(_) => {
+                let _ = discovery::unregister(service, &config).await;
+                return (config.discovery_url.is_some() || config.bound_instance_id.is_none())
+                    .then_some(MAINTENANCE_RETRY_INTERVAL);
+            }
+        },
+    };
+    // Bind automatically only to the directly reached local service.
+    if config.bound_instance_id.is_none() {
+        config.bound_instance_id = Some(instance);
+        *service.config.write().await = config.clone();
+        let _ = write_atomic(
+            &service.root.join("network.json"),
+            &crate::connection_address::encode_document(&config).unwrap_or_default(),
+        )
+        .await;
+    }
+    config.discovery_url.as_ref()?;
+    if discovery::register(service, &config).await.is_err() {
+        return Some(MAINTENANCE_RETRY_INTERVAL);
+    }
+    #[cfg(windows)]
+    {
+        let preference = *service.startup_preference.read().await;
+        let actual = *service.auto_start.read().await;
+        if should_default_enable_autostart(preference, actual)
+            && crate::windows_service::set_auto_start(true).is_ok()
+        {
+            *service.auto_start.write().await = true;
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let preference = *service.startup_preference.read().await;
+        let actual = *service.auto_start.read().await;
+        if should_default_enable_autostart(preference, actual)
+            && crate::launch_agent::set_auto_start(&service.root, true).is_ok()
+            && write_atomic(
+                &service.root.join("startup.json"),
+                &startup_preference_bytes(true).unwrap_or_default(),
+            )
+            .await
+            .is_ok()
+        {
+            *service.startup_preference.write().await = Some(true);
+            *service.auto_start.write().await = true;
+        }
+    }
+    Some(DISCOVERY_RENEWAL_INTERVAL)
+}
+
 fn should_refresh_health_on_demand(health: &Health) -> bool {
+    if health.error.is_some() || !health.ready {
+        return health
+            .checked
+            .is_none_or(|at| at.elapsed() >= FAILED_PROBE_RETRY);
+    }
     match (health.ready, health.checked) {
         (_, None) => true,
         (true, Some(checked)) => checked.elapsed() > ON_DEMAND_HEALTH_MAX_AGE,
-        // Maintenance owns recovery after a completed failure so foreground
-        // requests return the known route error without another network wait.
-        (false, Some(_)) => false,
+        (false, Some(checked)) => checked.elapsed() >= FAILED_PROBE_RETRY,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn log_worker_retries_a_failed_batch_without_another_event() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/runtime")
+            .join(format!("network-log-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let config = Config { enabled: false, ..Config::default() };
+        write_atomic(&root.join("network.json"), &serde_json::to_vec(&config).unwrap()).await.unwrap();
+        let service = Network::open(root.clone()).await.unwrap();
+        let path = root.join("network.jsonl");
+        // Block the atomic replacement for the first batch.
+        tokio::fs::create_dir(&path).await.unwrap();
+        service.log("test", "first", "ok", Duration::ZERO, None, 0, 0).await;
+        service.log("test", "second", "ok", Duration::ZERO, None, 0, 0).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        tokio::fs::remove_dir(&path).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Ok(batch) = tokio::fs::read_to_string(&path).await {
+                    assert_eq!(batch.lines().count(), 2);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }).await.unwrap();
+        service.shutdown().await;
+        drop(service);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_probe_does_not_block_or_replay_a_business_write() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let observed_writes = writes.clone();
+        let server = tokio::spawn(async move {
+            for index in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    let count = stream.read(&mut buffer).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&buffer[..count]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let (status, body) = if index == 0 {
+                    assert!(request.starts_with("GET /api/probe "));
+                    (
+                        "200 OK",
+                        r#"{"service":"RightData","ready":true,"instanceId":"health-test"}"#,
+                    )
+                } else if index == 1 {
+                    assert!(request.starts_with("GET /api/probe "));
+                    ("503 Service Unavailable", "")
+                } else {
+                    assert!(request.starts_with("PUT /api/v1/configs/test "));
+                    observed_writes.fetch_add(1, Ordering::Relaxed);
+                    ("200 OK", r#"{"code":"ok"}"#)
+                };
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        let runtime = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/runtime")
+            .canonicalize()
+            .unwrap();
+        let root = runtime.join(format!("network-health-{}", uuid::Uuid::new_v4()));
+        tokio::fs::create_dir(&root).await.unwrap();
+        let config = Config {
+            server_url: format!("http://{address}"),
+            discovery_url: None,
+            bound_instance_id: Some("health-test".into()),
+            allow_public_relay: false,
+            enabled: true,
+            published_addresses: None,
+        };
+        write_atomic(
+            &root.join("network.json"),
+            &serde_json::to_vec(&config).unwrap(),
+        )
+        .await
+        .unwrap();
+        let service = Network::open(root.clone()).await.unwrap();
+        let migrated = tokio::fs::read(root.join("network.json")).await.unwrap();
+        assert!(!String::from_utf8_lossy(&migrated).contains("http://"));
+        assert_eq!(crate::connection_address::decode_document::<Config>(&migrated).unwrap(), config);
+        assert_eq!(maintain_node(&service).await, None);
+        assert_eq!(maintain_node(&service).await, None);
+        assert_eq!(service.health.read().await.instance_id.as_deref(), Some("health-test"));
+        assert!(service.refresh_health().await.is_err());
+        let (mut tunnel, mode, _) = service.connect_backend(&config).await.unwrap();
+        assert_eq!(mode, "direct");
+        tunnel.write_all(b"PUT /api/v1/configs/test HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        let mut response = String::new();
+        tokio::time::timeout(Duration::from_secs(5), tunnel.read_to_string(&mut response))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"));
+        server.await.unwrap();
+        assert_eq!(writes.load(Ordering::Relaxed), 1);
+        service.shutdown().await;
+        drop(service);
+        tokio::fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[test]
+    fn transient_probe_failure_preserves_recent_route_but_identity_errors_do_not() {
+        let mut health = Health::default();
+        record_direct_probe_success(&mut health);
+        record_transient_probe_failure(&mut health, true, "HTTP 503".into());
+        assert!(health.ready);
+        assert_eq!(health.mode, "direct");
+        health.checked = Some(Instant::now() - FAILED_PROBE_RETRY);
+        assert!(should_refresh_health_on_demand(&health));
+        health.direct_validated =
+            Some(Instant::now() - DIRECT_PROBE_GRACE - Duration::from_secs(1));
+        record_transient_probe_failure(&mut health, false, "timeout".into());
+        assert!(!health.ready);
+        record_direct_probe_success(&mut health);
+        record_direct_probe_failure(&mut health, true, "instance mismatch".into());
+        assert!(!health.ready);
+        assert!(health.direct_validated.is_none());
+        health.checked = Some(Instant::now() - FAILED_PROBE_RETRY);
+        assert!(should_refresh_health_on_demand(&health));
+    }
 
     #[test]
     fn first_run_defaults_include_public_discovery() {
@@ -1152,7 +1494,7 @@ mod tests {
     }
 
     #[test]
-    fn on_demand_refresh_does_not_race_normal_maintenance() {
+    fn on_demand_refresh_checks_only_stale_or_failed_routes() {
         assert!(should_refresh_health_on_demand(&Health::default()));
         let healthy = Health {
             ready: true,
@@ -1160,12 +1502,9 @@ mod tests {
             ..Health::default()
         };
         assert!(!should_refresh_health_on_demand(&healthy));
-        assert!(HEALTH_MAINTENANCE_INTERVAL < ON_DEMAND_HEALTH_MAX_AGE);
         assert!(should_refresh_health_on_demand(&Health {
             ready: true,
-            checked: Some(
-                Instant::now() - ON_DEMAND_HEALTH_MAX_AGE - Duration::from_millis(1)
-            ),
+            checked: Some(Instant::now() - ON_DEMAND_HEALTH_MAX_AGE - Duration::from_millis(1)),
             ..Health::default()
         }));
         assert!(!should_refresh_health_on_demand(&Health {

@@ -99,7 +99,7 @@ func validateDatabaseName(name string) error {
 	if !managedDatabaseName.MatchString(name) || strings.Contains(name, "..") {
 		return Error(400, "invalid_file_name", "数据库文件名必须以 .duckdb 结尾且不能包含目录")
 	}
-	for _, reserved := range []string{"system.duckdb", "memory.duckdb", "temp.duckdb"} {
+	for _, reserved := range []string{"system.duckdb", "log.duckdb", "memory.duckdb", "temp.duckdb"} {
 		if strings.EqualFold(name, reserved) {
 			return Error(400, "reserved_file_name", "该数据库文件名不可使用")
 		}

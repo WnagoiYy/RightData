@@ -1,3 +1,4 @@
+import { WorkspaceTable } from '../../components/WorkspaceTable'
 import {
   App,
   Button,
@@ -8,7 +9,6 @@ import {
   Progress,
   Segmented,
   Space,
-  Table,
   Tag,
   Tooltip,
   Typography,
@@ -30,9 +30,10 @@ import {
   SafetyCertificateOutlined,
 } from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { encodePath, errorMessage, formatBytes, hasPermission, parseJobProgress, settleOperation, stableOperation } from './data-utils'
+import { encodePath, errorMessage, formatBytes, hasPermission, parseJobProgress, jobStateText, settleOperation, stableOperation } from './data-utils'
 import type { DataFeatureProps, DataFile, DataJob, JobState } from './types'
 import { JobRecoveryControls, useRecoverableJob } from './job-recovery'
+import { JobNotice } from './JobNotice'
 import './data-workspace.css'
 
 type FileFilter = 'all' | 'business' | 'backup'
@@ -88,6 +89,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
     activeId: activeBackupJobId,
     activeReference: activeBackupReference,
     recovering: recoveringBackupJob,
+    noticeRevision: backupNoticeRevision,
     recover: refreshBackupJob,
     rememberSubmitted: rememberSubmittedBackup,
   } = useRecoverableJob({
@@ -183,7 +185,6 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
         expiresAt: '',
       } satisfies DataJob
       rememberSubmittedBackup(submitted, file.name)
-      message.success('备份任务已提交')
       if (canReadJobs) await refreshBackupJob(response.jobId)
     } catch (error) {
       message.error(errorMessage(error))
@@ -221,7 +222,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
       title: '操作',
       key: 'actions',
       fixed: 'right',
-      width: 190,
+      width: 244,
       render: (_value, file) => <Space size={1}>
         {file.kind === 'business' && <Tooltip title="创建一致性备份"><Button type="text" size="small" icon={<SafetyCertificateOutlined />} disabled={Boolean(backupJob && !terminalStates.has(backupJob.state))} onClick={() => void createBackup(file)}>备份</Button></Tooltip>}
         {canRevealPassword && <Tooltip title="查看数据库密码"><Button type="text" size="small" icon={<EyeOutlined />} onClick={() => void revealPassword(file)}>密码</Button></Tooltip>}
@@ -251,13 +252,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
         />
       </div>
       <Space size={6}>
-        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadFiles()}>刷新</Button>
-        <Button icon={<CloudUploadOutlined />} onClick={() => setUploadOpen(true)}>上传数据库</Button>
-        <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>新建数据库</Button>
-      </Space>
-    </div>
-
-    {canReadJobs && <JobRecoveryControls
+        {canReadJobs && <JobRecoveryControls
       kind="backup"
       kindLabel="备份"
       references={backupJobReferences}
@@ -265,18 +260,25 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
       recovering={recoveringBackupJob}
       onRecover={(id, label) => { void refreshBackupJob(id, label) }}
     />}
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadFiles()}>刷新</Button>
+        <Button icon={<CloudUploadOutlined />} onClick={() => setUploadOpen(true)}>上传数据库</Button>
+        <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>新建数据库</Button>
+      </Space>
+    </div>
 
-    {backupJob && <div className={`rd-job-strip rd-backup-job state-${backupJob.state}`} data-testid="backup-job-status" data-state={backupJob.state} data-job-id={backupJob.id}>
+
+
+    {backupJob && <JobNotice job={backupJob} revision={backupNoticeRevision}><div className={`rd-job-strip state-${backupJob.state}`} data-testid="backup-job-status" data-state={backupJob.state} data-job-id={backupJob.id}>
       <div className="rd-job-icon">{terminalStates.has(backupJob.state) ? <FileProtectOutlined /> : <LoadingOutlined spin />}</div>
       <div className="rd-job-main">
-        <div><b>{activeBackupReference?.label ?? '数据库'} · 备份</b><Tag>{backupJob.state}</Tag><code>{backupJob.id}</code></div>
+        <div><b>{activeBackupReference?.label ?? '数据库'} · 备份</b><Tag>{jobStateText(backupJob.state)}</Tag></div>
         <Progress size="small" percent={progress.percent ?? (backupJob.state === 'succeeded' ? 100 : undefined)} status={backupJob.state === 'failed' ? 'exception' : backupJob.state === 'succeeded' ? 'success' : 'active'} />
-        <small>{backupJob.error || `阶段：${progress.phase}`}</small>
+        {backupJob.error && <small>{backupJob.error}</small>}
       </div>
-    </div>}
+    </div></JobNotice>}
 
     <div className="rd-database-table">
-      <Table<DataFile>
+      <WorkspaceTable<DataFile>
         rowKey="id"
         size="small"
         loading={loading}
@@ -289,14 +291,14 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
     </div>
 
     <Modal open={createOpen} title="新建数据库" okText="创建" cancelText="取消" confirmLoading={createSaving} onCancel={() => setCreateOpen(false)} onOk={() => void createDatabase()}>
-      <Form form={createForm} layout="vertical" initialValues={{ password: '' }}>
+      <Form form={createForm} layout="horizontal" labelCol={{ flex: '104px' }} wrapperCol={{ flex: 1 }} initialValues={{ password: '' }}>
         <Form.Item name="name" label="文件名称" rules={[{ required: true, message: '请输入文件名称' }]} extra="未填写扩展名时自动添加 .duckdb"><Input prefix={<HddOutlined />} placeholder="例如 sales.duckdb" /></Form.Item>
         <Form.Item name="password" label="数据库密码"><Input.Password placeholder="留空时由服务端生成" /></Form.Item>
       </Form>
     </Modal>
 
     <Modal open={uploadOpen} title="上传数据库" okText="上传" cancelText="取消" confirmLoading={uploading} onCancel={() => { setUploadOpen(false); setUploadFile(null) }} onOk={() => void uploadDatabase()}>
-      <Form form={uploadForm} layout="vertical">
+      <Form form={uploadForm} layout="horizontal" labelCol={{ flex: '104px' }} wrapperCol={{ flex: 1 }}>
         <Form.Item label="DuckDB 文件" required>
           <Upload.Dragger accept=".duckdb" maxCount={1} fileList={uploadList} beforeUpload={(file) => {
             setUploadFile(file)

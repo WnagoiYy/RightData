@@ -52,10 +52,10 @@ func prepareBusinessDataset(t *testing.T, a *app.App, id string) string {
 	return path
 }
 
-func grantNorthReader(t *testing.T, a *app.App, userID, datasetID string) *app.User {
+func menuReaderWithLegacyGrant(t *testing.T, a *app.App, userID, datasetID string) *app.User {
 	t.Helper()
 	operations, _ := json.Marshal([]string{"read"})
-	columns, _ := json.Marshal([]string{"id", "region", "amount"})
+	columns, _ := json.Marshal([]string{"id"})
 	rowFilter, _ := json.Marshal(app.Filter{Field: "region", Op: "eq", Value: "north"})
 	if _, err := a.DB.ExecContext(testContext(t),
 		`INSERT INTO grants(user_id,dataset_id,table_name,operations,columns_json,row_filter) VALUES(?,?,?,?,?,?)`,
@@ -63,13 +63,18 @@ func grantNorthReader(t *testing.T, a *app.App, userID, datasetID string) *app.U
 	); err != nil {
 		t.Fatal(err)
 	}
-	return &app.User{ID: userID, Username: "reader", Permissions: []string{"data.read", "sql.execute"}}
+	return &app.User{
+		ID:          userID,
+		Username:    "reader",
+		Permissions: []string{"data.read", "sql.execute"},
+		MenuIDs:     []string{"page:data"},
+	}
 }
 
-func TestQueryAppliesRowAndColumnPolicyBeforeAggregation(t *testing.T) {
+func TestMenuAuthorizedReaderIgnoresLegacyPersonalGrant(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
-	user := grantNorthReader(t, a, "reader-1", "sales-db")
+	user := menuReaderWithLegacyGrant(t, a, "reader-1", "sales-db")
 	ctx := userContext(t, user)
 
 	result, err := a.Query(ctx, app.QueryRequest{
@@ -82,24 +87,35 @@ func TestQueryAppliesRowAndColumnPolicyBeforeAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Total != 1 || len(result.Rows) != 1 {
-		t.Fatalf("row policy was not applied before aggregation: total=%d rows=%#v", result.Total, result.Rows)
+	if result.Total != 2 || len(result.Rows) != 2 {
+		t.Fatalf("legacy row grant still restricted aggregation: total=%d rows=%#v", result.Total, result.Rows)
 	}
-	if got := result.Rows[0]["region"]; got != "north" {
-		t.Fatalf("unexpected region: %#v", got)
+	totals := map[any]any{}
+	for _, row := range result.Rows {
+		totals[row["region"]] = row["total"]
 	}
-	if got := result.Rows[0]["total"]; got != "10.25" {
-		t.Fatalf("decimal did not preserve scale/precision: %#v", got)
+	if totals["north"] != "10.25" || totals["south"] != "20.5" {
+		t.Fatalf("unexpected complete aggregation: %#v", result.Rows)
 	}
 
-	_, err = a.Query(ctx, app.QueryRequest{DatasetID: "sales-db", Table: "sales", Fields: []string{"secret"}})
-	requireAPIError(t, err, 403, "column_forbidden")
+	secrets, err := a.Query(ctx, app.QueryRequest{
+		DatasetID: "sales-db",
+		Table:     "sales",
+		Fields:    []string{"id", "secret"},
+		OrderBy:   []app.Order{{Field: "id"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if secrets.Total != 2 || len(secrets.Rows) != 2 || secrets.Rows[0]["secret"] != "north-secret" || secrets.Rows[1]["secret"] != "south-secret" {
+		t.Fatalf("legacy column or row grant still restricted data: %#v", secrets)
+	}
 }
 
 func TestQueryBindsFilterValuesAndPreservesLargeIntegers(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
-	ctx := userContext(t, grantNorthReader(t, a, "reader-1", "sales-db"))
+	ctx := userContext(t, menuReaderWithLegacyGrant(t, a, "reader-1", "sales-db"))
 
 	result, err := a.Query(ctx, app.QueryRequest{
 		DatasetID: "sales-db",
@@ -136,19 +152,20 @@ func TestQueryBindsFilterValuesAndPreservesLargeIntegers(t *testing.T) {
 		DatasetID: "sales-db",
 		Table:     "sales",
 		Fields:    []string{"id", "amount"},
+		OrderBy:   []app.Order{{Field: "id"}},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(result.Rows) != 1 || result.Rows[0]["id"] != "9007199254740993" || result.Rows[0]["amount"] != "10.25" {
+	if len(result.Rows) != 2 || result.Rows[0]["id"] != "9007199254740993" || result.Rows[0]["amount"] != "10.25" || result.Rows[1]["id"] != "9007199254740994" || result.Rows[1]["amount"] != "20.5" {
 		t.Fatalf("lossless values not preserved: %#v", result.Rows)
 	}
 }
 
-func TestControlledSQLUsesSameDataPolicy(t *testing.T) {
+func TestControlledSQLUsesMenuAuthorizedDataAccess(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
-	ctx := userContext(t, grantNorthReader(t, a, "reader-1", "sales-db"))
+	ctx := userContext(t, menuReaderWithLegacyGrant(t, a, "reader-1", "sales-db"))
 
 	result, err := a.QueryControlledSQL(ctx, app.ControlledSQLRequest{
 		DatasetID: "sales-db",
@@ -159,7 +176,7 @@ func TestControlledSQLUsesSameDataPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	if result.Total != 1 || len(result.Rows) != 1 || result.Rows[0]["region"] != "north" {
-		t.Fatalf("controlled SQL bypassed data policy: %#v", result)
+		t.Fatalf("controlled SQL returned unexpected rows: %#v", result)
 	}
 	logs, err := (&app.ConfigController{App: a}).QueryLogs(
 		userContext(t, &app.User{ID: "log-reader", Permissions: []string{"logs.read"}}),
@@ -180,23 +197,46 @@ func TestControlledSQLUsesSameDataPolicy(t *testing.T) {
 	}
 }
 
-func TestGrantColumnsAndRowsCannotBeComposedAcrossGrants(t *testing.T) {
+func TestMenuAuthorizedReaderListsAllBusinessMetadata(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
-	user := persistedUser(t, a, "split-grants", "data.read")
-	grantTable(t, a, user.ID, "sales-db", "*", []string{"read"}, []string{"id"}, nil)
-	grantTable(t, a, user.ID, "sales-db", "sales", []string{"read"}, []string{"secret"}, app.Filter{Field: "region", Op: "eq", Value: "north"})
+	user := menuReaderWithLegacyGrant(t, a, "metadata-reader", "sales-db")
 	ctx := userContext(t, user)
 
-	secret, err := a.Query(ctx, app.QueryRequest{DatasetID: "sales-db", Table: "sales", Fields: []string{"secret"}})
+	datasets, err := a.ListDatasets(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if secret.Total != 1 || len(secret.Rows) != 1 || secret.Rows[0]["secret"] != "north-secret" {
-		t.Fatalf("row scope was borrowed from the unrelated wildcard grant: %#v", secret)
+	foundSales := false
+	for _, dataset := range datasets {
+		if dataset.ID == "system" {
+			t.Fatalf("system database leaked into the business dataset list: %#v", datasets)
+		}
+		if dataset.ID == "sales-db" {
+			foundSales = true
+		}
 	}
-	_, err = a.Query(ctx, app.QueryRequest{DatasetID: "sales-db", Table: "sales", Fields: []string{"id", "secret"}})
-	requireAPIError(t, err, 403, "column_forbidden")
+	if !foundSales {
+		t.Fatalf("business dataset list was restricted by personal grants: %#v", datasets)
+	}
+	tables, err := a.ListTables(ctx, "sales-db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tables) != 1 || tables[0] != "sales" {
+		t.Fatalf("business table list was restricted by personal grants: %#v", tables)
+	}
+	fields, err := a.Schema(ctx, "sales-db", "sales")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names := make([]string, len(fields))
+	for i, field := range fields {
+		names[i] = field.Name
+	}
+	if strings.Join(names, ",") != "id,region,amount,secret" {
+		t.Fatalf("schema was restricted by personal grants: %#v", fields)
+	}
 }
 
 func TestMutationIsAtomicAndIdempotent(t *testing.T) {

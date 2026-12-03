@@ -36,6 +36,8 @@ pub struct ScreenPrepareInput {
     pub version: Option<String>,
     #[serde(default)]
     pub preview: bool,
+    #[serde(default)]
+    pub prefer_cache: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,7 +87,7 @@ struct GrantedFile {
     sha256: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ScreenVersion {
     screen_id: String,
@@ -201,6 +203,40 @@ impl ScreenManager {
     ) -> Result<ScreenPrepareResult> {
         validate_resource_id(&request.resource_id)?;
         let generation = self.generation()?;
+        let state_view = state.state_view().await;
+        let instance_id = state_view
+            .settings
+            .bound_instance_id
+            .clone()
+            .ok_or_else(|| invalid_package("instance_unbound", "尚未绑定服务实例"))?;
+        let identity = session_identity(&state_view)?;
+        let marker = self.published_cache_path(&instance_id, &identity, &request.resource_id);
+        if request.prefer_cache && !request.preview {
+            let manager = self.clone();
+            let cached_instance = instance_id.clone();
+            let cached_identity = identity.clone();
+            let resource_id = request.resource_id.clone();
+            let cached = tokio::task::spawn_blocking(move || {
+                manager.cached_publication(&cached_instance, &cached_identity, &resource_id)
+            })
+            .await
+            .map_err(|_| cache_error("screen_cache_failed", "无法校验大屏缓存"))?;
+            if let Some((expected, package, root)) = cached {
+                return self
+                    .prepare_result(
+                        state,
+                        window_label,
+                        generation,
+                        &instance_id,
+                        &identity,
+                        expected,
+                        package,
+                        root,
+                        true,
+                    )
+                    .await;
+            }
+        }
         let expected = if request.preview {
             let version = request.version.as_deref().ok_or_else(|| {
                 invalid_package("screen_version_required", "预览大屏必须指定版本")
@@ -208,17 +244,18 @@ impl ScreenManager {
             validate_stable_semver(version)?;
             authorize_preview(state, &request.resource_id, version).await?
         } else {
-            authorize_published(state, &request.resource_id).await?
+            match authorize_published(state, &request.resource_id).await {
+                Ok(version) => version,
+                Err(error) => {
+                    if matches!(error.status, Some(401 | 403 | 404)) {
+                        let _ = tokio::fs::remove_file(&marker).await;
+                    }
+                    return Err(error);
+                }
+            }
         };
         validate_server_version(&expected, &request.resource_id)?;
 
-        let state_view = state.state_view().await;
-        let instance_id = state_view
-            .settings
-            .bound_instance_id
-            .clone()
-            .ok_or_else(|| invalid_package("instance_unbound", "尚未绑定服务实例"))?;
-        let expected_session_identity = session_identity(&state_view)?;
         let final_root = self.cache_path(&instance_id, &request.resource_id, &expected);
         let _prepare_guard = self.inner.prepare_lock.lock().await;
 
@@ -240,15 +277,6 @@ impl ScreenManager {
             }
         };
 
-        let content_root = final_root.join("content");
-        let entry_path = content_root.join(path_to_native(&package.manifest.entry));
-        let entry_bytes = tokio::fs::read(&entry_path)
-            .await
-            .map_err(|_| cache_error("screen_cache_failed", "无法读取大屏入口文件"))?;
-        let entry_html = String::from_utf8(entry_bytes).map_err(|_| {
-            invalid_package("screen_entry_invalid", "大屏入口文件必须使用 UTF-8 编码")
-        })?;
-
         let current = if request.preview {
             authorize_preview(state, &request.resource_id, &expected.version).await?
         } else {
@@ -261,9 +289,55 @@ impl ScreenManager {
                 "大屏版本已变化，请重新打开",
             ));
         }
+        let marker_bytes = if request.preview {
+            None
+        } else {
+            serde_json::to_vec(&expected).ok()
+        };
+        let result = self
+            .prepare_result(
+                state,
+                window_label,
+                generation,
+                &instance_id,
+                &identity,
+                expected,
+                package,
+                final_root,
+                cache_hit,
+            )
+            .await?;
+        if let Some(bytes) = marker_bytes {
+            // A partial marker is treated as a cache miss on the next launch.
+            let _ = tokio::fs::write(marker, bytes).await;
+        }
+        Ok(result)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn prepare_result(
+        &self,
+        state: &AppState,
+        window_label: &str,
+        generation: u64,
+        instance_id: &str,
+        identity: &str,
+        expected: ScreenVersion,
+        package: VerifiedArchive,
+        final_root: PathBuf,
+        cache_hit: bool,
+    ) -> Result<ScreenPrepareResult> {
+        let content_root = final_root.join("content");
+        let entry_bytes =
+            tokio::fs::read(content_root.join(path_to_native(&package.manifest.entry)))
+                .await
+                .map_err(|_| cache_error("screen_cache_failed", "无法读取大屏入口文件"))?;
+        let entry_html = String::from_utf8(entry_bytes).map_err(|_| {
+            invalid_package("screen_entry_invalid", "大屏入口文件必须使用 UTF-8 编码")
+        })?;
         let current_state = state.state_view().await;
-        if current_state.settings.bound_instance_id.as_deref() != Some(instance_id.as_str())
-            || session_identity(&current_state)? != expected_session_identity
+        if current_state.settings.bound_instance_id.as_deref() != Some(instance_id)
+            || session_identity(&current_state)? != identity
         {
             return Err(TransportError::new(
                 ErrorKind::Auth,
@@ -295,13 +369,40 @@ impl ScreenManager {
         self.register_grant(generation, token.clone(), grant)?;
 
         Ok(ScreenPrepareResult {
-            resource_id: request.resource_id,
+            resource_id: expected.screen_id,
             version: expected.version,
             entry_html,
             base_url: protocol_base_url(&token),
             cache_hit,
             sha256: expected.sha256,
         })
+    }
+
+    fn published_cache_path(
+        &self,
+        instance_id: &str,
+        identity: &str,
+        resource_id: &str,
+    ) -> PathBuf {
+        self.inner
+            .root
+            .join(hash_identifier(instance_id))
+            .join(hash_identifier(resource_id))
+            .join(format!("published-{}.json", hash_identifier(identity)))
+    }
+
+    fn cached_publication(
+        &self,
+        instance_id: &str,
+        identity: &str,
+        resource_id: &str,
+    ) -> Option<(ScreenVersion, VerifiedArchive, PathBuf)> {
+        let bytes = fs::read(self.published_cache_path(instance_id, identity, resource_id)).ok()?;
+        let expected: ScreenVersion = serde_json::from_slice(&bytes).ok()?;
+        validate_server_version(&expected, resource_id).ok()?;
+        let root = self.cache_path(instance_id, resource_id, &expected);
+        let package = verify_cached_package(&root, &expected).ok()?;
+        Some((expected, package, root))
     }
 
     fn generation(&self) -> Result<u64> {
@@ -2143,6 +2244,110 @@ mod tests {
         assert!(verify_cached_package(&cache_root, &version).is_ok());
         fs::write(cache_root.join("content/assets/app.js"), b"tampered").unwrap();
         assert!(verify_cached_package(&cache_root, &version).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn published_cache_is_persistent_scoped_and_verified() {
+        let root = runtime_dir();
+        let manager = ScreenManager::new(root.clone());
+        let (archive, version) = write_package(&root, None);
+        let cache = manager.cache_path("instance-a", &version.screen_id, &version);
+        fs::create_dir_all(&cache).unwrap();
+        fs::rename(archive, cache.join("package.zip")).unwrap();
+        inspect_archive(
+            &cache.join("package.zip"),
+            Some(&cache.join("content")),
+            &version,
+        )
+        .unwrap();
+        // A package alone (for example a preview) is never a published cache.
+        assert!(
+            manager
+                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .is_none()
+        );
+        let marker = manager.published_cache_path("instance-a", "user-a", &version.screen_id);
+        fs::write(&marker, serde_json::to_vec(&version).unwrap()).unwrap();
+        let restarted = ScreenManager::new(root.clone());
+        let state_root = root.join("state");
+        let storage = crate::storage::Storage::new(state_root.clone()).unwrap();
+        storage
+            .save_settings(&crate::models::ConnectionSettings {
+                server_url: "http://127.0.0.1:9".into(),
+                discovery_url: None,
+                allow_public_relay: false,
+                bound_instance_id: Some("instance-a".into()),
+            })
+            .unwrap();
+        storage
+            .save_session(&crate::storage::StoredSession {
+                instance_id: "instance-a".into(),
+                access_token: "cached-test-only".into(),
+                refresh_token: "cached-test-only".into(),
+                access_expires_at_ms: u64::MAX,
+                user: serde_json::json!({"id": "user-a"}),
+                remember: true,
+            })
+            .unwrap();
+        let state = AppState::new(state_root).unwrap();
+        let prepared = restarted
+            .prepare(
+                &state,
+                "main",
+                ScreenPrepareInput {
+                    resource_id: version.screen_id.clone(),
+                    version: None,
+                    preview: false,
+                    prefer_cache: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(prepared.cache_hit);
+        assert_eq!(prepared.version, version.version);
+        assert!(state.transport_logs().await.is_empty());
+        let asset = restarted.protocol_response(
+            "main",
+            http::Request::builder()
+                .uri(format!("{}assets/app.js", prepared.base_url))
+                .body(Vec::new())
+                .unwrap(),
+        );
+        assert_eq!(asset.status(), 200);
+        restarted.release("main", &prepared.base_url).unwrap();
+        assert!(
+            restarted
+                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .is_some()
+        );
+        assert!(
+            restarted
+                .cached_publication("instance-b", "user-a", &version.screen_id)
+                .is_none()
+        );
+        assert!(
+            restarted
+                .cached_publication("instance-a", "user-b", &version.screen_id)
+                .is_none()
+        );
+        assert!(
+            restarted
+                .cached_publication("instance-a", "user-a", "other-screen")
+                .is_none()
+        );
+        fs::write(cache.join("content/assets/app.js"), b"tampered").unwrap();
+        assert!(
+            restarted
+                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .is_none()
+        );
+        fs::write(marker, b"{truncated").unwrap();
+        assert!(
+            restarted
+                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .is_none()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 

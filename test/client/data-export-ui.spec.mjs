@@ -1,65 +1,41 @@
-import { createHash } from 'node:crypto'
 import { test, expect } from '../../client/node_modules/@playwright/test/index.mjs'
 import { installNativeMock } from './mock-native.mjs'
 
-function exportArtifact() {
-  const prefix = [
-    JSON.stringify({ type: 'schema', fields: [
-      { name: '编号', dataType: 'BIGINT', nullable: false, primaryKey: true, ordinal: 0 },
-      { name: '地市', dataType: 'VARCHAR', nullable: false, ordinal: 1 },
-      { name: '产品', dataType: 'VARCHAR', nullable: true, ordinal: 2 },
-      { name: '金额', dataType: 'DECIMAL(18,2)', nullable: true, ordinal: 3 },
-    ] }),
-    JSON.stringify({ type: 'chunk', sequence: 0, rows: [['9007199254740993', '贵阳', '权益产品 A', '1280.50']] }),
-  ].join('\n') + '\n'
-  const sha256 = createHash('sha256').update(prefix).digest('hex')
-  return Array.from(new TextEncoder().encode(`${prefix}${JSON.stringify({ type: 'complete', complete: true, totalRows: 1, sha256 })}\n`))
+for (const report of [false, true]) {
+  test(`${report ? '报表' : '数据查询'}一键导出 Excel，通知反馈且不重复保存`, async ({ page }, testInfo) => {
+    const control = await installNativeMock(page, { permissions: ['data.read', 'data.export', 'resources.read'] })
+    control.user.menuIds = report ? ['menu:daily-menu'] : ['page:data']
+    if (report) Object.assign(control.configs.get('daily-report').body, { source: { datasetId: 'rights-db', table: '权益明细' }, fields: [{ fieldName: '编号', labelName: '编号', dataType: 'BIGINT', isShow: true }], canDownload: true })
+    control.jobs.set('export-test', { id: 'export-test', kind: 'export', datasetId: 'rights-db', state: 'succeeded', progress: { percent: 100 }, createdAt: '2026-10-24T00:00:00Z' })
+    await page.goto(report ? '/#resource:daily-menu' : '/#data')
+    const button = page.getByRole('button', { name: report ? /^导出$/ : /全量导出$/ })
+    await button.click()
+    await expect.poll(() => control.saves.length).toBe(1)
+    expect(control.saves[0].suggestedName).toMatch(/\.xlsx$/)
+    expect(control.saves[0].bytes.slice(0, 4)).toEqual([80, 75, 3, 4])
+    await expect.poll(() => control.exportEvents.length).toBe(1)
+    expect(control.exportEvents[0]).toEqual({ jobId: 'export-test', outcome: 'success' })
+    await expect(page.locator('.ant-notification-notice').getByText('Excel 已保存', { exact: true })).toBeVisible()
+    await expect(page.getByRole('button', { name: /下载 Excel|保存 Excel|NDJSON|CSV/ })).toHaveCount(0)
+    await expect(page.locator('.app-content .ant-notification-notice')).toHaveCount(0)
+    await expect(page.locator('.app-content').getByText('已完成', { exact: true })).toHaveCount(0)
+    await page.screenshot({ path: testInfo.outputPath(`${report ? 'report' : 'data'}-export.png`) })
+    await page.waitForTimeout(1600)
+    expect(control.saves).toHaveLength(1)
+    control.exportSaveError = { code: 'canceled', message: '已取消保存' }
+    await button.click()
+    await expect.poll(() => control.exportEvents.length).toBe(2)
+    expect(control.exportEvents[1].outcome).toBe('canceled')
+    await expect(page.locator('.ant-notification-notice-info').getByText('已取消保存', { exact: true })).toBeVisible()
+    await expect(page.locator('.app-content').getByText('已取消保存', { exact: true })).toHaveCount(0)
+    expect(control.saves).toHaveLength(1)
+    control.exportSaveError = undefined
+    control.exportReadError = { code: 'artifact_corrupt', message: '导出文件损坏' }
+    await button.click()
+    await expect.poll(() => control.exportEvents.length).toBe(3)
+    expect(control.exportEvents[2].outcome).toBe('failed')
+    await expect(page.locator('.ant-notification-notice-error')).toContainText('导出文件损坏')
+    await expect(page.locator('.app-content').getByText('导出文件损坏')).toHaveCount(0)
+    expect(control.downloads).toHaveLength(0)
+  })
 }
-
-test('completed export records Excel and NDJSON file-generation outcomes', async ({ page }) => {
-  const control = await installNativeMock(page)
-  await page.goto('/#data')
-  const artifact = exportArtifact()
-  await page.evaluate((bytes) => {
-    const original = window.__TAURI_INTERNALS__.invoke
-    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
-      const input = args?.request || {}
-      if (command === 'api_download_read') {
-        if (window.__rightdataFailExportRead) throw { code: 'artifact_corrupt', message: '导出文件损坏' }
-        return bytes
-      }
-      if (command === 'api_request' && input.path === '/api/v1/export-jobs') {
-        return { status: 200, headers: {}, data: { code: 'ok', message: '', data: { jobId: 'export-test', state: 'queued' } } }
-      }
-      if (command === 'api_request' && input.path === '/api/v1/jobs/export-test') {
-        return { status: 200, headers: {}, data: { code: 'ok', message: '', data: { id: 'export-test', kind: 'export', datasetId: 'rights-db', state: 'succeeded', progress: { phase: 'complete', percent: 100 }, createdAt: '2026-10-23T00:00:00Z', updatedAt: '2026-10-23T00:00:01Z', expiresAt: '2026-10-24T00:00:00Z' } } }
-      }
-      return original(command, args)
-    }
-  }, artifact)
-
-  await page.getByRole('button', { name: /全量导出/ }).click()
-  await expect(page.getByRole('button', { name: /保存 Excel/ })).toBeVisible()
-  await expect(page.getByRole('button', { name: 'NDJSON' })).toBeVisible()
-  await page.getByRole('button', { name: /保存 Excel/ }).click()
-  await expect.poll(() => control.saves.length).toBe(1)
-  expect(control.saves[0].suggestedName).toMatch(/^权益明细-\d{8}\.xlsx$/)
-  expect(control.saves[0].bytes.slice(0, 4)).toEqual([80, 75, 3, 4])
-  await expect.poll(() => control.exportEvents.length).toBe(1)
-  expect(control.exportEvents[0]).toEqual({ jobId: 'export-test', outcome: 'success' })
-
-  await page.getByRole('button', { name: 'NDJSON' }).click()
-  await expect.poll(() => control.downloads.length).toBe(1)
-  await expect.poll(() => control.exportEvents.length).toBe(2)
-  expect(control.exportEvents[1]).toEqual({ jobId: 'export-test', outcome: 'success' })
-
-  await page.evaluate(() => { window.__rightdataFailExportRead = true })
-  await page.getByRole('button', { name: /保存 Excel/ }).click()
-  await expect.poll(() => control.exportEvents.length).toBe(3)
-  expect(control.exportEvents[2]).toEqual({ jobId: 'export-test', outcome: 'failed' })
-
-  control.failNext = { code: 'canceled', message: '已取消保存' }
-  await page.getByRole('button', { name: 'NDJSON' }).click()
-  await expect.poll(() => control.exportEvents.length).toBe(4)
-  expect(control.exportEvents[3]).toEqual({ jobId: 'export-test', outcome: 'canceled' })
-})

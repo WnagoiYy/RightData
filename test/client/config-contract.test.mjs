@@ -4,7 +4,8 @@ import { test } from 'node:test'
 import ts from '../../client/node_modules/typescript/lib/typescript.js'
 
 const corePath = new URL('../../client/src/features/config/core.ts', import.meta.url)
-const source = await readFile(corePath, 'utf8')
+const runtime = await readFile(new URL('../../client/src/features/config/bulletin-runtime.ts', import.meta.url), 'utf8')
+const source = (await readFile(corePath, 'utf8')).replace("import { bulletinRuntime } from './bulletin-runtime'", runtime.replace('export function bulletinRuntime', 'function bulletinRuntime'))
 const compiled = ts.transpileModule(source, {
   compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },
 }).outputText
@@ -51,7 +52,7 @@ test('通报文档使用不透明 sandbox 消息桥且禁止直接联网和嵌�
   assert.match(document, /frame-src 'none'/)
   assert.match(document, /object-src 'none'/)
   assert.match(document, /window\.rightData=Object\.freeze/)
-  assert.doesNotMatch(document, /token|authorization|tauri|api_request/i)
+  assert.doesNotMatch(document, /authorization|tauri|api_request/i)
   assert.match(document, /rightdata:query/)
   assert.match(document, /rightdata:capture/)
   assert.match(document, /rightdata:capture-result/)

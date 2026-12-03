@@ -1,6 +1,8 @@
 mod control;
 #[path = "../../platform/build_defaults.rs"]
 mod build_defaults;
+#[path = "../../platform/connection_address.rs"]
+mod connection_address;
 mod discovery;
 mod network;
 mod proxy;

@@ -16,6 +16,12 @@ __pycache__/
 /server/manifest/config/config.yaml
 /client/src-tauri/gen/
 /test/runtime/
+/test/cache/
+/test/.playwright-cli/
+/client/design/
+/test/plan/
+/test/smoke/audit-snapshot/
+/test/smoke/audit-snapshot-20261030/
 /test/results/
 /test/build/
 /test/artifacts/

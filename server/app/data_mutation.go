@@ -206,8 +206,7 @@ func (a *App) Mutate(ctx context.Context, req MutationRequest) (MutationResult, 
 }
 
 func (a *App) mutate(ctx context.Context, req MutationRequest) (MutationResult, error) {
-	_, err := a.AuthorizeTable(ctx, req.DatasetID, req.Table, "write", nil)
-	if err != nil {
+	if err := RequireTableOperation(ctx, req.Table, "write"); err != nil {
 		return MutationResult{}, err
 	}
 	u := CurrentUser(ctx)
@@ -242,18 +241,6 @@ func (a *App) mutate(ctx context.Context, req MutationRequest) (MutationResult, 
 			if err != nil {
 				return result, err
 			}
-			valueColumns := make([]string, 0, len(values))
-			for name := range values {
-				valueColumns = append(valueColumns, name)
-			}
-			requiredColumns := append([]string(nil), valueColumns...)
-			if operation.Filter != nil {
-				requiredColumns = append(requiredColumns, filterColumns(*operation.Filter)...)
-			}
-			operationPolicy, err := a.AuthorizeTable(ctx, req.DatasetID, req.Table, "write", requiredColumns)
-			if err != nil {
-				return result, err
-			}
 			switch action {
 			case "insert":
 				if operation.Filter != nil {
@@ -266,9 +253,6 @@ func (a *App) mutate(ctx context.Context, req MutationRequest) (MutationResult, 
 					if _, provided := values[field.Name]; !provided && field.Default != nil && !safeStoredDefault(fmt.Sprint(field.Default)) {
 						return result, Error(422, "unsafe_default", "目标表包含不受支持的默认值表达式，必须显式提供该字段")
 					}
-				}
-				if err := checkInsertPolicy(ctx, tx, operationPolicy, fieldsByName, values); err != nil {
-					return result, err
 				}
 				cols, marks, args := orderedInsert(fields, values)
 				query := "INSERT INTO " + qualifiedTable(req.Table) + " (" + strings.Join(cols, ",") + ") VALUES (" + strings.Join(marks, ",") + ")"
@@ -285,7 +269,7 @@ func (a *App) mutate(ctx context.Context, req MutationRequest) (MutationResult, 
 				if len(values) == 0 {
 					return result, Error(400, "empty_values", "修改记录不能为空")
 				}
-				n, e := executeUpdate(ctx, tx, req.Table, operation.Filter, operationPolicy, fields, fieldsByName, values)
+				n, e := executeUpdate(ctx, tx, req.Table, operation.Filter, fields, fieldsByName, values)
 				if e != nil {
 					return result, e
 				}
@@ -297,7 +281,7 @@ func (a *App) mutate(ctx context.Context, req MutationRequest) (MutationResult, 
 				if len(values) > 0 {
 					return result, Error(400, "invalid_delete", "删除操作不能包含写入值")
 				}
-				n, e := executeDelete(ctx, tx, req.Table, operation.Filter, operationPolicy, fieldsByName)
+				n, e := executeDelete(ctx, tx, req.Table, operation.Filter, fieldsByName)
 				if e != nil {
 					return result, e
 				}
@@ -323,88 +307,8 @@ func orderedInsert(fields []Field, values map[string]any) ([]string, []string, [
 	return cols, marks, args
 }
 
-func checkInsertPolicy(ctx context.Context, tx *sql.Tx, policy Policy, fields map[string]Field, values map[string]any) error {
-	if policy.Row == nil {
-		return nil
-	}
-	expr, args, cols, err := compileFilter(policy.Row, fields, func(f Field) (string, []any) {
-		v, ok := values[f.Name]
-		if !ok {
-			return "NULL", nil
-		}
-		return "CAST(? AS " + f.DataType + ")", []any{v}
-	})
-	if err != nil {
-		return err
-	}
-	for _, col := range cols {
-		if _, ok := values[fields[strings.ToLower(col)].Name]; !ok {
-			return Error(403, "row_forbidden", "新增记录缺少行权限条件字段")
-		}
-	}
-	var allowed bool
-	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(("+expr+"), FALSE)", args...).Scan(&allowed); err != nil {
-		return err
-	}
-	if !allowed {
-		return Error(403, "row_forbidden", "新增记录超出行权限范围")
-	}
-	return nil
-}
-
-// CompilePolicySQL generates a bound row predicate from a previously returned
-// Policy. It is intended for import/export code that operates in its own
-// transaction. qualifier, when set, must be a simple server-owned table alias.
-func CompilePolicySQL(policy Policy, fields []Field, qualifier string) (string, []any, error) {
-	if policy.Row == nil {
-		return "", nil, nil
-	}
-	if qualifier != "" {
-		if err := validatePublicIdentifier(qualifier, "表别名"); err != nil {
-			return "", nil, err
-		}
-	}
-	byName := fieldMap(fields)
-	expr, args, _, err := compileFilter(policy.Row, byName, func(f Field) (string, []any) {
-		ref := quoteIdentifier(f.Name)
-		if qualifier != "" {
-			ref = quoteIdentifier(qualifier) + "." + ref
-		}
-		return ref, nil
-	})
-	return expr, args, err
-}
-
-// CheckPolicyValues verifies a complete prospective row against a write
-// policy inside the caller's transaction. It is used by bulk imports before
-// any row is inserted or merged.
-func CheckPolicyValues(ctx context.Context, tx *sql.Tx, policy Policy, fields []Field, fullRow map[string]any) error {
-	byName := fieldMap(fields)
-	values, err := canonicalValues(fullRow, byName)
-	if err != nil {
-		return err
-	}
-	return checkInsertPolicy(ctx, tx, policy, byName, values)
-}
-
-func executeUpdate(ctx context.Context, tx *sql.Tx, table string, userFilter *Filter, policy Policy, fields []Field, fieldsByName map[string]Field, values map[string]any) (int64, error) {
-	userSQL, userArgs, userCols, err := compileFilter(userFilter, fieldsByName, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
-	if err != nil {
-		return 0, err
-	}
-	if err = ensurePolicyColumns(policy, userCols...); err != nil {
-		return 0, err
-	}
-	oldPolicySQL, oldPolicyArgs, _, err := compileFilter(policy.Row, fieldsByName, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
-	if err != nil {
-		return 0, err
-	}
-	newPolicySQL, newPolicyArgs, _, err := compileFilter(policy.Row, fieldsByName, func(f Field) (string, []any) {
-		if v, ok := values[f.Name]; ok {
-			return "CAST(? AS " + f.DataType + ")", []any{v}
-		}
-		return quoteIdentifier(f.Name), nil
-	})
+func executeUpdate(ctx context.Context, tx *sql.Tx, table string, userFilter *Filter, fields []Field, fieldsByName map[string]Field, values map[string]any) (int64, error) {
+	userSQL, userArgs, _, err := compileFilter(userFilter, fieldsByName, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
 	if err != nil {
 		return 0, err
 	}
@@ -416,42 +320,20 @@ func executeUpdate(ctx context.Context, tx *sql.Tx, table string, userFilter *Fi
 			args = append(args, v)
 		}
 	}
-	where := []string{"(" + userSQL + ")"}
 	args = append(args, userArgs...)
-	if oldPolicySQL != "" {
-		where = append(where, "("+oldPolicySQL+")")
-		args = append(args, oldPolicyArgs...)
-	}
-	if newPolicySQL != "" {
-		where = append(where, "COALESCE(("+newPolicySQL+"),FALSE)")
-		args = append(args, newPolicyArgs...)
-	}
-	r, err := tx.ExecContext(ctx, "UPDATE "+qualifiedTable(table)+" SET "+strings.Join(sets, ",")+" WHERE "+strings.Join(where, " AND "), args...)
+	r, err := tx.ExecContext(ctx, "UPDATE "+qualifiedTable(table)+" SET "+strings.Join(sets, ",")+" WHERE ("+userSQL+")", args...)
 	if err != nil {
 		return 0, err
 	}
 	return r.RowsAffected()
 }
 
-func executeDelete(ctx context.Context, tx *sql.Tx, table string, userFilter *Filter, policy Policy, fields map[string]Field) (int64, error) {
-	userSQL, userArgs, userCols, err := compileFilter(userFilter, fields, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
+func executeDelete(ctx context.Context, tx *sql.Tx, table string, userFilter *Filter, fields map[string]Field) (int64, error) {
+	userSQL, userArgs, _, err := compileFilter(userFilter, fields, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
 	if err != nil {
 		return 0, err
 	}
-	if err = ensurePolicyColumns(policy, userCols...); err != nil {
-		return 0, err
-	}
-	policySQL, policyArgs, _, err := compileFilter(policy.Row, fields, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
-	if err != nil {
-		return 0, err
-	}
-	where := "(" + userSQL + ")"
-	args := userArgs
-	if policySQL != "" {
-		where += " AND (" + policySQL + ")"
-		args = append(args, policyArgs...)
-	}
-	r, err := tx.ExecContext(ctx, "DELETE FROM "+qualifiedTable(table)+" WHERE "+where, args...)
+	r, err := tx.ExecContext(ctx, "DELETE FROM "+qualifiedTable(table)+" WHERE ("+userSQL+")", userArgs...)
 	if err != nil {
 		return 0, err
 	}
@@ -476,30 +358,12 @@ func (a *App) MutateSchema(ctx context.Context, req SchemaMutationRequest) (resu
 		}
 	}()
 	schemaAction := strings.ToLower(req.Action)
-	var authorizationColumns []string
 	switch schemaAction {
-	case "create_table":
-		for _, field := range req.Fields {
-			authorizationColumns = append(authorizationColumns, field.Name)
-		}
-		authorizationColumns = append(authorizationColumns, req.PrimaryKey...)
-		for _, key := range req.UniqueKeys {
-			authorizationColumns = append(authorizationColumns, key...)
-		}
-	case "add_column":
-		if req.Field != nil {
-			authorizationColumns = []string{req.Field.Name}
-		}
-	case "drop_column", "alter_type":
-		authorizationColumns = []string{req.Column}
-	case "rename_column":
-		authorizationColumns = []string{req.Column, req.NewName}
-	case "drop_table":
+	case "create_table", "add_column", "drop_column", "rename_column", "alter_type", "drop_table":
 	default:
 		return SchemaMutationResult{}, Error(400, "unsupported_schema_mutation", "不支持的表结构操作")
 	}
-	policy, err := a.AuthorizeTable(ctx, req.DatasetID, req.Table, "schema", authorizationColumns)
-	if err != nil {
+	if err := RequireTableOperation(ctx, req.Table, "schema"); err != nil {
 		return SchemaMutationResult{}, err
 	}
 	database, err := a.DatasetDB(ctx, req.DatasetID)
@@ -526,11 +390,11 @@ func (a *App) MutateSchema(ctx context.Context, req SchemaMutationRequest) (resu
 			if len(req.Fields) == 0 {
 				return result, Error(400, "empty_schema", "建表字段不能为空")
 			}
-			defs, err := compileFieldDefinitions(req.Fields, policy)
+			defs, err := compileFieldDefinitions(req.Fields)
 			if err != nil {
 				return result, err
 			}
-			constraints, err := compileTableConstraints(req.Fields, req.PrimaryKey, req.UniqueKeys, policy)
+			constraints, err := compileTableConstraints(req.Fields, req.PrimaryKey, req.UniqueKeys)
 			if err != nil {
 				return result, err
 			}
@@ -542,16 +406,13 @@ func (a *App) MutateSchema(ctx context.Context, req SchemaMutationRequest) (resu
 			if req.Field == nil {
 				return result, Error(400, "field_required", "缺少字段定义")
 			}
-			defs, err := compileFieldDefinitions([]FieldDefinition{*req.Field}, policy)
+			defs, err := compileFieldDefinitions([]FieldDefinition{*req.Field})
 			if err != nil {
 				return result, err
 			}
 			statement = "ALTER TABLE " + qualifiedTable(req.Table) + " ADD COLUMN " + defs[0]
 		case "drop_column":
 			if err := validatePublicIdentifier(req.Column, "字段"); err != nil {
-				return result, err
-			}
-			if err := ensurePolicyColumns(policy, req.Column); err != nil {
 				return result, err
 			}
 			statement = "ALTER TABLE " + qualifiedTable(req.Table) + " DROP COLUMN " + quoteIdentifier(req.Column)
@@ -562,15 +423,9 @@ func (a *App) MutateSchema(ctx context.Context, req SchemaMutationRequest) (resu
 			if err := validatePublicIdentifier(req.NewName, "字段"); err != nil {
 				return result, err
 			}
-			if err := ensurePolicyColumns(policy, req.Column, req.NewName); err != nil {
-				return result, err
-			}
 			statement = "ALTER TABLE " + qualifiedTable(req.Table) + " RENAME " + quoteIdentifier(req.Column) + " TO " + quoteIdentifier(req.NewName)
 		case "alter_type":
 			if err := validatePublicIdentifier(req.Column, "字段"); err != nil {
-				return result, err
-			}
-			if err := ensurePolicyColumns(policy, req.Column); err != nil {
 				return result, err
 			}
 			typ, err := normalizeFieldType(req.NewType)
@@ -586,7 +441,7 @@ func (a *App) MutateSchema(ctx context.Context, req SchemaMutationRequest) (resu
 	})
 }
 
-func compileFieldDefinitions(fields []FieldDefinition, policy Policy) ([]string, error) {
+func compileFieldDefinitions(fields []FieldDefinition) ([]string, error) {
 	out := make([]string, 0, len(fields))
 	seen := map[string]struct{}{}
 	for _, f := range fields {
@@ -598,9 +453,6 @@ func compileFieldDefinitions(fields []FieldDefinition, policy Policy) ([]string,
 			return nil, Error(400, "duplicate_field", "字段名重复")
 		}
 		seen[lower] = struct{}{}
-		if err := ensurePolicyColumns(policy, f.Name); err != nil {
-			return nil, err
-		}
 		typ, err := normalizeFieldType(f.DataType)
 		if err != nil {
 			return nil, err
@@ -626,7 +478,7 @@ func compileFieldDefinitions(fields []FieldDefinition, policy Policy) ([]string,
 	return out, nil
 }
 
-func compileTableConstraints(fields []FieldDefinition, primaryKey []string, uniqueKeys [][]string, policy Policy) ([]string, error) {
+func compileTableConstraints(fields []FieldDefinition, primaryKey []string, uniqueKeys [][]string) ([]string, error) {
 	byName := map[string]string{}
 	fieldPrimary := false
 	for _, field := range fields {
@@ -654,9 +506,6 @@ func compileTableConstraints(fields []FieldDefinition, primaryKey []string, uniq
 				return "", Error(400, "duplicate_field", "约束字段重复")
 			}
 			seen[lower] = struct{}{}
-			if err := ensurePolicyColumns(policy, actual); err != nil {
-				return "", err
-			}
 			quoted[i] = quoteIdentifier(actual)
 		}
 		return "(" + strings.Join(quoted, ",") + ")", nil

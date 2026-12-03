@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>履约作战板</title>
+  <link rel="stylesheet" href="./screen.css">
+</head>
+<body>
+  <main class="operations-screen">
+    <header class="topbar">
+      <div class="identity"><span class="locator" aria-hidden="true"></span><div><strong>履约作战板</strong><span>SALES ORDER CONTROL</span></div></div>
+      <nav id="regions" class="region-tabs" aria-label="区域筛选"><button class="active" type="button" data-region="">全部区域</button></nav>
+      <button id="refresh" class="refresh" type="button">同步</button>
+      <output id="status" aria-live="polite">等待数据</output>
+    </header>
+
+    <section class="command-grid">
+      <article class="completion-panel">
+        <div class="panel-label"><span>履约完成率</span><em id="scope">全部区域</em></div>
+        <div id="completion-ring" class="completion-ring" style="--completion:0deg">
+          <div><strong id="completion">--</strong><span id="completed-count">-- / --</span></div>
+        </div>
+        <div class="throughput"><span>成交金额</span><strong id="revenue">--</strong><small id="date-range">--</small></div>
+      </article>
+
+      <article class="lane-panel">
+        <div class="panel-label"><span>订单流转</span><em>当前订单量</em></div>
+        <div id="lanes" class="lanes"></div>
+      </article>
+
+      <article class="watch-panel">
+        <div class="panel-label"><span>待办压力</span><em>待发货 + 已发货</em></div>
+        <strong id="open-orders" class="open-orders">--</strong>
+        <div class="pressure-track"><i id="pressure-fill"></i></div>
+        <dl>
+          <div><dt>待发货金额</dt><dd id="pending-value">--</dd></div>
+          <div><dt>在途金额</dt><dd id="shipping-value">--</dd></div>
+          <div><dt>涉及商品</dt><dd id="open-products">--</dd></div>
+        </dl>
+      </article>
+
+      <article class="matrix-panel">
+        <div class="panel-label"><span>区域履约矩阵</span><em>状态构成</em></div>
+        <div id="matrix" class="matrix"></div>
+      </article>
+
+      <article class="backlog-panel">
+        <div class="panel-label"><span>待办商品</span><em>按未完成金额排序</em></div>
+        <div id="backlog" class="backlog"></div>
+      </article>
+
+      <article class="queue-panel">
+        <div class="panel-label"><span>最近待发货</span><em id="queue-note">优先处理</em></div>
+        <ol id="queue" class="queue"><li class="empty">正在载入</li></ol>
+      </article>
+    </section>
+  </main>
+  <script type="module" src="./screen.js"></script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+贵州权益数据平台客户端使用 MiSans 字体。
+Copyright © 2020-2023 Beijing Xiaomi Mobile Software Co.,Ltd. All Rights Reserved.
+
+许可协议：同目录 misans-license.pdf（小米官方原文）
+官方原文来源：https://hyperos.mi.com/font-download/MiSans字体知识产权许可协议.pdf
+第三方 GB2312 WOFF2 子集：https://github.com/jellyjelly814/mm-ppt-skill/tree/main/assets/fonts
+上游说明：https://github.com/jellyjelly814/mm-ppt-skill/blob/main/design.md
+获取及核验日期：2026-10-23
+
+本应用随包内嵌四个字体文件，无运行时字体 CDN 依赖。字体二进制未作修改。
+四个文件总计 4,386,748 字节；每个文件的 Unicode cmap 共 7,172 个码位，
+均完整包含 GB2312 的 6,763 个汉字及 U+0020–U+007E 可打印 ASCII 字符。
+未覆盖字符由 Microsoft YaHei、PingFang SC 或系统 sans-serif 回退。
+
+CSS 字重与原始文件映射：
+400 → MiSans-Regular.woff2  ← 上游 MiSans-400.woff2（内部 weightClass 330）
+500 → MiSans-Medium.woff2   ← 上游 MiSans-500.woff2（内部 weightClass 380）
+600 → MiSans-Demibold.woff2 ← 上游 MiSans-700.woff2（内部 weightClass 450）
+700 → MiSans-Semibold.woff2 ← 上游 MiSans-600.woff2（内部 weightClass 520）
+上游 600/700 文件的真实粗细顺序相反；此处按内部字重递增映射，未修改字形或字体数据。
+
+SHA-256：
+MiSans-Regular.woff2  a90c0cec246ce91cd96f4cd50044ba547005e517cbb2249bf56d40798108f297
+MiSans-Medium.woff2   f7358227a2bb9f8c28a86d3addb0ec98ab5d31f929ddad96515c4cac07bbf0fa
+MiSans-Demibold.woff2 c2536c97755fde83be99564b885e2a4744181d11c3915f48b5b32c0e4b2be5fa
+MiSans-Semibold.woff2 82a65e8c8c27d82a3281f628b85d4e815b93673885b649445024a3f80f96e5b7

@@ -47,7 +47,7 @@ func requireScreenManager(user *User) error {
 	if user == nil || user.Disabled {
 		return Error(401, "unauthenticated", "请先登录")
 	}
-	if !HasPermission(user, "config.write") {
+	if !HasPermission(user, "config.write") || !HasPage(user, "screen-resources") {
 		return Error(403, "forbidden", "没有大屏管理权限")
 	}
 	return nil
@@ -66,7 +66,13 @@ func checkScreenMutation(ctx context.Context, tx *sql.Tx, actorID, screenID stri
 		return err
 	}
 	user := &User{ID: actorID}
-	if json.Unmarshal([]byte(permissions), &user.Permissions) != nil || !HasPermission(user, "config.write") {
+	if json.Unmarshal([]byte(permissions), &user.Permissions) != nil {
+		return Error(403, "forbidden", "没有大屏管理权限")
+	}
+	if err = resolveUserRolesWith(ctx, tx, user); err != nil {
+		return err
+	}
+	if !HasPermission(user, "config.write") || !HasPage(user, "screen-resources") {
 		return Error(403, "forbidden", "没有大屏管理权限")
 	}
 	var kind string
@@ -198,7 +204,7 @@ func (a *App) UploadScreenVersion(ctx context.Context, user *User, screenID stri
 	if err != nil {
 		return ScreenVersion{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO audit VALUES(?,?,?,?,?,?,?,?,?)`, NewID(), createdAt, user.ID, "screen", "upload", screenID+":"+manifest.Version, "success", 0, RequestID(ctx)); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO _rd_pending_audit VALUES(?,?,?,?,?,?,?,?,?,?)`, NewID(), createdAt, user.ID, "screen", "upload", screenID+":"+manifest.Version, "success", 0, RequestID(ctx), user.Username); err != nil {
 		return ScreenVersion{}, err
 	}
 	// A failed COMMIT may have an unknown outcome. Preserve the immutable file in
@@ -207,6 +213,7 @@ func (a *App) UploadScreenVersion(ctx context.Context, user *User, screenID stri
 	if err = tx.Commit(); err != nil {
 		return ScreenVersion{}, err
 	}
+	_ = a.flushPendingAudit(ctx)
 	return ScreenVersion{ScreenManifest: manifest, SHA256: digest, SizeBytes: size, CreatedAt: createdAt, DownloadURL: "/api/v1/screens/" + url.PathEscape(screenID) + "/versions/" + manifest.Version + "/download"}, nil
 }
 
@@ -347,12 +354,13 @@ func (a *App) PublishScreen(ctx context.Context, user *User, screenID, version s
 	if _, err = tx.ExecContext(ctx, `INSERT INTO _rd_operations VALUES(?,?,?,?,?)`, key, user.ID, fingerprint, string(encoded), now); err != nil {
 		return ScreenPublication{}, err
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO audit VALUES(?,?,?,?,?,?,?,?,?)`, NewID(), now, user.ID, "screen", "publish", screenID+":"+version, "success", 0, RequestID(ctx)); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO _rd_pending_audit VALUES(?,?,?,?,?,?,?,?,?,?)`, NewID(), now, user.ID, "screen", "publish", screenID+":"+version, "success", 0, RequestID(ctx), user.Username); err != nil {
 		return ScreenPublication{}, err
 	}
 	if err = tx.Commit(); err != nil {
 		return ScreenPublication{}, err
 	}
+	_ = a.flushPendingAudit(ctx)
 	return result, nil
 }
 
@@ -364,7 +372,7 @@ func (a *App) screenVersionForDownload(ctx context.Context, screenID, version st
 	if _, err = parseStableSemver(version); err != nil {
 		return screenVersionRecord{}, err
 	}
-	if HasPermission(user, "config.write") {
+	if HasPermission(user, "config.write") && HasPage(user, "screen-resources") {
 		if err = a.screenConfig(ctx, screenID); err != nil {
 			return screenVersionRecord{}, err
 		}

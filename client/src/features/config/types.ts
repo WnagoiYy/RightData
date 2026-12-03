@@ -9,6 +9,9 @@ export type ConfigApi = {
   }): Promise<T>
   upload<T>(path: string, file: File): Promise<T>
   download(path: string, name: string): Promise<void>
+  readDownload?(path: string, maxBytes?: number): Promise<Uint8Array>
+  saveFile?(name: string, bytes: Uint8Array): Promise<void>
+  recordExportEvent?(jobId: string, outcome: 'success' | 'failed' | 'canceled'): Promise<void>
 }
 
 export type ServerConfigKind = 'report' | 'dashboard' | 'screen' | 'menu' | 'h5' | 'query' | 'role'
@@ -39,6 +42,7 @@ export type SharedConfig<TBody = Record<string, unknown>> = {
   name: string
   body: TBody
   ownerId: string
+  ownerName?: string
   version: number
   updatedAt: string
   publishedVersion?: ScreenVersion | null
@@ -51,11 +55,10 @@ export type ConfigListResponse = { items: SharedConfig[] }
 
 export type ResourcePolicy = {
   enabled: boolean
-  permissions: string[]
   definitionIds: string[]
 }
 
-export type ParameterType = 'text' | 'number' | 'date' | 'select' | 'multiSelect'
+export type ParameterType = 'text' | 'number' | 'date' | 'month' | 'dateRange' | 'select' | 'multiSelect'
 export type ResourceParameter = {
   key: string
   label: string
@@ -63,6 +66,11 @@ export type ResourceParameter = {
   required?: boolean
   defaultValue?: unknown
   options?: string[]
+  defaultMode?: '' | 'today' | 'currentMonth'
+  optionsMode?: 'static' | 'source'
+  optionsSourceKey?: string
+  placeholder?: string
+  sortOrder?: number
 }
 
 export type ReportColumn = {
@@ -108,6 +116,18 @@ export type ReportMaintenance = {
 }
 
 export type ReportBody = ResourcePolicy & {
+  source?: ResourceSource
+  fields?: ReportField[]
+  canDownload?: boolean
+  canSearch?: boolean
+  canAdd?: boolean
+  canEdit?: boolean
+  canDelete?: boolean
+  useSummary?: boolean
+  canDrillDown?: boolean
+  drillDownReportId?: string
+  fixedFilters?: ResourceFilter[]
+  sortRules?: string[]
   description?: string
   primaryDefinitionId?: string
   parameters?: ResourceParameter[]
@@ -173,11 +193,26 @@ export type BulletinBody = ResourcePolicy & {
   description?: string
   html?: string
   parameters?: ResourceParameter[]
+  dataSources?: BulletinDataSource[]
+}
+
+export type BulletinDataSource = {
+  key: string; name: string; datasetId: string; connectionId?: string; mode: 'visual' | 'sql'; sql: string
+  autoRun: boolean; maxRows: number; timeoutSeconds: number
+  visualQuery: {
+    catalog?: string; schema?: string; table: string
+    fields: { field: string; alias?: string; aggregate?: string }[]
+    filters: { field: string; operator: string; value?: unknown; paramKey?: string }[]
+    groupBy: string[]; orderBy: { field: string; direction: 'ASC' | 'DESC' }[]
+  }
 }
 
 export type MenuBody = {
+  system?: boolean
+  page?: string
+  hidden?: boolean
+  roleIds?: string[]
   enabled: boolean
-  permissions: string[]
   parentId: string
   order: number
   resourceId: string
@@ -188,20 +223,34 @@ export type QueryDefinitionBody = {
   datasetId?: string
   sql?: string
   query?: Record<string, unknown>
-  permissions: string[]
 }
 
 export type RoleBody = {
+  menuIds?: string[]
+  enabled?: boolean
   permissions: string[]
   description?: string
 }
 
 export type QueryField = { name: string; type?: string }
 export type QueryResult = {
+  summary?: Record<string, unknown>
+  rowTokens?: string[]
   fields: QueryField[]
   rows: Array<Record<string, unknown>>
   total: number
 }
+
+export type ResourceSource = { datasetId: string; table: string }
+export type ResourceFilter = { field?: string; op?: string; value?: unknown; values?: unknown[]; logic?: 'and' | 'or'; rules?: ResourceFilter[] }
+export type ReportField = {
+  fieldName: string; labelName: string; dataType: string; isShow: boolean
+  width: number; widthUnit?: 'px' | '%'; align: 'left' | 'center' | 'right'
+  showType: string; unitFormat?: string; searchType: string; searchFunc: string
+  canAdd: boolean; canEdit: boolean; canSummary?: boolean; editType: string
+  defaultData?: unknown; drillDownField?: string
+}
+export type ExecuteOptions = { widgetId?: string; sourceKey?: string; filters?: ResourceFilter[]; orderBy?: { field: string; direction: 'asc' | 'desc' }[]; limit?: number; offset?: number }
 
 export type ResourcePreviewResponse = {
   body: Record<string, unknown>

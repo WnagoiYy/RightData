@@ -9,8 +9,8 @@ $env:RIGHTDATA_DATA_DIR = "$root/data"
 $env:RIGHTDATA_MASTER_KEY = $secret.masterKey
 $env:RIGHTDATA_ADMIN_USERNAME = $secret.username
 $env:RIGHTDATA_ADMIN_PASSWORD = $secret.password
-$env:RIGHTDATA_DUCKDB_EXTENSION = "$release/resource/duckdb/v2.0.0/windows_amd64_mingw/httpfs.duckdb_extension"
+Remove-Item Env:RIGHTDATA_DUCKDB_EXTENSION -ErrorAction SilentlyContinue
 $env:RIGHTDATA_COOKIE_SECURE = 'true'
-Set-Location $root
+Set-Location $release
 & "$release/rightdata.exe" >> "$root/logs/server.log" 2>&1
 exit $LASTEXITCODE

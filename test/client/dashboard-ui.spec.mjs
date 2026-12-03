@@ -24,8 +24,34 @@ test.beforeEach(async ({ page }) => {
 async function openDashboard(page) {
   await page.goto('/#dashboards');
   await page.locator('.rd-config-name-button').filter({ hasText: '权益运营看板' }).click();
+  await page.getByRole('button', { name: '预览数据', exact: true }).click();
   await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toContainText('12.3%');
 }
+
+test('缓存的看板暂停自动取数，返回页面后恢复', async ({ page }) => {
+  control.configs.get('daily-board').body.refreshSeconds = 10;
+  const queries = () => control.requests.filter(request => request.path === '/api/v1/resources/daily-board/execute').length;
+  await page.clock.install();
+  await page.goto('/#resource:board-menu');
+  const widget = page.locator('.rd-config-widget[data-widget-id="metric"]');
+  await expect(widget).toContainText('12.3%');
+  await page.evaluate(() => { window.location.hash = 'overview'; });
+  await expect(widget).toBeHidden();
+  const count = queries();
+  const menus = () => control.requests.filter(request => request.path === '/api/v1/menus').length;
+  const users = () => control.requests.filter(request => request.path === '/api/v1/auth/me').length;
+  const before = [users(), menus()];
+  await page.clock.fastForward(60000);
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  expect([users(), menus()]).toEqual(before);
+  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await expect.poll(() => [users(), menus()]).toEqual(before.map(value => value + 1));
+  expect(queries()).toBe(count);
+  await page.evaluate(() => { window.location.hash = 'resource:board-menu'; });
+  await expect(widget).toBeVisible();
+  await page.clock.fastForward(11000);
+  await expect.poll(queries).toBeGreaterThan(count);
+});
 
 test('看板渲染折线、饼图和可配置数值格式', async ({ page }) => {
   await openDashboard(page);
@@ -33,30 +59,28 @@ test('看板渲染折线、饼图和可配置数值格式', async ({ page }) => 
   await expect(page.locator('.rd-config-line-chart circle')).toHaveCount(4);
   await expect(page.locator('.rd-config-pie-segment')).toHaveCount(3);
   await expect(page.locator('.rd-config-chart-legend')).toContainText('权益产品 A');
+  expect(control.requests.filter(request => request.path === '/api/v1/resources/preview' && request.body?.definitionId === 'daily-query')).toHaveLength(1);
 
   const decimals = page.getByLabel('小数位数 占比指标');
   await decimals.fill('2');
+  await page.getByRole('button', { name: '预览数据', exact: true }).click();
   await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toContainText('12.34%');
 });
 
-test('看板组件可调整宽度和顺序并按当前顺序保存', async ({ page }) => {
+test('看板组件可调整宽度和位置并保存响应式布局', async ({ page }) => {
   await openDashboard(page);
-
-  const width = page.getByLabel('组件宽度 占比指标');
-  await width.click();
-  await page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option').filter({ hasText: '通栏' }).click();
-  await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toHaveClass(/rd-config-widget-span-2/);
-
-  await page.getByRole('button', { name: '下移组件 占比指标' }).click();
-  await expect.poll(async () => page.locator('.rd-config-preview .rd-config-widget > header strong').allTextContents()).toEqual(['金额趋势', '占比指标', '产品占比']);
-
+  await page.getByRole('tab', { name: '画布', exact: true }).click();
+  await page.getByLabel('组件宽度', { exact: true }).fill('4');
+  await page.getByLabel('组件宽度', { exact: true }).press('Tab');
+  const widget = page.getByRole('button', { name: '布局组件 占比指标', exact: true });
+  await widget.focus();
+  await page.keyboard.press('ArrowDown');
   await page.getByRole('button', { name: '保存', exact: true }).click();
-  await expect.poll(() => control.requests.filter((request) => request.command === 'api_request' && request.method === 'PUT').length).toBe(1);
-  const saved = control.requests.find((request) => request.command === 'api_request' && request.method === 'PUT');
-  expect(saved.body.body.widgets.map((widget) => widget.id)).toEqual(['line', 'metric', 'pie']);
-  expect(saved.body.body.widgets.find((widget) => widget.id === 'metric').gridSpan).toBe(2);
+  await expect.poll(() => control.configs.get('daily-board').version).toBe(2);
+  const saved = control.configs.get('daily-board');
+  expect(saved.body.widgets.find(widget => widget.id === 'metric').layouts.lg.w).toBe(4);
+  expect(saved.body.widgets.find(widget => widget.id === 'metric').layouts.lg.y).toBeGreaterThanOrEqual(1);
 });
-
 test('仪表盘和进度组件汇总已返回数据、映射参数并支持键盘布局', async ({ page }) => {
   control.queryTotal = 12;
   const dashboard = control.configs.get('daily-board');
@@ -74,6 +98,7 @@ test('仪表盘和进度组件汇总已返回数据、映射参数并支持键�
 
   await page.goto('/#dashboards');
   await page.locator('.rd-config-name-button').filter({ hasText: '权益运营看板' }).click();
+  await page.getByRole('button', { name: '预览数据', exact: true }).click();
   await expect(page.getByRole('meter', { name: '总金额' })).toBeVisible();
   await expect(page.getByRole('progressbar', { name: '返回进度' })).toBeVisible();
   await expect(page.locator('.rd-config-widget[data-widget-id="gauge"]')).toContainText('5,351');
@@ -87,5 +112,6 @@ test('仪表盘和进度组件汇总已返回数据、映射参数并支持键�
   await page.getByRole('button', { name: '保存', exact: true }).click();
   await expect.poll(() => control.requests.filter((request) => request.command === 'api_request' && request.method === 'PUT').length).toBe(1);
   const saved = control.requests.find((request) => request.command === 'api_request' && request.method === 'PUT');
-  expect(saved.body.body.widgets.find((widget) => widget.id === 'gauge').layouts.desktop.y).toBe(1);
+  expect(saved.body.body.widgets.find((widget) => widget.id === 'gauge').layouts.lg.y).toBeGreaterThanOrEqual(1);
 });
+

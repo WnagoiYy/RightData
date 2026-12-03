@@ -42,6 +42,14 @@ var (
 				fmt.Println(password)
 				return nil
 			}
+			if os.Getenv("RIGHTDATA_PRINT_INITIAL_TEST_PASSWORD") == "1" {
+				password, e := app.InitialTestPassword(dataDir)
+				if e != nil {
+					return e
+				}
+				fmt.Println(password)
+				return nil
+			}
 			querySeconds, e := positive("RIGHTDATA_QUERY_SECONDS", "rightdata.querySeconds", "30")
 			if e != nil {
 				return e
@@ -74,7 +82,7 @@ var (
 			if e != nil {
 				return fmt.Errorf("cookieSecure 必须为布尔值")
 			}
-			a, e := app.Open(ctx, app.Config{Address: value("RIGHTDATA_ADDRESS", "server.address", "127.0.0.1:8003"), DataDir: dataDir, AdminUsername: value("RIGHTDATA_ADMIN_USERNAME", "rightdata.adminUsername", "admin"), AdminPassword: os.Getenv("RIGHTDATA_ADMIN_PASSWORD"), QueryTimeout: time.Duration(querySeconds) * time.Second, TaskTimeout: time.Duration(taskSeconds) * time.Second, MaxUploadBytes: maxUpload, MaxResultRows: int(maxRows), MaxConcurrentTasks: int(taskCount), MaxConcurrentRequests: int(requestCount), ResultTTL: time.Duration(ttl) * time.Second, CookieSecure: secure})
+			a, e := app.Open(ctx, app.Config{Address: value("RIGHTDATA_ADDRESS", "server.address", "127.0.0.1:8003"), DataDir: dataDir, AdminUsername: value("RIGHTDATA_ADMIN_USERNAME", "rightdata.adminUsername", "admin"), AdminPassword: os.Getenv("RIGHTDATA_ADMIN_PASSWORD"), TestPassword: os.Getenv("RIGHTDATA_TEST_PASSWORD"), QueryTimeout: time.Duration(querySeconds) * time.Second, TaskTimeout: time.Duration(taskSeconds) * time.Second, MaxUploadBytes: maxUpload, MaxResultRows: int(maxRows), MaxConcurrentTasks: int(taskCount), MaxConcurrentRequests: int(requestCount), ResultTTL: time.Duration(ttl) * time.Second, CookieSecure: secure})
 			if e != nil {
 				return e
 			}

@@ -133,7 +133,6 @@ try {
 
   const viewer = await admin('POST', '/api/v1/users', { ...viewerCredentials, permissions: ['resources.read', 'data.read'] });
   viewerId = viewer.id;
-  await admin('PUT', `/api/v1/users/${viewerId}/grants`, { datasetId: databaseId, table: 'screen_rows', operations: ['read'], columns: ['*'], rowFilter: null });
   await invoke('auth_logout');
   await expect.poll(() => previewPage.isClosed()).toBe(true);
   await invoke('auth_login', { ...viewerCredentials, remember: false });

@@ -140,7 +140,10 @@ impl UpdateManager {
     pub fn from_build(staging_dir: PathBuf) -> Self {
         Self::new_with_github(
             staging_dir,
-            Some(option_env!("RIGHTDATA_UPDATE_PUBLIC_KEY").unwrap_or(include_str!("../../update-public-key.pub"))),
+            Some(
+                option_env!("RIGHTDATA_UPDATE_PUBLIC_KEY")
+                    .unwrap_or(include_str!("../../update-public-key.pub")),
+            ),
             option_env!("RIGHTDATA_PUBLIC_UPDATE_URL"),
             Some(option_env!("RIGHTDATA_GITHUB_REPOSITORY").unwrap_or("WnagoiYy/RightData")),
         )
@@ -154,7 +157,12 @@ impl UpdateManager {
         Self::new_with_github(staging_dir, trusted_key, public_manifest_url, None)
     }
 
-    fn new_with_github(staging_dir: PathBuf, trusted_key: Option<&str>, public_manifest_url: Option<&str>, repository: Option<&str>) -> Self {
+    fn new_with_github(
+        staging_dir: PathBuf,
+        trusted_key: Option<&str>,
+        public_manifest_url: Option<&str>,
+        repository: Option<&str>,
+    ) -> Self {
         let public_manifest_url = public_manifest_url.filter(|value| !value.trim().is_empty());
         let trusted_key = trusted_key.and_then(parse_public_key);
         let parsed_public_url = public_manifest_url.and_then(parse_public_manifest_url);
@@ -167,17 +175,28 @@ impl UpdateManager {
             .build()
             .ok();
         let github_manifest_url = repository.and_then(github_manifest_url);
-        let repository_prefix = github_manifest_url.as_ref().map(|url| url.path().split("/releases/").next().unwrap().to_string());
-        let github_client = Client::builder().no_proxy()
+        let repository_prefix = github_manifest_url
+            .as_ref()
+            .map(|url| url.path().split("/releases/").next().unwrap().to_string());
+        let github_client = Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::custom(move |attempt| {
-                if attempt.previous().len() >= 5 { return attempt.error("Too many release redirects"); }
-                if repository_prefix.as_deref().is_some_and(|prefix| github_redirect_allowed(attempt.url(), prefix)) {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("Too many release redirects");
+                }
+                if repository_prefix
+                    .as_deref()
+                    .is_some_and(|prefix| github_redirect_allowed(attempt.url(), prefix))
+                {
                     attempt.follow()
-                } else { attempt.error("Release redirect outside trusted GitHub hosts") }
+                } else {
+                    attempt.error("Release redirect outside trusted GitHub hosts")
+                }
             }))
             .connect_timeout(Duration::from_secs(4))
             .user_agent(concat!("RightData-Desktop/", env!("CARGO_PKG_VERSION")))
-            .build().ok();
+            .build()
+            .ok();
         Self {
             staging_dir,
             trusted_key,
@@ -220,7 +239,8 @@ impl UpdateManager {
         let pending = match internal {
             Ok(value) => value,
             Err(CheckFailure::Unavailable(_error)) => {
-                self.external_after(UpdateSource::Internal, current_version).await?
+                self.external_after(UpdateSource::Internal, current_version)
+                    .await?
             }
             Err(error) => return Err(error.into_transport()),
         };
@@ -282,16 +302,41 @@ impl UpdateManager {
         let mut verified_pending = pending.clone();
         loop {
             let download_client = self.client_for_source(client, verified_pending.source)?;
-            let download_token = if verified_pending.source == UpdateSource::Internal { token } else { None };
-            match self.download_and_verify(download_client, &verified_pending, download_token, trusted_key, &temporary).await {
+            let download_token = if verified_pending.source == UpdateSource::Internal {
+                token
+            } else {
+                None
+            };
+            match self
+                .download_and_verify(
+                    download_client,
+                    &verified_pending,
+                    download_token,
+                    trusted_key,
+                    &temporary,
+                )
+                .await
+            {
                 Ok(()) => break,
                 Err(DownloadFailure::Unavailable(error)) => {
                     let _ = tokio::fs::remove_file(&temporary).await;
-                    if verified_pending.source == UpdateSource::Github { return Err(error); }
-                    let next = self.external_after(verified_pending.source, &pending.current_version).await?
-                        .ok_or_else(|| update_validation("update_fallback_mismatch", "备用更新源没有同一更新安装包"))?;
+                    if verified_pending.source == UpdateSource::Github {
+                        return Err(error);
+                    }
+                    let next = self
+                        .external_after(verified_pending.source, &pending.current_version)
+                        .await?
+                        .ok_or_else(|| {
+                            update_validation(
+                                "update_fallback_mismatch",
+                                "备用更新源没有同一更新安装包",
+                            )
+                        })?;
                     if !same_manifest_package(&pending.manifest, &next.manifest) {
-                        return Err(update_validation("update_fallback_mismatch", "备用更新清单与原更新清单不一致"));
+                        return Err(update_validation(
+                            "update_fallback_mismatch",
+                            "备用更新清单与原更新清单不一致",
+                        ));
                     }
                     verified_pending = next;
                 }
@@ -384,20 +429,41 @@ impl UpdateManager {
         })
     }
 
-    fn client_for_source<'a>(&'a self, internal: &'a Client, source: UpdateSource) -> Result<&'a Client> {
+    fn client_for_source<'a>(
+        &'a self,
+        internal: &'a Client,
+        source: UpdateSource,
+    ) -> Result<&'a Client> {
         match source {
             UpdateSource::Internal => Ok(internal),
             UpdateSource::Public => self.public_client(),
-            UpdateSource::Github => self.github_client.as_ref().ok_or_else(|| update_network("github_update_unavailable", "无法初始化 GitHub 更新客户端")),
+            UpdateSource::Github => self.github_client.as_ref().ok_or_else(|| {
+                update_network("github_update_unavailable", "无法初始化 GitHub 更新客户端")
+            }),
         }
     }
 
-    async fn external_after(&self, source: UpdateSource, version: &str) -> Result<Option<PendingUpdate>> {
+    async fn external_after(
+        &self,
+        source: UpdateSource,
+        version: &str,
+    ) -> Result<Option<PendingUpdate>> {
         let current = parse_stable_version(version)?;
         let mut last_error = update_network("update_sources_unavailable", "没有可用的备用更新源");
-        if source == UpdateSource::Internal && (self.public_manifest_url.is_some() || self.public_url_invalid) {
+        if source == UpdateSource::Internal
+            && (self.public_manifest_url.is_some() || self.public_url_invalid)
+        {
             let url = self.public_check_url(version)?;
-            match fetch_manifest(self.public_client()?, url, None, UpdateSource::Public, current, version).await {
+            match fetch_manifest(
+                self.public_client()?,
+                url,
+                None,
+                UpdateSource::Public,
+                current,
+                version,
+            )
+            .await
+            {
                 Ok(value) => return Ok(value),
                 Err(CheckFailure::Unavailable(error)) => last_error = error,
                 Err(error) => return Err(error.into_transport()),
@@ -405,8 +471,19 @@ impl UpdateManager {
         }
         if source != UpdateSource::Github {
             if let Some(url) = &self.github_manifest_url {
-                let client = self.github_client.as_ref().ok_or_else(|| update_network("github_update_unavailable", "无法初始化 GitHub 更新客户端"))?;
-                return fetch_manifest(client, url.clone(), None, UpdateSource::Github, current, version).await.map_err(CheckFailure::into_transport);
+                let client = self.github_client.as_ref().ok_or_else(|| {
+                    update_network("github_update_unavailable", "无法初始化 GitHub 更新客户端")
+                })?;
+                return fetch_manifest(
+                    client,
+                    url.clone(),
+                    None,
+                    UpdateSource::Github,
+                    current,
+                    version,
+                )
+                .await
+                .map_err(CheckFailure::into_transport);
             }
         }
         Err(last_error)
@@ -544,22 +621,43 @@ fn launch_installer(_path: &Path) -> Result<u32> {
 
 #[cfg(target_os = "macos")]
 fn launch_installer(path: &Path) -> Result<u32> {
-    let child = std::process::Command::new("/usr/bin/open").arg(path).spawn()
+    let child = std::process::Command::new("/usr/bin/open")
+        .arg(path)
+        .spawn()
         .map_err(|_| update_install_error("update_install_failed", "无法打开更新磁盘映像"))?;
     Ok(child.id())
 }
 
 fn github_manifest_url(repository: &str) -> Option<Url> {
     let parts = repository.split('/').collect::<Vec<_>>();
-    if parts.len() != 2 || parts.iter().any(|part| part.is_empty() || *part == "." || *part == ".." || !part.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))) { return None; }
-    Url::parse(&format!("https://github.com/{repository}/releases/latest/download/latest-{PLATFORM}-{ARCH}.json")).ok()
+    if parts.len() != 2
+        || parts.iter().any(|part| {
+            part.is_empty()
+                || *part == "."
+                || *part == ".."
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+    {
+        return None;
+    }
+    Url::parse(&format!(
+        "https://github.com/{repository}/releases/latest/download/latest-{PLATFORM}-{ARCH}.json"
+    ))
+    .ok()
 }
 
 fn github_redirect_allowed(url: &Url, repository_prefix: &str) -> bool {
-    url.scheme() == "https" && url.port_or_known_default() == Some(443)
-        && url.username().is_empty() && url.password().is_none() && url.fragment().is_none()
+    url.scheme() == "https"
+        && url.port_or_known_default() == Some(443)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
         && match url.host_str() {
-            Some("github.com") => url.path().starts_with(&format!("{repository_prefix}/releases/")),
+            Some("github.com") => url
+                .path()
+                .starts_with(&format!("{repository_prefix}/releases/")),
             Some("release-assets.githubusercontent.com" | "objects.githubusercontent.com") => true,
             _ => false,
         }
@@ -690,11 +788,24 @@ async fn fetch_manifest(
         let error = update_http_error(status, "检查客户端更新失败");
         // Older servers explicitly reject macOS targets. This is a source
         // capability gap, not a malformed request or an authentication failure.
-        if PLATFORM == "macos" && source == UpdateSource::Internal && status == StatusCode::BAD_REQUEST {
-            let body = bounded_response(response, MAX_MANIFEST_BYTES).await.map_err(CheckFailure::Other)?;
-            if serde_json::from_slice::<serde_json::Value>(&body).ok()
-                .and_then(|value| value.get("code").and_then(|value| value.as_str()).map(str::to_owned))
-                .as_deref() == Some("unsupported_update_target") {
+        if PLATFORM == "macos"
+            && source == UpdateSource::Internal
+            && status == StatusCode::BAD_REQUEST
+        {
+            let body = bounded_response(response, MAX_MANIFEST_BYTES)
+                .await
+                .map_err(CheckFailure::Other)?;
+            if serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("code")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_owned)
+                })
+                .as_deref()
+                == Some("unsupported_update_target")
+            {
                 return Err(CheckFailure::Unavailable(error));
             }
             return Err(CheckFailure::Other(error));
@@ -804,7 +915,10 @@ fn validate_manifest(manifest: &UpdateManifest) -> Result<(u64, u64, u64)> {
     if manifest.file_name.is_empty()
         || manifest.file_name.len() > 255
         || file_name.file_name().and_then(|value| value.to_str()) != Some(&manifest.file_name)
-        || !manifest.file_name.to_ascii_lowercase().ends_with(&format!(".{INSTALLER_EXTENSION}"))
+        || !manifest
+            .file_name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{INSTALLER_EXTENSION}"))
     {
         return Err(update_validation(
             "update_file_name_invalid",
@@ -861,9 +975,19 @@ fn resolve_download_url(
         UpdateSource::Public => {}
         UpdateSource::Github => {
             let prefix = manifest_url.path().split("/releases/").next().unwrap_or("");
-            let expected = format!("{prefix}/releases/download/v{}/{}", manifest.version, manifest.file_name);
-            if url.scheme() != "https" || url.host_str() != Some("github.com") || url.path() != expected || url.query().is_some() {
-                return Err(update_validation("github_update_path_invalid", "GitHub 更新包必须属于同一仓库的固定版本 Release"));
+            let expected = format!(
+                "{prefix}/releases/download/v{}/{}",
+                manifest.version, manifest.file_name
+            );
+            if url.scheme() != "https"
+                || url.host_str() != Some("github.com")
+                || url.path() != expected
+                || url.query().is_some()
+            {
+                return Err(update_validation(
+                    "github_update_path_invalid",
+                    "GitHub 更新包必须属于同一仓库的固定版本 Release",
+                ));
             }
         }
     }
@@ -1100,12 +1224,18 @@ mod tests {
 
     #[test]
     fn release_script_signature_is_accepted_by_native_verifier() {
-        let fixture: serde_json::Value = serde_json::from_str(include_str!("../../../test/fixtures/update-signature.json")).unwrap();
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../../../test/fixtures/update-signature.json"))
+                .unwrap();
         let key = PublicKey::from_base64(fixture["trustedKey"].as_str().unwrap()).unwrap();
         let signature = decode_signature(fixture["signature"].as_str().unwrap()).unwrap();
         let hash = decode_sha256(fixture["sha256"].as_str().unwrap()).unwrap();
-        let mut verifier = PackageVerifier::new(&key, &signature, hash, fixture["size"].as_u64().unwrap()).unwrap();
-        verifier.update(b"RightData release signing fixture").unwrap();
+        let mut verifier =
+            PackageVerifier::new(&key, &signature, hash, fixture["size"].as_u64().unwrap())
+                .unwrap();
+        verifier
+            .update(b"RightData release signing fixture")
+            .unwrap();
         verifier.finish().unwrap();
     }
 
@@ -1113,19 +1243,39 @@ mod tests {
     fn github_redirects_and_assets_are_repository_bound() {
         let manifest_url = github_manifest_url("WnagoiYy/RightData").unwrap();
         assert!(github_manifest_url("owner/../repo").is_none());
-        assert!(github_redirect_allowed(&Url::parse("https://release-assets.githubusercontent.com/a").unwrap(), "/WnagoiYy/RightData"));
-        for value in ["http://github.com/WnagoiYy/RightData/releases/a", "https://github.com/other/repo/releases/a", "https://evil.example/a", "https://github.com:444/WnagoiYy/RightData/releases/a"] {
-            assert!(!github_redirect_allowed(&Url::parse(value).unwrap(), "/WnagoiYy/RightData"));
+        assert!(github_redirect_allowed(
+            &Url::parse("https://release-assets.githubusercontent.com/a").unwrap(),
+            "/WnagoiYy/RightData"
+        ));
+        for value in [
+            "http://github.com/WnagoiYy/RightData/releases/a",
+            "https://github.com/other/repo/releases/a",
+            "https://evil.example/a",
+            "https://github.com:444/WnagoiYy/RightData/releases/a",
+        ] {
+            assert!(!github_redirect_allowed(
+                &Url::parse(value).unwrap(),
+                "/WnagoiYy/RightData"
+            ));
         }
-        let mut manifest = test_manifest(&format!("https://github.com/WnagoiYy/RightData/releases/download/v1.2.3/rightdata.{INSTALLER_EXTENSION}"));
+        let mut manifest = test_manifest(&format!(
+            "https://github.com/WnagoiYy/RightData/releases/download/v1.2.3/rightdata.{INSTALLER_EXTENSION}"
+        ));
         assert!(resolve_download_url(&manifest_url, &manifest, UpdateSource::Github).is_ok());
-        manifest.download_url = format!("https://github.com/other/repo/releases/download/v1.2.3/rightdata.{INSTALLER_EXTENSION}");
+        manifest.download_url = format!(
+            "https://github.com/other/repo/releases/download/v1.2.3/rightdata.{INSTALLER_EXTENSION}"
+        );
         assert!(resolve_download_url(&manifest_url, &manifest, UpdateSource::Github).is_err());
     }
 
     #[test]
     fn empty_public_configuration_does_not_block_github_fallback() {
-        let manager = UpdateManager::new_with_github(PathBuf::from("updates"), Some(TEST_KEY), Some(""), Some("WnagoiYy/RightData"));
+        let manager = UpdateManager::new_with_github(
+            PathBuf::from("updates"),
+            Some(TEST_KEY),
+            Some(""),
+            Some("WnagoiYy/RightData"),
+        );
         assert!(!manager.public_url_invalid);
         assert!(manager.github_manifest_url.is_some());
     }

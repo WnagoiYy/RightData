@@ -132,7 +132,7 @@ func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 		t.Fatalf("idempotent retry changed receipt: first=%#v retry=%#v", first, retry)
 	}
 	var auditCount int
-	if err := a.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM audit WHERE category='client_export' AND target='owner-export'`).Scan(&auditCount); err != nil || auditCount != 1 {
+	if err := a.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM rdlog.main.audit WHERE category='client_export' AND target='owner-export'`).Scan(&auditCount); err != nil || auditCount != 1 {
 		t.Fatalf("same event wrote %d audit rows: %v", auditCount, err)
 	}
 
@@ -234,14 +234,14 @@ func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 	if err := json.Unmarshal(listed.Data, &events); err != nil || len(events.Items) != 1 || events.Items[0].EventID != first.EventID || events.Items[0].OccurredAt.IsZero() {
 		t.Fatalf("client event log is not searchable: %s err=%v", listed.Data, err)
 	}
-	if _, err := a.DB.ExecContext(testContext(t), `DELETE FROM audit WHERE category='client_export' AND target='owner-export'`); err != nil {
+	if _, err := a.DB.ExecContext(testContext(t), `DELETE FROM rdlog.main.audit WHERE category='client_export' AND target='owner-export'`); err != nil {
 		t.Fatal(err)
 	}
 	_, afterAuditCleanup := postClientEvent(t, client, base, owner.AccessToken, body, http.StatusOK)
 	if *afterAuditCleanup != *first {
 		t.Fatalf("audit cleanup removed stable receipt: first=%#v retry=%#v", first, afterAuditCleanup)
 	}
-	if err := a.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM audit WHERE category='client_export' AND target='owner-export'`).Scan(&auditCount); err != nil || auditCount != 0 {
+	if err := a.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM rdlog.main.audit WHERE category='client_export' AND target='owner-export'`).Scan(&auditCount); err != nil || auditCount != 0 {
 		t.Fatalf("retry recreated cleaned audit row: count=%d err=%v", auditCount, err)
 	}
 
@@ -254,8 +254,6 @@ func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 			t.Fatal(err)
 		}
 		statements := []string{
-			`DROP TABLE client_event_latest`,
-			`DROP TABLE client_events`,
 			`CREATE TABLE client_events (actor_id VARCHAR NOT NULL,event_id VARCHAR NOT NULL,fingerprint VARCHAR NOT NULL,instance_id VARCHAR NOT NULL,category VARCHAR NOT NULL,action VARCHAR NOT NULL,target_id VARCHAR NOT NULL,outcome VARCHAR NOT NULL,occurred_at TIMESTAMP NOT NULL,received_at TIMESTAMP NOT NULL,applied BOOLEAN NOT NULL,audit_id VARCHAR NOT NULL,PRIMARY KEY(actor_id,event_id))`,
 			`CREATE TABLE client_event_latest (actor_id VARCHAR NOT NULL,target_id VARCHAR NOT NULL,stage VARCHAR NOT NULL,event_id VARCHAR NOT NULL,occurred_at TIMESTAMP NOT NULL,PRIMARY KEY(actor_id,target_id,stage))`,
 			`INSERT INTO client_events VALUES ('legacy-user','018f47d2-bb75-7b64-8f12-7bb36b975b68','fingerprint','instance','client_export','file_generation','legacy-job','success',TIMESTAMP '2026-10-22 18:00:00.123456',TIMESTAMP '2026-10-22 18:01:00.000000',true,'audit')`,
@@ -285,7 +283,7 @@ func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 			if dataType != "VARCHAR" {
 				t.Fatalf("%s occurred_at type = %q, want VARCHAR", table, dataType)
 			}
-			if err = migrated.DB.QueryRowContext(testContext(t), `SELECT occurred_at FROM `+table+` LIMIT 1`).Scan(&occurredAt); err != nil {
+			if err = migrated.DB.QueryRowContext(testContext(t), `SELECT occurred_at FROM rdlog.main.`+table+` LIMIT 1`).Scan(&occurredAt); err != nil {
 				t.Fatal(err)
 			}
 			if occurredAt != "2026-10-22T18:00:00.123456Z" {

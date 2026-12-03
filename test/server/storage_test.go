@@ -131,19 +131,21 @@ func TestOpenRefusesMissingStartupState(t *testing.T) {
 		}
 	})
 
-	t.Run("missing database", func(t *testing.T) {
-		dir := runtimeTempDir(t)
-		a := openTestApp(t, dir)
-		if err := a.Close(); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Remove(filepath.Join(dir, "system.duckdb")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := app.Open(testContext(t), app.Config{DataDir: dir, AdminPassword: testAdminPassword}); err == nil {
-			t.Fatal("startup succeeded without the initialized system database")
-		}
-	})
+	for _, filename := range []string{"system.duckdb", "log.duckdb"} {
+		t.Run("missing "+filename, func(t *testing.T) {
+			dir := runtimeTempDir(t)
+			a := openTestApp(t, dir)
+			if err := a.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(filepath.Join(dir, filename)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := app.Open(testContext(t), app.Config{DataDir: dir, AdminPassword: testAdminPassword}); err == nil {
+				t.Fatalf("startup succeeded without %s", filename)
+			}
+		})
+	}
 
 	t.Run("corrupt credential", func(t *testing.T) {
 		dir := runtimeTempDir(t)

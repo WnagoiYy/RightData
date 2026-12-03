@@ -13,6 +13,7 @@ type Config struct {
 	DataDir               string
 	AdminUsername         string
 	AdminPassword         string
+	TestPassword          string
 	QueryTimeout          time.Duration
 	TaskTimeout           time.Duration
 	MaxUploadBytes        int64
@@ -49,10 +50,24 @@ type Database struct {
 	Password string
 }
 type User struct {
-	ID          string   `json:"id"`
-	Username    string   `json:"username"`
-	Permissions []string `json:"permissions"`
-	Disabled    bool     `json:"disabled"`
+	ID                string    `json:"id"`
+	Username          string    `json:"username"`
+	DisplayName       string    `json:"displayName"`
+	Phone             string    `json:"phone"`
+	Email             string    `json:"email"`
+	Company           string    `json:"company"`
+	Department        string    `json:"department"`
+	Section           string    `json:"section"`
+	Position          string    `json:"position"`
+	Builtin           bool      `json:"builtin"`
+	CreatedAt         time.Time `json:"createdAt"`
+	UpdatedAt         time.Time `json:"updatedAt"`
+	Permissions       []string  `json:"permissions"`
+	DirectPermissions []string  `json:"directPermissions"`
+	RoleIDs           []string  `json:"roleIds"`
+	MenuIDs           []string  `json:"menuIds"`
+	activeRoles       []string
+	Disabled          bool `json:"disabled"`
 }
 type APIError struct {
 	Status  int
@@ -67,7 +82,10 @@ func HasPermission(u *User, permission string) bool {
 		return false
 	}
 	for _, p := range u.Permissions {
-		if p == "*" || p == permission {
+		if p == "*" {
+			return true
+		}
+		if p == permission && permissionMenuAllowed(u, permission) {
 			return true
 		}
 	}
@@ -92,7 +110,7 @@ func Require(ctx context.Context, permission string) (*User, error) {
 }
 func IsAPIError(err error) bool { var e *APIError; return errors.As(err, &e) }
 
-// DatasetDB opens only server-registered business files. Callers apply table/row/column policy.
+// DatasetDB opens only server-registered business files. Callers enforce operation capabilities.
 func (a *App) DatasetDB(ctx context.Context, id string) (*Database, error) {
 	return a.datasetDB(ctx, id)
 }
@@ -100,7 +118,7 @@ func (a *App) DatasetDB(ctx context.Context, id string) (*Database, error) {
 func (a *App) Audit(ctx context.Context, userID, category, action, target, outcome string, duration time.Duration) {
 	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, _ = a.DB.ExecContext(logCtx, `INSERT INTO audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`, NewID(), time.Now().UTC(), userID, category, action, target, outcome, duration.Milliseconds(), RequestID(ctx))
+	_, _ = a.DB.ExecContext(logCtx, `INSERT INTO rdlog.main.audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT username FROM users WHERE id=?),''))`, NewID(), time.Now().UTC(), userID, category, action, target, outcome, duration.Milliseconds(), RequestID(ctx), userID)
 }
 
 type querySourceKey struct{}
@@ -130,5 +148,5 @@ func (a *App) QueryAudit(ctx context.Context, datasetID, table, kind, sqlTemplat
 	}
 	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_, _ = a.DB.ExecContext(logCtx, `INSERT INTO query_logs VALUES (?,?,?,?,?,?,?,?,?,?,?)`, NewID(), time.Now().UTC(), u.ID, datasetID, table, QuerySource(ctx), kind, sqlTemplate, outcome, duration.Milliseconds(), RequestID(ctx))
+	_, _ = a.DB.ExecContext(logCtx, `INSERT INTO rdlog.main.query_logs VALUES (?,?,?,?,?,?,?,?,?,?,?,COALESCE(NULLIF(?,''),(SELECT username FROM users WHERE id=?),''))`, NewID(), time.Now().UTC(), u.ID, datasetID, table, QuerySource(ctx), kind, sqlTemplate, outcome, duration.Milliseconds(), RequestID(ctx), u.Username, u.ID)
 }

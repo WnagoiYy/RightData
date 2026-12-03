@@ -1,0 +1,27 @@
+.dacp-workspace {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  width: 100%;
+}
+
+.dacp-workspace:not(.is-active) {
+  visibility: hidden;
+}
+
+.dacp-embed-host {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  overflow: hidden;
+  border: 2px solid #cfe1ff;
+  border-radius: 4px;
+  background: #fff;
+  box-shadow: inset 0 0 0 1px rgba(37, 99, 235, 0.06);
+}
+
+.dacp-embed-host:not(.is-open) {
+  background: #f7fbff;
+}

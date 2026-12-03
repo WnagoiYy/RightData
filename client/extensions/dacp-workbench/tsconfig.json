@@ -1,0 +1,5 @@
+{
+  "extends": "./.wxt/tsconfig.json",
+  "compilerOptions": { "strict": true, "noUncheckedIndexedAccess": true, "types": ["node"] },
+  "exclude": ["**/node_modules", ".output", "backups", "scripts/cent-compat"]
+}

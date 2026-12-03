@@ -144,7 +144,6 @@ func TestCSVImportDistinguishesQuotedNullAndSupportsAllModes(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "imports-db")
 	user := persistedUser(t, a, "importer", "data.write", "jobs.read", "jobs.cancel", "schema.manage")
-	grantTable(t, a, user.ID, "imports-db", "imports", []string{"write"}, []string{"*"}, nil)
 
 	job := createImportAndWait(t, a, user, "append-null-semantics", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "append",
@@ -204,7 +203,6 @@ func TestCSVImportRejectsMoreThan1024Columns(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "imports-db")
 	user := persistedUser(t, a, "wide-importer", "data.write", "jobs.read")
-	grantTable(t, a, user.ID, "imports-db", "imports", []string{"write"}, []string{"id", "segment", "note"}, nil)
 
 	columns := make([]string, 1025)
 	for index := range columns {
@@ -221,7 +219,7 @@ func TestCSVImportRejectsMoreThan1024Columns(t *testing.T) {
 	}
 }
 
-func TestCSVImportRequiresGlobalPermissionAndEnforcesScopedGrant(t *testing.T) {
+func TestCSVImportRequiresCapabilitiesAndIgnoresLegacyScopedGrant(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "imports-db")
 
@@ -234,63 +232,62 @@ func TestCSVImportRequiresGlobalPermissionAndEnforcesScopedGrant(t *testing.T) {
 	})
 	requireAPIError(t, err, 403, "forbidden")
 
-	scoped := persistedUser(t, a, "scoped", "data.write", "jobs.read")
-	grantTable(t, a, scoped.ID, "imports-db", "imports", []string{"write"}, []string{"*"}, app.Filter{Field: "segment", Op: "eq", Value: "a"})
-	job := createImportAndWait(t, a, scoped, "scoped-append-inside", app.ImportJobSpec{
+	capable := persistedUser(t, a, "capable", "data.write", "jobs.read")
+	grantTable(t, a, capable.ID, "imports-db", "imports", []string{"write"}, []string{"id", "segment"}, app.Filter{Field: "segment", Op: "eq", Value: "a"})
+	job := createImportAndWait(t, a, capable, "legacy-filter-append-inside", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "append",
-		UploadID: storeImportCSV(t, a, scoped.ID, "id,segment,note\n9,a,x\n"),
+		UploadID: storeImportCSV(t, a, capable.ID, "id,segment,note\n9,a,x\n"),
 	})
 	requireJobSucceeded(t, job)
-	job = createImportAndWait(t, a, scoped, "scoped-append-outside", app.ImportJobSpec{
+	job = createImportAndWait(t, a, capable, "legacy-filter-append-outside", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "append",
-		UploadID: storeImportCSV(t, a, scoped.ID, "id,segment,note\n10,b,outside\n"),
+		UploadID: storeImportCSV(t, a, capable.ID, "id,segment,note\n10,b,outside\n"),
 	})
-	if job.State != "failed" || !strings.Contains(job.Error, "超出行权限") {
-		t.Fatalf("out-of-scope append was not rejected: state=%s error=%q", job.State, job.Error)
+	requireJobSucceeded(t, job)
+
+	job = createImportAndWait(t, a, capable, "replace-without-schema-manage", app.ImportJobSpec{
+		DatasetID: "imports-db", Table: "imports", Mode: "replace_all",
+		UploadID: storeImportCSV(t, a, capable.ID, "id,segment,note\n11,b,replacement\n"),
+	})
+	if job.State != "failed" || !strings.Contains(job.Error, "没有操作权限") {
+		t.Fatalf("replace_all did not require schema.manage: state=%s error=%q", job.State, job.Error)
 	}
 
-	// A scoped user cannot invoke a mode whose contract is full-table replacement.
-	if _, err := a.DB.Exec(`UPDATE users SET permissions='["data.write","jobs.read","schema.manage"]' WHERE id=?`, scoped.ID); err != nil {
+	if _, err := a.DB.Exec(`UPDATE users SET permissions='["data.write","jobs.read","schema.manage"]' WHERE id=?`, capable.ID); err != nil {
 		t.Fatal(err)
 	}
-	scoped.Permissions = append(scoped.Permissions, "schema.manage")
-	job = createImportAndWait(t, a, scoped, "scoped-replace", app.ImportJobSpec{
+	capable.Permissions = append(capable.Permissions, "schema.manage")
+	job = createImportAndWait(t, a, capable, "legacy-filter-replace", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "replace_all",
-		UploadID: storeImportCSV(t, a, scoped.ID, "id,segment,note\n11,a,replacement\n"),
+		UploadID: storeImportCSV(t, a, capable.ID, "id,segment,note\n11,b,replacement\n"),
 	})
-	if job.State != "failed" || !strings.Contains(job.Error, "完整数据范围") {
-		t.Fatalf("scoped replace_all was not rejected: state=%s error=%q", job.State, job.Error)
-	}
+	requireJobSucceeded(t, job)
 	database, err := a.DatasetDB(testContext(t), "imports-db")
 	if err != nil {
 		t.Fatal(err)
 	}
-	var outside, inside int
-	if err = database.DB.QueryRow(`SELECT count(*) FILTER (WHERE segment='b'), count(*) FILTER (WHERE segment='a') FROM imports`).Scan(&outside, &inside); err != nil {
+	var count int
+	if err = database.DB.QueryRow(`SELECT count(*) FROM imports WHERE id=11 AND segment='b' AND note='replacement'`).Scan(&count); err != nil {
 		t.Fatal(err)
 	}
-	if outside != 1 || inside != 2 {
-		t.Fatalf("scoped replace touched the wrong range: outside=%d inside=%d", outside, inside)
+	if count != 1 {
+		t.Fatalf("replace_all did not replace the table outside the legacy row filter: rows=%d", count)
+	}
+	if err = database.DB.QueryRow(`SELECT count(*) FROM imports`).Scan(&count); err != nil || count != 1 {
+		t.Fatalf("replace_all left %d rows: %v", count, err)
 	}
 
-	job = createImportAndWait(t, a, scoped, "scoped-merge-inside", app.ImportJobSpec{
+	job = createImportAndWait(t, a, capable, "legacy-filter-merge-outside", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "merge", KeyFields: []string{"id"},
-		UploadID: storeImportCSV(t, a, scoped.ID, "id,segment,note\n9,a,updated\n12,a,inserted\n"),
+		UploadID: storeImportCSV(t, a, capable.ID, "id,segment,note\n11,b,updated\n13,b,inserted\n"),
 	})
 	requireJobSucceeded(t, job)
-	job = createImportAndWait(t, a, scoped, "scoped-merge-old-outside", app.ImportJobSpec{
-		DatasetID: "imports-db", Table: "imports", Mode: "merge", KeyFields: []string{"id"},
-		UploadID: storeImportCSV(t, a, scoped.ID, "id,segment,note\n2,b,must-not-update\n"),
-	})
-	if job.State != "failed" {
-		t.Fatalf("merge accessed an old row outside policy: state=%s error=%q", job.State, job.Error)
+	var updated, inserted int
+	if err = database.DB.QueryRow(`SELECT count(*) FILTER (WHERE id=11 AND note='updated'), count(*) FILTER (WHERE id=13 AND note='inserted') FROM imports`).Scan(&updated, &inserted); err != nil {
+		t.Fatal(err)
 	}
-	job = createImportAndWait(t, a, scoped, "scoped-merge-new-outside", app.ImportJobSpec{
-		DatasetID: "imports-db", Table: "imports", Mode: "merge", KeyFields: []string{"id"},
-		UploadID: storeImportCSV(t, a, scoped.ID, "id,segment,note\n13,b,must-not-insert\n"),
-	})
-	if job.State != "failed" || !strings.Contains(job.Error, "超出行权限") {
-		t.Fatalf("merge inserted a row outside policy: state=%s error=%q", job.State, job.Error)
+	if updated != 1 || inserted != 1 {
+		t.Fatalf("merge did not update and insert outside the legacy row filter: updated=%d inserted=%d", updated, inserted)
 	}
 }
 
@@ -358,7 +355,6 @@ func TestCancelImportEndsInAConsistentTerminalState(t *testing.T) {
 	defer a.Close()
 	prepareImportDataset(t, a, "imports-db")
 	user := persistedUser(t, a, "cancel-user", "data.write", "jobs.read", "jobs.cancel")
-	grantTable(t, a, user.ID, "imports-db", "imports", []string{"write"}, []string{"*"}, nil)
 	var csv strings.Builder
 	csv.WriteString("id,segment,note\n")
 	for i := 1000; i < 6000; i++ {
@@ -527,12 +523,20 @@ func TestDuckDBEncryptedCopyPrimitive(t *testing.T) {
 	}
 }
 
-func TestExportJobPreservesPolicyPrecisionAndCompletionDigest(t *testing.T) {
+func TestExportJobRequiresCapabilityAndIgnoresLegacyScopedGrant(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
+	withoutExport := persistedUser(t, a, "export-without-capability", "data.read", "jobs.read")
+	grantTable(t, a, withoutExport.ID, "sales-db", "sales", []string{"read", "export"}, []string{"id"}, app.Filter{Field: "region", Op: "eq", Value: "north"})
+	controller := &app.JobsController{App: a}
+	_, err := controller.CreateExportJob(userContext(t, withoutExport), &app.CreateExportJobReq{
+		ExportJobSpec:  app.ExportJobSpec{DatasetID: "sales-db", Table: "sales", Fields: []string{"id"}},
+		IdempotencyKey: "export-capability-required",
+	})
+	requireAPIError(t, err, 403, "forbidden")
+
 	user := persistedUser(t, a, "export-user", "data.read", "data.export", "jobs.read")
 	grantTable(t, a, user.ID, "sales-db", "sales", []string{"read", "export"}, []string{"id", "region", "amount"}, app.Filter{Field: "region", Op: "eq", Value: "north"})
-	controller := &app.JobsController{App: a}
 	ctx := userContext(t, user)
 	request := &app.CreateExportJobReq{
 		ExportJobSpec:  app.ExportJobSpec{DatasetID: "sales-db", Table: "sales", Fields: []string{"id", "region", "amount"}},
@@ -578,7 +582,7 @@ func TestExportJobPreservesPolicyPrecisionAndCompletionDigest(t *testing.T) {
 	if err = json.Unmarshal([]byte(raw), &artifact); err != nil {
 		t.Fatal(err)
 	}
-	if artifact.TotalRows != 1 || artifact.Path == "" || artifact.SHA256 == "" {
+	if artifact.TotalRows != 2 || artifact.Path == "" || artifact.SHA256 == "" {
 		t.Fatalf("invalid export artifact: %#v", artifact)
 	}
 	data, err := os.ReadFile(artifact.Path)
@@ -597,11 +601,37 @@ func TestExportJobPreservesPolicyPrecisionAndCompletionDigest(t *testing.T) {
 		t.Fatalf("invalid export footer: %v", err)
 	}
 	digest := sha256.Sum256(data[:footerStart])
-	if footer.Type != "complete" || !footer.Complete || footer.TotalRows != 1 || footer.SHA256 != hex.EncodeToString(digest[:]) || artifact.SHA256 != footer.SHA256 {
+	if footer.Type != "complete" || !footer.Complete || footer.TotalRows != 2 || footer.SHA256 != hex.EncodeToString(digest[:]) || artifact.SHA256 != footer.SHA256 {
 		t.Fatalf("invalid export completion proof: artifact=%#v footer=%#v", artifact, footer)
 	}
-	if !bytes.Contains(data, []byte(`9007199254740993`)) || !bytes.Contains(data, []byte(`10.25`)) || bytes.Contains(data, []byte(`south-secret`)) || bytes.Contains(data, []byte(`9007199254740994`)) {
-		t.Fatalf("export lost precision or bypassed row policy: %s", data)
+	amounts := make(map[string]string)
+	for _, line := range bytes.Split(bytes.TrimSuffix(data[:footerStart], []byte("\n")), []byte("\n")) {
+		var chunk struct {
+			Type string              `json:"type"`
+			Rows [][]json.RawMessage `json:"rows"`
+		}
+		if err = json.Unmarshal(line, &chunk); err != nil {
+			t.Fatalf("invalid export chunk: %v", err)
+		}
+		if chunk.Type != "chunk" {
+			continue
+		}
+		for _, row := range chunk.Rows {
+			if len(row) != 3 {
+				t.Fatalf("invalid export row: %s", row)
+			}
+			var id, amount string
+			if err = json.Unmarshal(row[0], &id); err != nil {
+				t.Fatalf("invalid exported id: %v", err)
+			}
+			if err = json.Unmarshal(row[2], &amount); err != nil {
+				t.Fatalf("invalid exported amount: %v", err)
+			}
+			amounts[id] = amount
+		}
+	}
+	if len(amounts) != 2 || amounts["9007199254740993"] != "10.25" || amounts["9007199254740994"] != "20.5" || bytes.Contains(data, []byte(`north-secret`)) || bytes.Contains(data, []byte(`south-secret`)) {
+		t.Fatalf("export lost precision, fields, or rows: %s", data)
 	}
 
 	conflict := *request

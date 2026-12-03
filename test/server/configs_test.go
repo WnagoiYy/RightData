@@ -59,18 +59,29 @@ func TestConfigOptimisticVersionIdempotencyAndExecutionPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed.Items) != 1 || listed.Items[0].OwnerID != owner.ID || listed.Items[0].Version != updated.Version {
-		t.Fatalf("config list is inconsistent after cross-user update: %#v", listed.Items)
+	matches := 0
+	for _, item := range listed.Items {
+		if item.ID == first.ID {
+			matches++
+			if item.OwnerID != owner.ID || item.Version != updated.Version {
+				t.Fatalf("listed config differs from cross-user update: listed=%#v updated=%#v", item, updated)
+			}
+		}
+	}
+	if matches != 1 {
+		t.Fatalf("updated config appears %d times in query list: %#v", matches, listed.Items)
 	}
 
 	result, err := controller.Execute(userContext(t, reader), &app.DefinitionExecuteReq{ID: first.ID})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Total != 1 || len(result.Rows) != 1 || result.Rows[0]["region"] != "north" {
-		t.Fatalf("saved query did not use the execution user's row policy: %#v", result)
+	if result.Total != 2 || len(result.Rows) != 2 || result.Rows[0]["region"] != "north" || result.Rows[1]["region"] != "south" {
+		t.Fatalf("legacy personal grant restricted saved-query execution: %#v", result)
 	}
-	if _, ok := result.Rows[0]["secret"]; ok {
-		t.Fatalf("saved query exposed a column outside the execution user's grant: %#v", result.Rows[0])
+	for _, row := range result.Rows {
+		if _, ok := row["secret"]; ok {
+			t.Fatalf("saved query returned a column outside its business projection: %#v", row)
+		}
 	}
 }

@@ -133,9 +133,22 @@ async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
     let (mut tunnel, _, peer_id) = match service.connect_backend(&config).await {
         Ok(value) => value,
         Err(error) => {
-            let _ = client
-                .write_all(
-                    b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+            let body = serde_json::json!({"code":"backend_unavailable", "message":"暂时无法连接服务，请稍后重试", "data":null}).to_string();
+            let response = format!(
+                "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = client.write_all(response.as_bytes()).await;
+            service
+                .log(
+                    "connect",
+                    &error.to_string(),
+                    "failed",
+                    started.elapsed(),
+                    None,
+                    0,
+                    0,
                 )
                 .await;
             return Err(error);

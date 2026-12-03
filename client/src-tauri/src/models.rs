@@ -96,12 +96,8 @@ pub struct ProbeResult {
 pub struct LoginInput {
     pub username: String,
     pub password: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub remember: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize)]

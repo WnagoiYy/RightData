@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>销售脉搏</title>
+  <link rel="stylesheet" href="./screen.css">
+</head>
+<body>
+  <main class="sales-screen">
+    <header class="topbar">
+      <div class="identity">
+        <span class="mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <div><strong>销售脉搏</strong><span id="range">最近 120 天</span></div>
+      </div>
+      <div class="filters" aria-label="数据筛选">
+        <label><span>区域</span><select id="region"><option value="">全部区域</option></select></label>
+        <label><span>商品</span><select id="product"><option value="">全部商品</option></select></label>
+        <button id="refresh" type="button">刷新数据</button>
+      </div>
+      <output id="status" aria-live="polite">等待数据</output>
+    </header>
+
+    <section class="hero" aria-label="销售概览">
+      <article class="revenue">
+        <span class="eyebrow">成交金额</span>
+        <strong id="revenue">--</strong>
+        <div class="revenue-meta"><span id="orders">-- 笔订单</span><span id="average">客单价 --</span></div>
+        <div class="pulse" aria-hidden="true"><span></span></div>
+      </article>
+      <article class="trend-panel">
+        <div class="panel-head"><span>日销售走势</span><strong id="trend-peak">峰值 --</strong></div>
+        <svg id="trend" role="img" aria-label="每日销售金额折线图" viewBox="0 0 720 180" preserveAspectRatio="none"></svg>
+        <div class="axis"><span id="trend-start">--</span><span id="trend-end">--</span></div>
+      </article>
+      <article class="health">
+        <span class="eyebrow">订单进度</span>
+        <div class="completion"><strong id="completion">--</strong><span>已完成</span></div>
+        <div id="status-bars" class="status-bars"></div>
+      </article>
+    </section>
+
+    <section class="details">
+      <article class="region-panel">
+        <div class="panel-head"><span>区域贡献</span><em>销售金额占比</em></div>
+        <div id="regions" class="ranking"></div>
+      </article>
+      <article class="product-panel">
+        <div class="panel-head"><span>商品结构</span><em>成交金额</em></div>
+        <div id="products" class="product-grid"></div>
+      </article>
+      <article class="orders-panel">
+        <div class="panel-head"><span>最新订单</span><em id="order-note">按日期排序</em></div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>日期</th><th>商品</th><th>区域</th><th>状态</th><th class="number">金额</th></tr></thead>
+            <tbody id="latest"><tr><td colspan="5" class="empty">正在载入</td></tr></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  </main>
+  <script type="module" src="./screen.js"></script>
+</body>
+</html>

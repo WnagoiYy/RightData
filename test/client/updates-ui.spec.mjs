@@ -11,6 +11,8 @@ test('installer starts only after verified download and explicit install confirm
   expect(control.requests.some(item => item.command === 'client_update_install')).toBe(false);
   await page.getByRole('button', { name: '下载并校验' }).click();
   await expect(page.getByText('安装包签名和完整性校验通过')).toBeVisible();
+  await expect(page.locator('.ant-notification-notice')).toHaveCount(1);
+  await expect(page.locator('.ant-modal-body .ant-alert')).toHaveCount(0);
   expect(control.requests.some(item => item.command === 'client_update_install')).toBe(false);
   await page.getByRole('button', { name: '安装更新' }).click();
   await page.getByRole('button', { name: '启动安装' }).click();

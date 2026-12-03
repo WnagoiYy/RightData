@@ -9,6 +9,7 @@
 | macOS Intel | macos-15-intel | `.dmg` |
 | 后端 Windows x64 | windows-latest | 签名 `.zip`，含离线 DuckDB 扩展 |
 | 后端 Linux x64 | ubuntu-latest / manylinux_2_28 | 签名 `.tar.gz`，含离线扩展及 systemd 安装脚本 |
+| 后端 Linux ARM64 | ubuntu-latest / Debian 12 交叉构建 | 签名 `RightDataServer-<version>-linux-arm64.tar.gz`，含离线扩展和包内 SHA-256 |
 
 包均不包含 WebView 运行时。Windows 使用已安装的系统 WebView2，macOS 使用系统 WebKit；macOS 最低声明版本为 12.0。应用与内嵌网络服务均按目标原生架构构建。
 
@@ -20,7 +21,9 @@
 4. 后端执行 Go vet、构建及完整集成测试，并打包所需依赖。
 5. 构建最终包、生成更新签名和清单，三个客户端和后端全部成功后才一次发布 Release。已有同名版本不会被覆盖。
 
-若五个构建任务均成功、只有发布步骤失败，可运行 `Publish verified build`，填写原构建 run ID。该流程核对同仓库发布工作流、五个构建结果和版本标签后复用原包，不重新编译，也不覆盖已有 Release。
+若六个构建任务均成功、只有发布步骤失败，可运行 `Publish verified build`，填写原构建 run ID。该流程核对同仓库发布工作流、六个构建结果和版本标签后复用原包，不重新编译，也不覆盖已有 Release。
+
+Linux ARM64 包沿用手机部署目录结构。构建任务解包检查 `SHA256SUMS`、验证服务端和扩展都是 AArch64，并通过 QEMU 启动解包后的服务，确认能加载随包附带的 httpfs、初始化临时数据库并通过健康检查。GitHub Actions 只生成和发布产物，手机部署仍由本机通过 EasyTier 执行。
 
 ## 构建测试与缓存
 
@@ -32,9 +35,11 @@ CI 固定使用已验证的 Rust 1.99.1。网络服务缓存放在 `client/netwo
 
 `sign-release.mjs` 使用标准 Ed25519/BLAKE2b 生成 Minisign 预哈希签名；测试夹具由原生 `minisign-verify` 验证，避免仅由签名脚本自身验证。
 
-发布成功后自动运行 Verify published release，也可手动运行或在本机执行 `node deploy/github/verify-release.mjs`。它通过 latest URL 获取五份清单，重新下载三个客户端包和两个后端包，与 GitHub 资产大小/摘要对照，并独立校验 Ed25519 包签名、trusted comment 签名和 `.minisig` 附件。只使用公开公钥，不读取发布私钥。本机需要 curl 访问代理时可设置 `RIGHTDATA_VERIFY_CURL=1`。dacp 无 GitHub 网络，使用本机下载并通过 [SSH 部署脚本](../server/README.md) 传输；GitHub 不直接连接私网主机。
+发布成功后自动运行 Verify published release，也可手动运行或在本机执行 `node deploy/github/verify-release.mjs`。它通过 latest URL 获取六份清单，重新下载三个客户端包和三个后端包，与 GitHub 资产大小/摘要对照，并独立校验 Ed25519 包签名、trusted comment 签名和 `.minisig` 附件。只使用公开公钥，不读取发布私钥。本机需要 curl 访问代理时可设置 `RIGHTDATA_VERIFY_CURL=1`。dacp 无 GitHub 网络，使用本机下载并通过 [SSH 部署脚本](../server/README.md) 传输；GitHub 不直接连接私网主机。
 
 ## 本机构建
+
+在 Windows 项目根目录执行 `./deploy/release-and-deploy.ps1` 可构建 x64 安装包和 Linux ARM64 服务端包，部署到手机并通过 EasyTier 核对运行版本，然后推送已审查的发布提交及版本标签。执行前需在发布检出目录提交同版本源码。只打包及部署本地端时使用 `-LocalOnly`。
 
 在对应目标系统安装 Node.js、Rust 与系统开发工具，执行 `npm ci --prefix client`。设置发布签名 Secret 环境变量后，在项目根目录运行：
 

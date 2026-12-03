@@ -45,7 +45,7 @@ type DownloadScreenVersionReq struct {
 type DownloadScreenVersionRes struct{}
 
 func (c *ScreensController) Upload(ctx context.Context, req *UploadScreenVersionReq) (*ScreenVersion, error) {
-	user, err := Require(ctx, "config.write")
+	user, err := RequirePage(ctx, "config.write", "screen-resources")
 	if err != nil {
 		return nil, err
 	}
@@ -60,7 +60,7 @@ func (c *ScreensController) Upload(ctx context.Context, req *UploadScreenVersion
 }
 
 func (c *ScreensController) Versions(ctx context.Context, req *ListScreenVersionsReq) (*ListScreenVersionsRes, error) {
-	user, err := Require(ctx, "config.write")
+	user, err := RequirePage(ctx, "config.write", "screen-resources")
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +72,7 @@ func (c *ScreensController) Versions(ctx context.Context, req *ListScreenVersion
 }
 
 func (c *ScreensController) Publish(ctx context.Context, req *PublishScreenReq) (*ScreenPublication, error) {
-	user, err := Require(ctx, "config.write")
+	user, err := RequirePage(ctx, "config.write", "screen-resources")
 	if err != nil {
 		return nil, err
 	}

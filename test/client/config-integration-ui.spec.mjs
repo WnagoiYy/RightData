@@ -143,10 +143,6 @@ test('真实后端配置经菜单授权查看，停用后客户端清除旧数�
       method: 'PUT',
       body: { permissions: ['resources.read', 'data.read'], disabled: false },
     });
-    await request(base, adminToken, `/api/v1/users/${encodeURIComponent(viewer.id)}/grants`, {
-      method: 'PUT',
-      body: { datasetId: dataFile.id, table: 'config_rows', operations: ['read'], columns: ['*'], rowFilter: null },
-    });
 
     const viewerSession = await request(base, '', '/api/v1/auth/login', {
       method: 'POST',

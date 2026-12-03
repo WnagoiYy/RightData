@@ -1,0 +1,17 @@
+.dplus-open-tabs,.dplus-open-footer { display:none; }
+.dplus-sql-tabs #sidebar { display:flex;flex-direction:column;min-height:0;overflow:hidden; }
+.dplus-sql-tabs #sidebar > .show-more { flex:none; }
+.dplus-sql-tabs #sidebar > .menu-content { flex:none;height:var(--dp-menu-height)!important;max-height:calc(100% - 110px);min-height:0; }
+.dplus-sql-tabs #sidebar > .dplus-open-tabs { display:flex;flex:1;min-height:0;flex-direction:column;overflow:auto;overscroll-behavior:contain;border-top:1px solid #dfe7f1;padding:8px 6px;gap:4px; }
+.dplus-open-tabs button { flex:1;min-width:0;display:block;box-sizing:border-box;border:0;border-left:2px solid transparent;border-radius:3px;background:transparent;color:#475669;font:12px/18px 'Microsoft YaHei',sans-serif;text-align:left;padding:4px 6px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer; }
+.dplus-open-row { display:flex;flex:none;align-items:center;min-width:0;height:28px; }
+.dplus-tab-rename { width:0;flex:1;min-width:0;height:26px;padding:3px 5px;border:1px solid #398cf4;border-radius:3px;font:12px/18px 'Microsoft YaHei',sans-serif;outline:none; }
+.dplus-open-row .dplus-tab-close { flex:none;width:24px;padding:4px;text-align:center;color:#8995a6;font-size:17px; }
+.dplus-open-tabs button:hover { background:#eaf0f7; }
+.dplus-open-tabs button.is-active { background:#e1edfc;border-left-color:#398cf4;color:#2168b8; }
+.dplus-open-tabs button:focus-visible { outline:2px solid #398cf4;outline-offset:-2px; }
+.dplus-sql-tabs #sidebar > .dplus-open-footer { display:block;flex:none;padding:8px 6px;border-top:1px solid #dfe7f1; }
+.dplus-open-footer .dplus-new-query { display:flex;align-items:center;justify-content:center;gap:6px;width:100%;height:30px;box-sizing:border-box;border:1px solid #cbdcf0;border-radius:3px;background:#eaf2fc;color:#2168b8;font:12px/18px 'Microsoft YaHei',sans-serif;cursor:pointer; }
+.dplus-new-query > span { font-size:18px;line-height:18px; }
+.dplus-open-footer .dplus-new-query:hover { background:#e1edfc;border-color:#a7c7ec; }
+.dplus-open-footer .dplus-new-query:focus-visible { outline:2px solid #398cf4;outline-offset:1px; }

@@ -1,0 +1,139 @@
+import { test, expect } from '../../client/node_modules/@playwright/test/index.mjs';
+import { installNativeMock } from './mock-native.mjs';
+
+const fields = [
+  ['order_id', 'BIGINT'], ['order_date', 'DATE'], ['region', 'VARCHAR'], ['product', 'VARCHAR'],
+  ['quantity', 'INTEGER'], ['unit_price', 'DECIMAL(12,2)'], ['amount', 'DECIMAL(14,2)'], ['status', 'VARCHAR'],
+].map(([name, dataType], ordinal) => ({ name, dataType, ordinal, nullable: ordinal !== 0, primaryKey: ordinal === 0 }));
+
+async function setup(page, count = 1000) {
+  const control = await installNativeMock(page, { fields });
+  control.rows = Array.from({ length: count }, (_, index) => ({
+    order_id: String(index + 1), order_date: '2026-10-23', region: '华东', product: `无线鼠标 ${index + 1}`,
+    quantity: index % 9 + 1, unit_price: '128.50', amount: '1028.00', status: '已完成',
+  }));
+  await page.goto('/#data');
+  await expect(page.getByRole('button', { name: /查询$/ })).toBeEnabled();
+  return control;
+}
+
+async function expectResultFilled(page) {
+  await expect.poll(() => page.locator('.rd-result-panel').evaluate(panel => {
+    const body = panel.querySelector('.ant-table-tbody-virtual-holder, .ant-table-body');
+    if (!body) return Infinity;
+    const footer = panel.querySelector('.rd-result-footer');
+    const expectedBottom = footer ? footer.getBoundingClientRect().top : panel.getBoundingClientRect().bottom;
+    return Math.abs(expectedBottom - body.getBoundingClientRect().bottom);
+  })).toBeLessThanOrEqual(5);
+}
+
+test('SQL uses a local light editor and resizes without losing the current query or result', async ({ page }, testInfo) => {
+  const errors = [], remote = [];
+  page.on('pageerror', error => errors.push(error.message));
+  await page.route('**/*', route => {
+    const url = new URL(route.request().url());
+    if (['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || ['data:', 'blob:'].includes(url.protocol)) return route.continue();
+    remote.push(url.href); return route.abort();
+  });
+  const control = await setup(page);
+  await page.getByText('SQL', { exact: true }).click();
+  const editor = page.getByLabel('SQL 查询编辑器');
+  await expect(editor).toBeVisible();
+  const sql = 'SELECT order_id, product, amount FROM "权益明细" WHERE region = \'华东\' LIMIT 1000';
+  await editor.focus();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.insertText(sql);
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(() => control.requests.filter(request => request.path?.endsWith('/sql:query')).at(-1)?.body.sql).toBe(sql);
+  await expect(page.locator('.rd-result-cell').filter({ hasText: /^无线鼠标 1$/ })).toBeVisible();
+  await expect(page.locator('.rd-sql-source .monaco-editor')).toHaveCSS('background-color', /^rgb\(25[0-5], 25[0-5], 25[0-5]\)$/);
+  await expect.poll(() => page.locator('.rd-sql-source .view-line span').evaluateAll(nodes => new Set(nodes.map(node => getComputedStyle(node).color)).size)).toBeGreaterThan(1);
+  await expectResultFilled(page);
+  await expect(page.locator('.rd-result-table .ant-table-tbody-virtual-scrollbar-horizontal')).toHaveCount(0);
+
+  const separator = page.getByRole('separator', { name: '调整查询区高度' });
+  const initial = Number(await separator.getAttribute('aria-valuenow'));
+  const box = await separator.boundingBox();
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down(); await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + 100, { steps: 8 }); await page.mouse.up();
+  await expect.poll(async () => Number(await separator.getAttribute('aria-valuenow'))).toBe(initial + 100);
+  await expectResultFilled(page);
+  await separator.press('ArrowUp');
+  await expect(separator).toHaveAttribute('aria-valuenow', String(initial + 84));
+  await expectResultFilled(page);
+  await page.mouse.move(10, 10);
+  await page.screenshot({ path: testInfo.outputPath('sql-desktop.png'), animations: 'disabled' });
+
+  const holder = page.locator('.rd-result-table .ant-table-tbody-virtual-holder');
+  await expect.poll(() => page.locator('.rd-result-table .ant-table-row').count()).toBeLessThan(60);
+  await holder.evaluate(element => { element.scrollTop = element.scrollHeight; });
+  await expect(page.locator('.rd-result-cell').filter({ hasText: /^无线鼠标 1000$/ })).toBeVisible();
+  await expect(page.locator('.rd-result-cell').filter({ hasText: /^无线鼠标 1$/ })).toHaveCount(0);
+  const metrics = await page.locator('.rd-result-table').evaluate(element => ({
+    rows: element.querySelectorAll('.ant-table-row').length,
+    cells: element.querySelectorAll('.rd-result-cell').length,
+    widths: [...element.querySelectorAll('.ant-table-header th')].map(header => header.getBoundingClientRect().width),
+    height: element.querySelector('.ant-table-tbody-virtual-holder').clientHeight,
+  }));
+  await testInfo.attach('query-render-metrics', { body: JSON.stringify(metrics), contentType: 'application/json' });
+  expect(metrics.widths.reduce((sum, width) => sum + width, 0)).toBeLessThan(1150);
+  expect(await page.locator('.rd-column-heading b, .rd-column-heading small').evaluateAll(nodes => nodes.every(node => node.scrollWidth <= node.clientWidth + 1))).toBe(true);
+
+  await page.getByText('条件查询', { exact: true }).click();
+  await expect(separator).toHaveAttribute('aria-valuenow', '112');
+  await page.getByText('SQL', { exact: true }).click();
+  await expect(separator).toHaveAttribute('aria-valuenow', String(initial + 84));
+  await expect(page.getByLabel('SQL 查询编辑器')).toBeVisible();
+  await page.getByLabel('SQL 查询编辑器').focus();
+  await page.keyboard.press('Control+Enter');
+  await expect.poll(() => control.requests.filter(request => request.path?.endsWith('/sql:query')).length).toBe(2);
+  expect(control.requests.filter(request => request.path?.endsWith('/sql:query')).at(-1).body.sql).toBe(sql);
+
+  for (const viewport of [{ width: 980, height: 640 }, { width: 390, height: 844 }]) {
+    await page.setViewportSize(viewport);
+    await expectResultFilled(page);
+    expect(await page.locator('.rd-result-cell[title="2026-10-23"]').first().evaluate(cell => cell.scrollWidth <= cell.clientWidth + 1)).toBe(true);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
+    if (viewport.width === 390) await page.locator('.rd-result-panel').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: testInfo.outputPath(`sql-${viewport.width}.png`), fullPage: true, animations: 'disabled' });
+  }
+  expect(errors).toEqual([]);
+  expect(remote).toEqual([]);
+});
+
+test('结果表格 keeps fixed actions aligned, supports editing and fills empty and filtered results', async ({ page }, testInfo) => {
+  const control = await setup(page, 200);
+  await page.getByRole('button', { name: /查询$/ }).click();
+  await expect(page.locator('.rd-result-cell').filter({ hasText: /^无线鼠标 1$/ })).toBeVisible();
+  await expectResultFilled(page);
+  await page.getByRole('button', { name: '编辑记录', exact: true }).first().click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(page.getByRole('dialog').getByLabel(/product/)).toHaveValue('无线鼠标 1');
+  await page.getByRole('button', { name: '取消', exact: true }).click();
+  await page.setViewportSize({ width: 980, height: 640 });
+  await expectResultFilled(page);
+  const holder = page.locator('.rd-result-table .ant-table-tbody-virtual-holder');
+  await holder.hover();
+  await page.mouse.wheel(600, 0);
+  await expect.poll(() => page.locator('.rd-result-table .ant-table-header').evaluate(element => element.scrollLeft)).toBeGreaterThan(0);
+  const firstEdit = page.getByRole('button', { name: '编辑记录', exact: true }).first();
+  await expect(firstEdit).toBeVisible();
+  await expect.poll(() => page.locator('.rd-result-table').evaluate(element => {
+    const headers = [...element.querySelectorAll('.ant-table-header th')];
+    const cells = [...element.querySelector('.ant-table-row').children];
+    return Math.max(...headers.map((header, index) => Math.abs(header.getBoundingClientRect().left - cells[index].getBoundingClientRect().left)));
+  })).toBeLessThan(2);
+  await page.screenshot({ path: testInfo.outputPath('structured-980.png'), animations: 'disabled' });
+
+  control.rows = [];
+  await page.getByRole('button', { name: /查询$/ }).click();
+  await expect(page.locator('.rd-result-table .ant-table-placeholder')).toBeVisible();
+  await expectResultFilled(page);
+  await expect.poll(() => page.locator('.rd-result-table .ant-table-body').evaluate(body => body.scrollHeight - body.clientHeight)).toBe(0);
+  control.rows = [{ order_id: '1', order_date: '2026-10-23', region: null, product: 'A'.repeat(300), quantity: 1, unit_price: '1.00', amount: '1.00', status: '已完成' }];
+  await page.getByRole('button', { name: /查询$/ }).click();
+  await expect(page.locator('.rd-result-table .rd-null')).toHaveText('NULL');
+  await expectResultFilled(page);
+  expect(await page.locator('.rd-result-table .ant-table-row').count()).toBe(1);
+  await expect(page.locator('.rd-result-cell[title="' + 'A'.repeat(300) + '"]')).toHaveCount(1);
+});

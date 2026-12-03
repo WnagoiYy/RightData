@@ -16,6 +16,7 @@ const SESSION_AAD: &[u8] = b"rightdata/client-session/v1";
 #[serde(rename_all = "camelCase", default)]
 struct SettingsMigrations {
     discovery_default_v1: bool,
+    published_addresses: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -33,6 +34,7 @@ impl SettingsDocument {
             settings,
             migrations: SettingsMigrations {
                 discovery_default_v1: true,
+                published_addresses: crate::build_defaults::published_address_stamp(),
             },
         }
     }
@@ -73,8 +75,14 @@ impl Storage {
             return Ok(ConnectionSettings::default());
         }
         let bytes = fs::read(&path).map_err(|_| TransportError::storage("无法读取连接设置"))?;
-        let mut document: SettingsDocument = serde_json::from_slice(&bytes)
+        let mut document: SettingsDocument = crate::connection_address::decode_document(&bytes)
             .map_err(|_| TransportError::storage("连接设置已损坏"))?;
+        crate::build_defaults::apply_published_addresses(
+            &mut document.migrations.published_addresses,
+            &mut document.settings.server_url,
+            &mut document.settings.discovery_url,
+            &mut document.settings.bound_instance_id,
+        );
         if !document.migrations.discovery_default_v1 {
             if document
                 .settings
@@ -86,8 +94,10 @@ impl Storage {
                     Some(crate::build_defaults::DISCOVERY_URL.to_string());
             }
             document.migrations.discovery_default_v1 = true;
-            let migrated = serde_json::to_vec_pretty(&document)
-                .map_err(|_| TransportError::storage("无法编码连接设置"))?;
+        }
+        let migrated = crate::connection_address::encode_document(&document)
+            .map_err(|_| TransportError::storage("无法编码连接设置"))?;
+        if migrated != bytes {
             self.atomic_write(&path, &migrated)?;
         }
         Ok(document.settings)
@@ -98,13 +108,56 @@ impl Storage {
     }
 
     pub fn save_settings(&self, settings: &ConnectionSettings) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(&SettingsDocument::current(settings.clone()))
-            .map_err(|_| TransportError::storage("无法编码连接设置"))?;
+        let bytes = crate::connection_address::encode_document(&SettingsDocument::current(
+            settings.clone(),
+        ))
+        .map_err(|_| TransportError::storage("无法编码连接设置"))?;
         self.atomic_write(&self.root.join("connection.json"), &bytes)
     }
 
     pub fn load_session(&self) -> Result<Option<StoredSession>> {
-        let path = self.root.join("session.enc");
+        let Some(plaintext) = self.load_protected("session.enc", SESSION_AAD)? else {
+            return Ok(None);
+        };
+        serde_json::from_slice(&plaintext)
+            .map(Some)
+            .map_err(|_| TransportError::storage("登录恢复信息已损坏"))
+    }
+
+    pub fn load_dacp_credential(&self) -> Result<Option<Zeroizing<String>>> {
+        self.load_protected("credential.enc", b"rightdata/dacp-credential/v1")?
+            .map(|bytes| {
+                String::from_utf8(bytes.to_vec())
+                    .map(Zeroizing::new)
+                    .map_err(|_| TransportError::storage("本机 DACP 凭证已损坏"))
+            })
+            .transpose()
+    }
+
+    pub fn save_dacp_credential(&self, credential: &str) -> Result<()> {
+        self.save_protected(
+            "credential.enc",
+            b"rightdata/dacp-credential/v1",
+            credential.as_bytes(),
+        )
+    }
+
+    pub fn load_app_secret(&self, name: &str, aad: &[u8]) -> Result<Option<Zeroizing<String>>> {
+        self.load_protected(name, aad)?
+            .map(|bytes| {
+                String::from_utf8(bytes.to_vec())
+                    .map(Zeroizing::new)
+                    .map_err(|_| TransportError::storage("本机配置已损坏"))
+            })
+            .transpose()
+    }
+
+    pub fn save_app_secret(&self, name: &str, aad: &[u8], value: &str) -> Result<()> {
+        self.save_protected(name, aad, value.as_bytes())
+    }
+
+    fn load_protected(&self, name: &str, aad: &[u8]) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let path = self.root.join(name);
         if !path.exists() {
             return Ok(None);
         }
@@ -122,32 +175,33 @@ impl Storage {
                 nonce,
                 aes_gcm::aead::Payload {
                     msg: &encrypted[20..],
-                    aad: SESSION_AAD,
+                    aad,
                 },
             )
             .map_err(|_| TransportError::storage("登录恢复信息无法解密"))?;
-        let plaintext = Zeroizing::new(plaintext);
-        serde_json::from_slice(&plaintext)
-            .map(Some)
-            .map_err(|_| TransportError::storage("登录恢复信息已损坏"))
+        Ok(Some(Zeroizing::new(plaintext)))
     }
 
     pub fn save_session(&self, session: &StoredSession) -> Result<()> {
-        let key = self.read_or_create_key(true)?;
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .map_err(|_| TransportError::storage("无法初始化本地凭据保护"))?;
         let plaintext = Zeroizing::new(
             serde_json::to_vec(session)
                 .map_err(|_| TransportError::storage("无法编码登录恢复信息"))?,
         );
+        self.save_protected("session.enc", SESSION_AAD, &plaintext)
+    }
+
+    fn save_protected(&self, name: &str, aad: &[u8], plaintext: &[u8]) -> Result<()> {
+        let key = self.read_or_create_key(true)?;
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|_| TransportError::storage("无法初始化本地凭据保护"))?;
         let mut nonce_bytes = [0_u8; 12];
         rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
         let ciphertext = cipher
             .encrypt(
                 Nonce::from_slice(&nonce_bytes),
                 aes_gcm::aead::Payload {
-                    msg: &plaintext,
-                    aad: SESSION_AAD,
+                    msg: plaintext,
+                    aad,
                 },
             )
             .map_err(|_| TransportError::storage("无法保护登录恢复信息"))?;
@@ -155,7 +209,7 @@ impl Storage {
         output.extend_from_slice(SESSION_MAGIC);
         output.extend_from_slice(&nonce_bytes);
         output.extend_from_slice(&ciphertext);
-        self.atomic_write(&self.root.join("session.enc"), &output)
+        self.atomic_write(&self.root.join(name), &output)
     }
 
     pub fn delete_session(&self) -> Result<()> {
@@ -235,6 +289,44 @@ mod tests {
     }
 
     #[test]
+    fn dacp_credential_is_encrypted_and_separate_from_application_session() {
+        let root = test_root("dacp-credential");
+        let storage = Storage::new(root.clone()).unwrap();
+        let session = StoredSession {
+            instance_id: "test".into(),
+            access_token: "application-session".into(),
+            refresh_token: "application-refresh".into(),
+            access_expires_at_ms: 123,
+            user: serde_json::json!({"id":"user-a"}),
+            remember: true,
+        };
+        storage.save_session(&session).unwrap();
+        let original = fs::read(root.join("session.enc")).unwrap();
+        storage.save_dacp_credential("dacp-test-session").unwrap();
+        assert_eq!(
+            storage.load_dacp_credential().unwrap().unwrap().as_str(),
+            "dacp-test-session"
+        );
+        assert!(
+            !fs::read(root.join("credential.enc"))
+                .unwrap()
+                .windows(b"dacp-test-session".len())
+                .any(|bytes| bytes == b"dacp-test-session")
+        );
+        assert_eq!(fs::read(root.join("session.enc")).unwrap(), original);
+        storage
+            .save_dacp_credential("updated-test-session")
+            .unwrap();
+        assert_eq!(
+            storage.load_session().unwrap().unwrap().access_token,
+            session.access_token
+        );
+        fs::copy(root.join("session.enc"), root.join("credential.enc")).unwrap();
+        assert!(storage.load_dacp_credential().is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn legacy_empty_discovery_is_migrated_once_and_explicit_clear_is_preserved() {
         let root = test_root("settings-discovery-migration");
         let storage = Storage::new(root.clone()).unwrap();
@@ -259,6 +351,17 @@ mod tests {
         assert_eq!(
             document.pointer("/migrations/discoveryDefaultV1"),
             Some(&Value::Bool(true))
+        );
+        assert!(document["serverUrl"].as_str().unwrap().starts_with("rd1:"));
+        assert!(
+            document["discoveryUrl"]
+                .as_str()
+                .unwrap()
+                .starts_with("rd1:")
+        );
+        assert_eq!(
+            storage.load_settings().unwrap().server_url,
+            "https://service.example"
         );
 
         let mut cleared = migrated;
@@ -287,6 +390,12 @@ mod tests {
         assert_eq!(
             settings.discovery_url.as_deref(),
             Some("https://discovery.example")
+        );
+        let stored = fs::read_to_string(root.join("connection.json")).unwrap();
+        assert!(!stored.contains("https://"));
+        assert_eq!(
+            storage.load_settings().unwrap().discovery_url,
+            settings.discovery_url
         );
         fs::remove_dir_all(root).unwrap();
     }

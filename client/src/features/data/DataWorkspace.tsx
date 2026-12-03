@@ -1,15 +1,15 @@
+import { WorkspaceTable } from '../../components/WorkspaceTable';
+import { FilterField } from '../../components/FilterField';
 import {
   App,
   Button,
   Checkbox,
-  Drawer,
   Empty,
   Form,
   Input,
   Modal,
   Pagination,
   Popconfirm,
-  Progress,
   Segmented,
   Select,
   Space,
@@ -29,14 +29,13 @@ import {
   EditOutlined,
   FieldBinaryOutlined,
   FilterOutlined,
-  LoadingOutlined,
   PlusOutlined,
   ReloadOutlined,
   SearchOutlined,
   TableOutlined,
   ToolOutlined,
 } from '@ant-design/icons'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DATA_TYPES,
   FILTER_OPERATORS,
@@ -46,7 +45,6 @@ import {
   errorMessage,
   formatCell,
   hasPermission,
-  parseJobProgress,
   parseEditorValue,
   settleOperation,
   stableOperation,
@@ -64,9 +62,12 @@ import type {
   QueryResult,
   JobState,
 } from './types'
-import { exportNdjsonToXlsx } from './export-utils'
-import { JobRecoveryControls, useRecoverableJob } from './job-recovery'
+import { DataJobHistory, useRecoverableJob } from './job-recovery'
+import { ExcelExportNotice } from './ExcelExportNotice'
+import { QueryPanels } from './QueryPanels'
 import './data-workspace.css'
+
+const SqlEditor = lazy(() => import('./SqlEditor'))
 
 type QueryMode = 'structured' | 'sql'
 
@@ -145,8 +146,15 @@ function exportResultLabel(value: unknown): string | undefined {
   return name.replace(/\.ndjson$/i, '')
 }
 
+function queryColumnWidth(field: DataField, rows: Record<string, unknown>[]) {
+  const textWidth = (text: string, ascii: number, wide: number) => Array.from(text.slice(0, 100)).reduce((width, char) => width + (char.charCodeAt(0) < 128 ? ascii : wide), 0)
+  const headerWidth = Math.max(textWidth(field.name, 8, 14), textWidth(field.dataType, 6, 11)) + 28
+  const contentWidth = rows.slice(0, 32).reduce((width, row) => Math.max(width, textWidth(formatCell(row[field.name]), 8, 14) + 28), 0)
+  return Math.ceil(Math.max(96, Math.min(240, Math.max(headerWidth, contentWidth))))
+}
+
 export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps) {
-  const { message } = App.useApp()
+  const { message, notification } = App.useApp()
   const [datasets, setDatasets] = useState<DatasetSummary[]>([])
   const [tables, setTables] = useState<string[]>([])
   const [fields, setFields] = useState<DataField[]>([])
@@ -174,7 +182,9 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const [createTableName, setCreateTableName] = useState('')
   const [draftFields, setDraftFields] = useState<DraftField[]>([makeDraftField()])
   const [exportFileBase, setExportFileBase] = useState('')
-  const [exportSaving, setExportSaving] = useState<'excel' | 'ndjson' | null>(null)
+  const [exportSaving, setExportSaving] = useState(false)
+  const [exportSubmitting, setExportSubmitting] = useState(false)
+  const exportSubmittingRef = useRef(false)
   const [recordForm] = Form.useForm<Record<string, unknown>>()
   const [schemaForm] = Form.useForm<{ name: string; dataType: string; nullable: boolean; default?: string }>()
 
@@ -183,7 +193,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const canSchema = hasPermission(permissions, 'schema.manage')
   const canSQL = hasPermission(permissions, 'sql.execute')
   const canExport = hasPermission(permissions, 'data.export')
-  const canReadJobs = hasPermission(permissions, 'jobs.read')
+  const canReadExportJobs = canExport || hasPermission(permissions, 'jobs.read')
   const reportJobError = useCallback((value: string) => { message.error(value) }, [message])
   const resolveExportLabel = useCallback((job: DataJob) => exportResultLabel(job.result), [])
   const applyExportReference = useCallback((_job: DataJob, reference: { label: string }) => {
@@ -192,14 +202,12 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const {
     job: exportJob,
     references: exportJobReferences,
-    activeId: activeExportJobId,
     activeReference: activeExportReference,
-    recovering: recoveringExportJob,
-    recover: refreshExportJob,
+    noticeRevision: exportNoticeRevision,
     rememberSubmitted: rememberSubmittedExport,
   } = useRecoverableJob({
     api,
-    canReadJobs,
+    canReadJobs: canReadExportJobs,
     kind: 'export',
     taskScope,
     fallbackLabel: '导出任务',
@@ -337,7 +345,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const runQuery = useCallback(() => queryMode === 'structured' ? runStructuredQuery(1, pageSize) : runSqlQuery(), [pageSize, queryMode, runSqlQuery, runStructuredQuery])
 
   const submitExport = async () => {
-    if (!datasetId || !tableName) return
+    if (!datasetId || !tableName || exportSubmittingRef.current || exportSaving || (exportJob && !terminalJobStates.has(exportJob.state))) return
     const body = {
       datasetId,
       table: tableName,
@@ -346,6 +354,8 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       orderBy: orderField ? [{ field: orderField, direction: orderDirection }] : [],
     }
     const operation = stableOperation('export-job', body)
+    exportSubmittingRef.current = true
+    setExportSubmitting(true)
     try {
       const created = await api.request<{ jobId: string; state: JobState }>('/api/v1/export-jobs', {
         method: 'POST',
@@ -364,60 +374,10 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       } satisfies DataJob
       rememberSubmittedExport(submitted, tableName)
       settleOperation(operation)
-      message.success('全量导出任务已提交')
-      if (canReadJobs) await refreshExportJob(created.jobId)
+      // rememberSubmitted starts polling and opens the export notification.
     } catch (error) {
-      message.error(errorMessage(error))
-    }
-  }
-
-  const exportFileName = (extension: 'xlsx' | 'ndjson') => {
-    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '')
-    return `${exportFileBase || 'export'}-${stamp}.${extension}`
-  }
-
-  const recordExportOutcome = async (jobId: string, outcome: 'success' | 'failed' | 'canceled') => {
-    if (!api.recordExportEvent) return
-    try {
-      await api.recordExportEvent(jobId, outcome)
-    } catch {
-      message.warning('导出结果记录失败，请稍后重试')
-    }
-  }
-
-  const downloadExportNdjson = async () => {
-    if (!exportJob || exportJob.state !== 'succeeded') return
-    setExportSaving('ndjson')
-    let outcome: 'success' | 'failed' | 'canceled' = 'success'
-    try {
-      await api.download(`/api/v1/jobs/${encodePath(exportJob.id)}/download`, exportFileName('ndjson'))
-      message.success('NDJSON 已保存')
-    } catch (error) {
-      outcome = typeof error === 'object' && error && 'code' in error && error.code === 'canceled' ? 'canceled' : 'failed'
-      message.error(errorMessage(error))
-    } finally {
-      await recordExportOutcome(exportJob.id, outcome)
-      setExportSaving(null)
-    }
-  }
-
-  const downloadExportExcel = async () => {
-    if (!exportJob || exportJob.state !== 'succeeded') return
-    setExportSaving('excel')
-    let outcome: 'success' | 'failed' | 'canceled' = 'success'
-    try {
-      const path = `/api/v1/jobs/${encodePath(exportJob.id)}/download`
-      const source = await api.readDownload(path, 64 * 1024 * 1024)
-      const workbook = await exportNdjsonToXlsx(source, exportFileBase || '数据')
-      await api.saveFile(exportFileName('xlsx'), workbook.bytes)
-      message.success(`Excel 已保存，共 ${workbook.rowCount.toLocaleString()} 行`)
-    } catch (error) {
-      outcome = typeof error === 'object' && error && 'code' in error && error.code === 'canceled' ? 'canceled' : 'failed'
-      message.error(errorMessage(error))
-    } finally {
-      await recordExportOutcome(exportJob.id, outcome)
-      setExportSaving(null)
-    }
+      notification.error({ title: '导出创建失败', description: errorMessage(error) })
+    } finally { exportSubmittingRef.current = false; setExportSubmitting(false) }
   }
 
   const openRecord = (row?: Record<string, unknown>) => {
@@ -550,12 +510,16 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const resultColumns = useMemo<ColumnsType<Record<string, unknown>>>(() => {
     if (!result) return []
     const dataColumns: ColumnsType<Record<string, unknown>> = result.fields.map((field) => ({
-      title: <span className="rd-column-heading"><b>{field.name}</b><small>{field.dataType}</small></span>,
+      title: <span className="rd-column-heading"><b title={field.name}>{field.name}</b><small title={field.dataType}>{field.dataType}</small></span>,
       dataIndex: field.name,
       key: field.name,
-      width: Math.max(132, Math.min(280, field.name.length * 14 + 72)),
+      width: queryColumnWidth(field, result.rows),
       ellipsis: { showTitle: false },
-      render: (value: unknown) => <Tooltip title={formatCell(value)}><span className={value == null ? 'rd-null' : undefined}>{value == null ? 'NULL' : formatCell(value)}</span></Tooltip>,
+      shouldCellUpdate: (row, previous) => row[field.name] !== previous[field.name],
+      render: (value: unknown) => {
+        const text = value == null ? 'NULL' : formatCell(value)
+        return <span className={`rd-result-cell${value == null ? ' rd-null' : ''}`} title={text}>{text}</span>
+      },
     }))
     if (canWrite && queryMode === 'structured') {
       dataColumns.push({
@@ -574,6 +538,9 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     return dataColumns
   }, [canWrite, fields, queryMode, result])
 
+  const resultRows = useMemo(() => result?.rows.map((row, index) => ({ ...row, __rightdataClientRowKey: `${page}-${index}` })) ?? [], [result, page])
+  const resultWidth = useMemo(() => resultColumns.reduce((total, column) => total + (Number(column.width) || 0), 0), [resultColumns])
+
   if (!canRead) {
     return <div className="rd-workspace rd-permission-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有数据读取权限" /></div>
   }
@@ -581,7 +548,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   return <section className="rd-workspace rd-data-workspace">
     <div className="rd-toolbar">
       <div className="rd-toolbar-primary">
-        <Select
+        <FilterField label="数据集"><Select
           aria-label="数据集"
           showSearch
           optionFilterProp="label"
@@ -590,8 +557,8 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           loading={metaLoading}
           options={datasets.map((item) => ({ value: item.id, label: item.name }))}
           onChange={setDatasetId}
-        />
-        <Select
+        /></FilterField>
+        <FilterField label="数据表"><Select
           aria-label="数据表"
           showSearch
           optionFilterProp="label"
@@ -600,7 +567,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           loading={metaLoading}
           options={tables.map((name) => ({ value: name, label: name }))}
           onChange={setTableName}
-        />
+        /></FilterField>
         <Segmented<QueryMode>
           value={queryMode}
           options={[
@@ -611,9 +578,16 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
         />
       </div>
       <Space size={6}>
+        {canReadExportJobs && <DataJobHistory
+          kind="export"
+          api={api}
+          datasets={datasets}
+          taskScope={taskScope}
+          references={exportJobReferences}
+        />}
         {canSchema && <Button icon={<ToolOutlined />} disabled={!datasetId} onClick={() => setSchemaOpen(true)}>表结构</Button>}
         {canWrite && <Button icon={<PlusOutlined />} disabled={!tableName || !fields.length} onClick={() => openRecord()}>新增记录</Button>}
-        {canExport && queryMode === 'structured' && <Button icon={<DownloadOutlined />} disabled={!tableName || Boolean(exportJob && !terminalJobStates.has(exportJob.state))} onClick={() => void submitExport()}>全量导出</Button>}
+        {canExport && queryMode === 'structured' && <Button icon={<DownloadOutlined />} loading={exportSubmitting || exportSaving || Boolean(exportJob && !terminalJobStates.has(exportJob.state))} disabled={!tableName} onClick={() => void submitExport()}>全量导出</Button>}
         <Button type="primary" icon={<SearchOutlined />} loading={loading} disabled={!tableName || (queryMode === 'sql' && !sql.trim())} onClick={() => void runQuery()}>查询</Button>
       </Space>
     </div>
@@ -644,10 +618,10 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       </aside>
 
       <main className="rd-query-stage">
-        {queryMode === 'structured' ? <div className="rd-query-builder">
+        <QueryPanels mode={queryMode} query={queryMode === 'structured' ? <div className="rd-query-builder">
           <div className="rd-query-row">
-            <Select mode="multiple" maxTagCount="responsive" value={selectedFields} placeholder="全部字段" options={fields.map((field) => ({ value: field.name, label: field.name }))} onChange={setSelectedFields} />
-            <Select allowClear value={orderField || undefined} placeholder="排序字段" options={fields.map((field) => ({ value: field.name, label: field.name }))} onChange={(value) => setOrderField(value ?? '')} />
+            <FilterField label="显示字段"><Select mode="multiple" maxTagCount="responsive" value={selectedFields} placeholder="全部字段" options={fields.map((field) => ({ value: field.name, label: field.name }))} onChange={setSelectedFields} /></FilterField>
+            <FilterField label="排序"><Select allowClear value={orderField || undefined} placeholder="排序字段" options={fields.map((field) => ({ value: field.name, label: field.name }))} onChange={(value) => setOrderField(value ?? '')} /></FilterField>
             <Segmented value={orderDirection} options={[{ value: 'ASC', label: '升序' }, { value: 'DESC', label: '降序' }]} onChange={setOrderDirection} />
           </div>
           <div className="rd-filter-list">
@@ -667,56 +641,36 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             </Space>
           </div>
         </div> : <div className="rd-sql-editor">
-          <Input.TextArea aria-label="受控 SQL" value={sql} spellCheck={false} autoSize={{ minRows: 5, maxRows: 12 }} onChange={(event) => setSql(event.target.value)} onKeyDown={(event) => {
-            if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-              event.preventDefault()
-              void runSqlQuery()
-            }
-          }} />
-          <div><span>受控 SELECT</span><span>Ctrl + Enter 执行</span></div>
+          <div className="rd-sql-source"><Suspense fallback={<div className="rd-sql-loading">正在加载编辑器…</div>}><SqlEditor value={sql} onChange={setSql} onExecute={() => { if (!loading) void runSqlQuery() }} /></Suspense></div>
+          <div className="rd-sql-status"><span>Ctrl / ⌘ + Enter 查询</span></div>
         </div>}
+        >
 
-        {canReadJobs && <JobRecoveryControls
-          kind="export"
-          kindLabel="导出"
-          references={exportJobReferences}
-          activeId={activeExportJobId}
-          recovering={recoveringExportJob}
-          onRecover={(id, label) => { void refreshExportJob(id, label) }}
-        />}
 
-        {exportJob && <div className={`rd-job-strip rd-export-job state-${exportJob.state}`} data-testid="export-job-status" data-state={exportJob.state} data-job-id={exportJob.id}>
-          <div className="rd-job-icon">{terminalJobStates.has(exportJob.state) ? <DownloadOutlined /> : <LoadingOutlined spin />}</div>
-          <div className="rd-job-main">
-            <div><b>{activeExportReference?.label || exportFileBase || '数据表'} · 全量导出</b><Tag>{exportJob.state}</Tag><code>{exportJob.id}</code></div>
-            <Progress size="small" percent={parseJobProgress(exportJob.progress).percent ?? (exportJob.state === 'succeeded' ? 100 : undefined)} status={exportJob.state === 'failed' ? 'exception' : exportJob.state === 'succeeded' ? 'success' : 'active'} />
-            <small>{exportJob.error || `阶段：${parseJobProgress(exportJob.progress).phase}`}</small>
-          </div>
-          {exportJob.state === 'succeeded' && <Space size={4}>
-            <Button size="small" type="primary" icon={<DownloadOutlined />} loading={exportSaving === 'excel'} disabled={exportSaving === 'ndjson'} onClick={() => void downloadExportExcel()}>保存 Excel</Button>
-            <Button size="small" icon={<DownloadOutlined />} loading={exportSaving === 'ndjson'} disabled={exportSaving === 'excel'} onClick={() => void downloadExportNdjson()}>NDJSON</Button>
-          </Space>}
-        </div>}
+
+        <ExcelExportNotice api={api} job={exportJob} revision={exportNoticeRevision} name={activeExportReference?.label || exportFileBase || '数据表'} fileName={`${(exportFileBase || '数据').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-')}-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.xlsx`} onBusy={setExportSaving} />
 
         <section className="rd-result-panel">
           <div className="rd-result-summary">
             <span><BarsOutlined /> 查询结果</span>
-            {result ? <><Tag color="success">已返回</Tag><small>共 {result.total.toLocaleString()} 条</small></> : <small>设置条件后执行查询</small>}
+            {result ? <><Tag color="success">已返回</Tag><small>共 {result.total.toLocaleString()} 条</small></> : null}
           </div>
           <div className="rd-result-table">
-            <Spin spinning={loading}>
-              {result ? <Table<Record<string, unknown>>
+            <Spin spinning={loading} className="rd-result-loading">
+              {result ? <WorkspaceTable<Record<string, unknown>>
                 rowKey="__rightdataClientRowKey"
                 size="small"
+                virtual
                 bordered
+                locale={{ emptyText: '暂无查询结果' }}
                 pagination={false}
                 columns={resultColumns}
-                dataSource={result.rows.map((row, index) => ({ ...row, __rightdataClientRowKey: `${page}-${index}` }))}
-                scroll={{ x: Math.max(760, resultColumns.length * 150), y: 420 }}
+                dataSource={resultRows}
+                scroll={{ x: resultWidth }}
               /> : <Empty className="rd-query-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description={tableName ? '尚未执行查询' : '请选择数据表'} />}
             </Spin>
           </div>
-          {result && queryMode === 'structured' && <div className="rd-result-footer">
+          {result && queryMode === 'structured' && result.total > pageSize && <div className="rd-result-footer">
             <span>第 {page} 页</span>
             <Pagination
               size="small"
@@ -730,6 +684,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             />
           </div>}
         </section>
+        </QueryPanels>
       </main>
     </div>
 
@@ -743,10 +698,10 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       onCancel={() => setRecordOpen(false)}
       onOk={() => void saveRecord()}
     >
-      <Form form={recordForm} layout="vertical" className="rd-record-form"><RecordFields fields={fields} /></Form>
+      <Form form={recordForm} layout="horizontal" labelCol={{ flex: '104px' }} wrapperCol={{ flex: 1 }} className="rd-record-form"><RecordFields fields={fields} /></Form>
     </Modal>
 
-    <Drawer open={schemaOpen} title="表结构" size={560} onClose={() => setSchemaOpen(false)} extra={<Button type="primary" icon={<PlusOutlined />} disabled={!datasetId} onClick={() => setCreateOpen(true)}>新建表</Button>}>
+    <Modal open={schemaOpen} title="表结构" width={800} onCancel={() => setSchemaOpen(false)} footer={<Space><Button type="primary" icon={<PlusOutlined />} disabled={!datasetId} onClick={() => setCreateOpen(true)}>新建表</Button><Button onClick={() => setSchemaOpen(false)}>关闭</Button></Space>} styles={{ body: { maxHeight: '65vh', overflowY: 'auto' } }}>
       {tableName ? <>
         <div className="rd-schema-toolbar">
           <span><b>{tableName}</b><small>{fields.length} 个字段</small></span>
@@ -785,10 +740,10 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           ]}
         />
       </> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请选择数据表" />}
-    </Drawer>
+    </Modal>
 
     <Modal open={Boolean(schemaAction)} title={schemaAction?.kind === 'add' ? '新增字段' : schemaAction?.kind === 'rename' ? '重命名字段' : '修改字段类型'} okText="保存" cancelText="取消" confirmLoading={schemaSaving} onCancel={() => setSchemaAction(null)} onOk={() => void submitSchemaAction()}>
-      <Form form={schemaForm} layout="vertical">
+      <Form form={schemaForm} layout="horizontal" labelCol={{ flex: '104px' }} wrapperCol={{ flex: 1 }}>
         {schemaAction?.kind !== 'alter' && <Form.Item name="name" label="字段名" rules={[{ required: true }]}><Input /></Form.Item>}
         {schemaAction?.kind !== 'rename' && <Form.Item name="dataType" label="字段类型" rules={[{ required: true }]}><Select showSearch options={typeOptions} /></Form.Item>}
         {schemaAction?.kind === 'add' && <>

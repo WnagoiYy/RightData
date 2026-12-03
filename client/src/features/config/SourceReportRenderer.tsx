@@ -1,0 +1,113 @@
+import { Failure } from '../../components/Feedback'
+import { ReportFullExport } from './ReportFullExport'
+import { useEffect, useRef, useState } from 'react'
+import { Button, Checkbox, DatePicker, Empty, Input, InputNumber, message, Modal, Popconfirm, Select, Space, Switch, Table, Tag } from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import dayjs from 'dayjs'
+import { stableOperation, settleOperation } from '../data/data-utils'
+import { formatError } from './core'
+import { formatReportValue } from './report-format'
+import { ReportExportButtons } from './ReportRenderer'
+import type { RendererProps } from './resource-ui'
+import { WorkspaceTable } from '../../components/WorkspaceTable'
+import type { ExecuteOptions, QueryResult, ReportBody, ReportField, ResourceFilter } from './types'
+
+export function reportFieldFilters(fields: ReportField[], values: Record<string, unknown>): ResourceFilter[] {
+  return fields.flatMap<ResourceFilter>(field => {
+    const value = values[field.fieldName]
+    if (value === '' || value === null || value === undefined || (Array.isArray(value) && !value.length) || field.searchType === '无') return []
+    if (field.searchType.includes('范围') && Array.isArray(value)) {
+      return [{ logic: 'and' as const, rules: [...(value[0] !== '' && value[0] != null ? [{ field: field.fieldName, op: 'gte', value: value[0] }] : []), ...(value[1] !== '' && value[1] != null ? [{ field: field.fieldName, op: 'lte', value: value[1] }] : [])] }]
+    }
+    return [{ field: field.fieldName, op: field.searchType === '文本模糊匹配' ? 'contains' : 'eq', value }]
+  })
+}
+
+function SearchControl({ field, value, onChange }: { field: ReportField; value: unknown; onChange: (value: unknown) => void }) {
+  if (field.searchType.includes('日期')) {
+    const time = field.searchType.includes('时间')
+    if (field.searchType.includes('范围')) return <DatePicker.RangePicker separator="-" aria-label={field.labelName} showTime={time} value={Array.isArray(value) && value[0] && value[1] ? [dayjs(String(value[0])), dayjs(String(value[1]))] : null} onChange={(_, text) => onChange(text)} />
+    return <DatePicker aria-label={field.labelName} showTime={time} value={value ? dayjs(String(value)) : null} onChange={(_, text) => onChange(text)} />
+  }
+  if (field.searchType === '数字范围') return <div className="rd-number-range" role="group" aria-label={field.labelName}><InputNumber placeholder="最小值" stringMode aria-label={`${field.labelName} 起始值`} value={Array.isArray(value) ? value[0] : undefined} onChange={next => onChange([next, Array.isArray(value) ? value[1] : null])} /><span className="rd-range-separator" aria-hidden="true">-</span><InputNumber placeholder="最大值" stringMode aria-label={`${field.labelName} 结束值`} value={Array.isArray(value) ? value[1] : undefined} onChange={next => onChange([Array.isArray(value) ? value[0] : null, next])} /></div>
+  if (field.searchType === '数字') return <InputNumber stringMode aria-label={field.labelName} value={value as string | undefined} onChange={onChange} />
+  if (field.searchType === '下拉选项') return <Select aria-label={field.labelName} allowClear showSearch value={value as string | undefined} options={(Array.isArray(field.defaultData) ? field.defaultData : typeof field.defaultData === 'string' ? field.defaultData.split(/[,，\n]/).filter(Boolean) : []).map(option => ({ value: String(option), label: String(option) }))} onChange={onChange} />
+  return <Input aria-label={field.labelName} allowClear value={String(value ?? '')} onChange={event => onChange(event.target.value)} />
+}
+
+export function SourceReportRenderer({ resource, body, params, initialFilters, onParamsChange, execute, api, permissions, preview, onDrill }: RendererProps & { body: ReportBody }) {
+  const [result, setResult] = useState<QueryResult>()
+  const [error, setError] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [revision, setRevision] = useState(0)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(body.pageSize ?? 50)
+  const [filters, setFilters] = useState<ResourceFilter[]>(() => initialFilters ?? reportFieldFilters(body.fields ?? [], params))
+  const [sorts, setSorts] = useState<ExecuteOptions['orderBy']>()
+  const [edit, setEdit] = useState<{ action: 'insert' | 'update'; token?: string; values: Record<string, unknown> }>()
+  const [mutating, setMutating] = useState(false)
+  const executor = useRef(execute)
+  executor.current = execute
+  const fields = body.fields ?? []
+  const visible = fields.filter(field => field.isShow)
+  const searchFields = body.canSearch !== false ? fields.filter(field => field.searchType && field.searchType !== '无') : []
+  const canExportAll = body.canDownload !== false && !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.export'))
+  const canWrite = !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.write'))
+  const requestKey = JSON.stringify({ body, filters, sorts, page, pageSize, revision })
+  useEffect(() => {
+    let active = true
+    setLoading(true); setError(''); setResult(undefined)
+    executor.current('', {}, { filters, orderBy: sorts, offset: (page - 1) * pageSize, limit: pageSize }).then(data => { if (active) setResult(data) }).catch(cause => { if (active) setError(formatError(cause, '报表查询失败')) }).finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [requestKey])
+
+  const originalParams = useRef(JSON.stringify(params))
+  const submit = () => { setFilters(initialFilters && JSON.stringify(params) === originalParams.current ? initialFilters : reportFieldFilters(fields, params)); setPage(1); setRevision(current => current + 1) }
+  const mutate = async (action: 'insert' | 'update' | 'delete', token?: string) => {
+    if (!api || !canWrite || mutating) return
+    const writable = fields.filter(field => action === 'insert' ? field.canAdd : field.canEdit)
+    const values = action === 'delete' ? undefined : Object.fromEntries(writable.filter(field => edit?.values[field.fieldName] !== undefined).map(field => [field.fieldName, edit!.values[field.fieldName]]))
+    const payload = { version: resource.version, operations: [{ action, rowToken: token, values }] }
+    const operation = stableOperation(`report-${action}`, { resourceId: resource.id, body: payload })
+    setMutating(true)
+    try {
+      await api.request(`/api/v1/resources/${encodeURIComponent(resource.id)}/records:mutate`, { method: 'POST', body: payload, idempotencyKey: operation.key })
+      settleOperation(operation); setEdit(undefined); setRevision(current => current + 1); message.success('记录已保存')
+    } catch (cause) { message.error(formatError(cause, '记录操作失败')) }
+    finally { setMutating(false) }
+  }
+  const drill = async (rowToken?: string) => {
+    if (!api || !rowToken || !onDrill || preview) return
+    try {
+      const response = await api.request<{ resourceId: string; params: Record<string, unknown>; filters: ResourceFilter[] }>(`/api/v1/resources/${encodeURIComponent(resource.id)}/drilldown`, { method: 'POST', body: { rowToken } })
+      onDrill(response.resourceId, response.params, response.filters)
+    } catch (cause) { message.error(formatError(cause, '下钻失败')) }
+  }
+  const columns: ColumnsType<Record<string, unknown>> = visible.map(field => ({
+    key: field.fieldName, dataIndex: field.fieldName, title: field.labelName, align: field.align,
+    width: field.widthUnit === '%' ? `${field.width}%` : field.width, ellipsis: true,
+    sorter: true, sortOrder: sorts?.find(sort => sort.field === field.fieldName)?.direction === 'asc' ? 'ascend' : sorts?.find(sort => sort.field === field.fieldName)?.direction === 'desc' ? 'descend' : null,
+    render: (value, _row, index) => {
+      const display = field.showType === '复选' ? <Checkbox checked={value === true || value === 1 || value === 'true'} disabled /> : field.showType === '标签' ? <Tag>{String(value ?? '')}</Tag> : formatReportValue(value, field)
+      return body.canDrillDown && !preview && onDrill && field.drillDownField ? <Button size="small" type="link" onClick={() => void drill(result?.rowTokens?.[index])}>{display}</Button> : display
+    },
+  }))
+  if (canWrite && (body.canEdit || body.canDelete)) columns.push({ key: '__actions', title: '操作', width: 120, fixed: 'right', render: (_, row, index) => <Space size={0}>
+    {body.canEdit && fields.some(field => field.canEdit) && <Button size="small" type="link" disabled={!result?.rowTokens?.[index] || mutating} onClick={() => setEdit({ action: 'update', token: result?.rowTokens?.[index], values: Object.fromEntries(fields.filter(field => field.canEdit).map(field => [field.fieldName, row[field.fieldName]])) })}>编辑</Button>}
+    {body.canDelete && <Popconfirm title="删除这条记录？" okText="删除" cancelText="取消" onConfirm={() => mutate('delete', result?.rowTokens?.[index])}><Button size="small" type="link" danger disabled={!result?.rowTokens?.[index] || mutating}>删除</Button></Popconfirm>}
+  </Space> })
+  return <div className="rd-config-runtime rd-report-runtime">
+    <div className="rd-config-querybar">{searchFields.length > 0 && <div className="rd-config-params">{searchFields.map(field => <label className={`rd-config-param${field.searchType === '数字范围' ? ' rd-param-number-range' : field.searchType === '日期时间范围' ? ' rd-param-datetime-range' : field.searchType === '日期范围' ? ' rd-param-date-range' : field.searchType === '日期时间' ? ' rd-param-datetime' : ''}`} key={field.fieldName}><span>{field.labelName}</span><SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} /></label>)}</div>}<Space wrap>{searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); setFilters([]); setPage(1); setRevision(current => current + 1) }}>重置</Button>}<Button type="primary" loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>{canWrite && body.canAdd && fields.some(field => field.canAdd) && <Button onClick={() => setEdit({ action: 'insert', values: Object.fromEntries(fields.filter(field => field.canAdd && field.defaultData !== undefined && field.searchType !== '下拉选项' && field.editType !== '下拉选项').map(field => [field.fieldName, field.defaultData])) })}>新增记录</Button>}{canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}</Space></div>
+    <Failure error={error} retry={() => setRevision(current => current + 1)} />
+    <div className="rd-config-data-surface"><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} scroll={{ x: 'max-content' }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
+      if (extra.action === 'paginate') { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50) }
+      else if (extra.action === 'sort') { setPage(1); setSorts((Array.isArray(sorter) ? sorter : [sorter]).filter(item => item.order).map(item => ({ field: String(item.field), direction: item.order === 'ascend' ? 'asc' : 'desc' }))) }
+    }} summary={() => body.useSummary && result?.summary ? <Table.Summary.Row>{visible.map((field, index) => <Table.Summary.Cell key={field.fieldName} index={index}>{field.canSummary ? `合计：${formatReportValue(result.summary![field.fieldName], field)}` : ''}</Table.Summary.Cell>)}{columns.length > visible.length && <Table.Summary.Cell index={visible.length} />}</Table.Summary.Row> : null} /></div>
+    <Modal className="rd-config-modal" open={!!edit} title={edit?.action === 'insert' ? '新增记录' : '编辑记录'} okText="保存" cancelText="取消" confirmLoading={mutating} onCancel={() => !mutating && setEdit(undefined)} onOk={() => edit && void mutate(edit.action, edit.token)}>
+      <div className="rd-config-form-grid">{fields.filter(field => edit?.action === 'insert' ? field.canAdd : field.canEdit).map(field => <label className="rd-config-field" key={field.fieldName}><span>{field.labelName}</span>{field.dataType === 'BOOLEAN' ? <Switch checked={edit?.values[field.fieldName] === true || edit?.values[field.fieldName] === 1 || edit?.values[field.fieldName] === 'true'} onChange={value => setEdit(current => current && { ...current, values: { ...current.values, [field.fieldName]: value } })} /> : <SearchControl field={{ ...field, searchType: field.editType || '文本' }} value={edit?.values[field.fieldName]} onChange={value => setEdit(current => current && { ...current, values: { ...current.values, [field.fieldName]: value } })} />}</label>)}</div>
+    </Modal>
+  </div>
+}
+
+
+

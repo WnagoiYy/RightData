@@ -1,6 +1,6 @@
 # 数据大屏静态包协议 v1
 
-状态：接口契约冻结，服务端实现已合入，38 项全量竞态回归通过；使用 18004 独立实例联调，尚未部署到原有 8003/18003。所有 JSON 响应继续使用现有 code/data/requestId 信封，业务认证继续使用 Bearer Token。
+状态：接口契约冻结，服务端实现已合入；个人行列授权移除后的最新权限回归正在进行，历史测试结果不作为本轮通过结论。所有 JSON 响应继续使用现有 code/data/requestId 信封，业务认证继续使用 Bearer Token。
 
 ## 资源与权限
 
@@ -51,7 +51,7 @@ ZIP 根包含且只包含一个 `manifest.json`，例如：
 
 `GET /api/v1/resources/{id}` 对 screen 保留原 SharedConfig 字段，并新增 `publishedVersion`、`publishRevision`、`publishedAt`。普通用户只会收到当前已发布且有访问权限的版本。报表、看板和 H5 的既有字段不变。
 
-`POST /api/v1/resources/{id}/execute` 保持 `{"definitionId":"...","params":{}}`，每次检查当前资源绑定、定义权限及行列数据权限。
+`POST /api/v1/resources/{id}/execute` 保持 `{"definitionId":"...","params":{}}`，每次检查当前资源绑定、定义权限、有效菜单提供的读取能力，并执行查询定义中的业务筛选。无需个人数据表、行或列授权。
 
 ### 下载
 

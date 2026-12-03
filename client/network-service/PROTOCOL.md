@@ -24,4 +24,4 @@ When public business relay is disabled, the iroh endpoint has no relay transport
 
 ## Discovery
 
-Signed registration and lookup use `/v1/instances/{instanceId}/nodes/{endpointId}` and the parent collection. Leases last 60 seconds and refresh every 20 seconds. See `deploy/discovery/README.md` for the canonical signature format. Discovery receives neither backend URLs nor business credentials. A node registers only while its own backend is directly ready. Expired leases disappear automatically.
+Signed registration and lookup use `/v1/instances/{instanceId}/nodes/{endpointId}` and the parent collection. Leases last 60 seconds and refresh every 30 seconds while discovery is configured and the backend is directly ready. See `deploy/discovery/README.md` for the canonical signature format. Discovery receives neither backend URLs nor business credentials. A node registers only while its own backend is directly ready. Expired leases disappear automatically.

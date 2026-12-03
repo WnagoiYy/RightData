@@ -128,12 +128,16 @@ test('opaque sandbox 中查询按钮与 Enter 都显式触发查询', async ({ p
     <script type="module">${inlineScript(script)}<\/script>
   </body>`);
 
-  await page.setContent('<iframe id="sandbox" sandbox="allow-scripts"></iframe>');
-  await page.locator('#sandbox').evaluate((frame, content) => {
-    frame.srcdoc = content;
-  }, sandboxDocument);
+  const srcdoc = sandboxDocument.replaceAll('&', '&amp;').replaceAll('"', '&quot;');
+  await page.route('**/__test/screen-sandbox', route => route.fulfill({
+    contentType: 'text/html; charset=utf-8',
+    body: `<iframe id="sandbox" sandbox="allow-scripts" style="width:900px;height:700px;border:0" srcdoc="${srcdoc}"></iframe>`,
+  }));
+  await page.goto('/__test/screen-sandbox');
 
   const frame = page.frameLocator('#sandbox');
+  await expect(frame.locator('#city')).toBeVisible();
+  expect(await frame.locator('body').evaluate(() => self.origin)).toBe('null');
   await frame.locator('#city').fill('贵阳');
   await frame.locator('#query').click();
   await expect(frame.locator('#table-body')).toContainText('贵阳');

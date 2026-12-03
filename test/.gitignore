@@ -4,3 +4,6 @@ build/
 results/*.log
 results/client-ui-artifacts/
 results/client-ui-report/
+results/scrollbars-*/
+results/access-*.png
+browser-cache/

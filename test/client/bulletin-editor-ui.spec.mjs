@@ -16,6 +16,8 @@ async function openBulletin(page) {
 }
 
 test('Monaco 格式化嵌入源码并用 Ctrl+S 保存当前草稿', async ({ page }) => {
+  const externalRequests = [];
+  await page.route('https://cdn.jsdelivr.net/**', route => { externalRequests.push(route.request().url()); return route.abort(); });
   const editor = await openBulletin(page);
   const source = '<!doctype html><html><head><style>body{color:red}</style></head><body><main>快捷键保存</main><script>const value={a:1,b:[2,3]};</script></body></html>';
   await editor.focus();
@@ -33,6 +35,7 @@ test('Monaco 格式化嵌入源码并用 Ctrl+S 保存当前草稿', async ({ pa
   expect(saved.body.html).toContain('color: red;');
   expect(saved.body.html).toContain('const value = { a: 1, b: [2, 3] };');
   expect(saved.body.html).toContain('<main>快捷键保存</main>');
+  expect(externalRequests).toEqual([]);
 });
 
 test('数据源测试只列出已绑定定义并携带当前筛选参数', async ({ page }) => {
@@ -51,6 +54,9 @@ test('数据源测试只列出已绑定定义并携带当前筛选参数', async
   });
 
   await openBulletin(page);
+  const city = page.locator('.rd-bulletin-editor .rd-config-param').filter({ hasText: '地市' }).getByRole('textbox');
+  await city.fill('遵义');
+  await page.getByRole('button', { name: '数据源', exact: true }).click();
   const sourceSelect = page.getByLabel('测试数据源');
   await expect(sourceSelect.locator('xpath=..')).toContainText('权益明细取数');
   await sourceSelect.locator('xpath=../..').click();
@@ -59,8 +65,6 @@ test('数据源测试只列出已绑定定义并携带当前筛选参数', async
   await expect(visibleOptions.filter({ hasText: '未绑定查询' })).toHaveCount(0);
   await page.keyboard.press('Escape');
 
-  const city = page.locator('.rd-config-preview .rd-config-param').filter({ hasText: '地市' }).getByRole('textbox');
-  await city.fill('遵义');
   const requestsBefore = control.requests.filter(request => request.path === '/api/v1/resources/preview').length;
   await page.getByRole('button', { name: '测试', exact: true }).click();
   await expect(page.locator('.rd-config-source-result').getByRole('cell', { name: '贵阳' })).toBeVisible();
@@ -90,3 +94,5 @@ test('图片素材替换 Monaco 当前选区', async ({ page }) => {
   expect(html).toContain('alt="示例图.png"');
   expect(html).not.toContain('权益日报');
 });
+
+

@@ -34,7 +34,7 @@ test.beforeEach(async ({ page }) => {
 
 test('报表应用参数映射、可见列、精确汇总、多列默认排序和安全更新', async ({ page }) => {
   await page.goto('/#resource:daily-menu');
-  const table = page.locator('.rd-config-data-surface table').first();
+  const table = page.locator('.rd-config-data-surface');
   await expect(table.getByRole('columnheader', { name: '编号' })).toHaveCount(0);
   await expect(table.getByText('123,456,789,012,345,678.90元')).toBeVisible();
   await expect(page.getByText('全量平均：41,152,263,004,115,226.40元')).toBeVisible();

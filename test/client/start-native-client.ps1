@@ -1,3 +1,7 @@
+param(
+  [string]$BackendSessionFile = (Join-Path $PSScriptRoot '../runtime/client-integration-session.json'),
+  [string]$OutputSessionFile = (Join-Path $PSScriptRoot '../runtime/client-native-session.json')
+)
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $binary = Join-Path $projectRoot 'test/runtime/client-native/bin/client.exe'
@@ -7,13 +11,14 @@ $runtime = Join-Path $projectRoot ('test/runtime/client-native-' + [guid]::NewGu
 New-Item -ItemType Directory -Path $runtime | Out-Null
 $runtimeBinary = Join-Path $runtime 'client.exe'
 Copy-Item -LiteralPath $binary -Destination $runtimeBinary
-$backendSession = Get-Content -LiteralPath (Join-Path $projectRoot 'test/runtime/client-integration-session.json') -Raw | ConvertFrom-Json
+$backendSession = Get-Content -LiteralPath $BackendSessionFile -Raw | ConvertFrom-Json
+$backendAddress = if ($backendSession.address) { $backendSession.address } else { $backendSession.baseUrl }
 $serviceSource = Join-Path $projectRoot 'test/build/network-service-check/x86_64-pc-windows-msvc/debug/rightdata-network-service.exe'
 $serviceDirectory = Join-Path $runtime 'network'
 New-Item -ItemType Directory -Path $serviceDirectory | Out-Null
 $serviceBinary = Join-Path $serviceDirectory 'rightdata-network-service.exe'
 Copy-Item -LiteralPath $serviceSource -Destination $serviceBinary
-@{ serverUrl = $backendSession.address; allowPublicRelay = $false; enabled = $true } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $serviceDirectory 'network.json') -Encoding utf8NoBOM
+@{ serverUrl = $backendAddress; allowPublicRelay = $false; enabled = $true } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $serviceDirectory 'network.json') -Encoding utf8NoBOM
 $pipeName = 'rightdata-test-native-' + [guid]::NewGuid().ToString('N')
 $env:RIGHTDATA_NETWORK_PIPE = '\\.\pipe\' + $pipeName
 $serviceProcess = Start-Process -FilePath $serviceBinary -ArgumentList @('--data-dir', $serviceDirectory) -WorkingDirectory $serviceDirectory -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runtime 'network.stdout.log') -RedirectStandardError (Join-Path $runtime 'network.stderr.log')
@@ -28,5 +33,5 @@ $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $runtime 'webview'
 $env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9225'
 $env:RIGHTDATA_TEST_DEBUG_PORT = '9225'
 $process = Start-Process -FilePath $runtimeBinary -WorkingDirectory (Join-Path $projectRoot 'client') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runtime 'client.stdout.log') -RedirectStandardError (Join-Path $runtime 'client.stderr.log')
-@{ pid = $process.Id; executable = $runtimeBinary; runtime = $runtime; port = 9225; servicePid = $serviceProcess.Id; serviceExecutable = $serviceBinary; pipe = $env:RIGHTDATA_NETWORK_PIPE } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $projectRoot 'test/runtime/client-native-session.json') -Encoding utf8
+@{ pid = $process.Id; executable = $runtimeBinary; runtime = $runtime; port = 9225; servicePid = $serviceProcess.Id; serviceExecutable = $serviceBinary; pipe = $env:RIGHTDATA_NETWORK_PIPE } | ConvertTo-Json | Set-Content -LiteralPath $OutputSessionFile -Encoding utf8
 Write-Output "Isolated native client started; PID $($process.Id)."

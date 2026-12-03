@@ -6,10 +6,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>贵州权益数据平台</title>
     <style>
+      :root { --rd-font-family: "MiSans", "Microsoft YaHei", "PingFang SC", sans-serif; }
       html, body, #root { width: 100%; height: 100%; margin: 0; }
       body { background: #f4f8ff; }
       .boot-shell { height: 100%; display: flex; align-items: center; justify-content: center; gap: 12px; color: #7c8db1; font: 14px "Microsoft YaHei", "PingFang SC", sans-serif; }
+      .boot-shell button { padding: 6px 12px; border: 1px solid #c8d8f3; border-radius: 6px; background: white; color: #0066ff; cursor: pointer; font: inherit; }
       .boot-shell::before { width: 22px; height: 22px; content: ""; border: 2px solid #c8d8f3; border-top-color: #0066ff; border-radius: 50%; animation: boot-spin .8s linear infinite; }
+      .boot-failed::before { display: none; }
       @keyframes boot-spin { to { transform: rotate(360deg); } }
       @media (prefers-reduced-motion: reduce) { .boot-shell::before { animation: none; } }
     </style>
@@ -17,6 +20,27 @@
 
   <body>
     <div id="root"><div class="boot-shell" role="status">正在启动…</div></div>
-    <script type="module" src="/src/main.tsx"></script>
+    <script>
+      (() => {
+        const showFailure = (text) => {
+          const shell = document.querySelector('.boot-shell');
+          if (!shell) return;
+          shell.classList.add('boot-failed');
+          shell.textContent = text;
+          const retry = document.createElement('button');
+          retry.textContent = '重新加载';
+          retry.onclick = () => location.reload();
+          shell.append(retry);
+        };
+        const timer = setTimeout(() => showFailure('启动耗时较长'), 12000);
+        const failed = () => { clearTimeout(timer); showFailure('界面加载失败'); };
+        window.addEventListener('rightdata:startup-error', failed);
+        window.addEventListener('rightdata:mounted', () => {
+          clearTimeout(timer);
+          window.removeEventListener('rightdata:startup-error', failed);
+        }, { once: true });
+      })();
+    </script>
+    <script type="module" src="/src/start.ts"></script>
   </body>
 </html>

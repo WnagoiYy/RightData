@@ -92,10 +92,21 @@ with tempfile.TemporaryDirectory(prefix="linux-package-", dir="test/runtime") as
             result = api(f"/api/v1/datasets/{database}/tables/smoke/query", "POST", {"fields": ["id"], "limit": 10, "offset": 0})
             assert result["total"] == 1 and result["rows"][0]["id"] == "9007199254740993"
             print("Linux package: offline extension, random initial password, authentication, encrypted database, graceful restart and exact persisted BIGINT passed.")
+            if len(sys.argv) > 2:
+                from linux_offline_business import check_business_backup
+
+                def restart():
+                    stop()
+                    start(log)
+                    login()
+
+                check_business_backup(package, root, Path(sys.argv[2]), Path(sys.argv[3]),
+                    api, port, lambda: token, restart, stop, lambda: process.pid)
         except Exception:
             log.flush()
-            log.seek(0)
-            print(log.read()[-6000:], file=sys.stderr)
+            if len(sys.argv) == 2:
+                log.seek(0)
+                print(log.read()[-6000:], file=sys.stderr)
             raise
         finally:
             stop()

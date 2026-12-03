@@ -137,7 +137,7 @@ type DeleteFileRes struct {
 }
 
 func (c *FilesController) ListDataFiles(ctx context.Context, _ *ListDataFilesReq) (*ListDataFilesRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "databases", "connections")
 	if err != nil {
 		return nil, err
 	}
@@ -149,7 +149,7 @@ func (c *FilesController) ListDataFiles(ctx context.Context, _ *ListDataFilesReq
 }
 
 func (c *FilesController) CreateDataFile(ctx context.Context, req *CreateDataFileReq) (*CreateDataFileRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +167,7 @@ func (c *FilesController) CreateDataFile(ctx context.Context, req *CreateDataFil
 }
 
 func (c *FilesController) UploadDataFile(ctx context.Context, req *UploadDataFileReq) (*UploadDataFileRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -188,7 +188,7 @@ func (c *FilesController) UploadDataFile(ctx context.Context, req *UploadDataFil
 }
 
 func (c *FilesController) DataFilePassword(ctx context.Context, req *DataFilePasswordReq) (*DataFilePasswordRes, error) {
-	user, err := Require(ctx, "datasets.password")
+	user, err := RequirePage(ctx, "datasets.password", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -204,7 +204,7 @@ func (c *FilesController) DataFilePassword(ctx context.Context, req *DataFilePas
 }
 
 func (c *FilesController) BackupDataFile(ctx context.Context, req *BackupDataFileReq) (*BackupDataFileRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -232,7 +232,7 @@ func (c *FilesController) BackupDataFile(ctx context.Context, req *BackupDataFil
 }
 
 func (c *FilesController) DownloadDataFile(ctx context.Context, req *DownloadDataFileReq) (*DownloadDataFileRes, error) {
-	user, err := Require(ctx, "datasets.download")
+	user, err := RequirePage(ctx, "datasets.download", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -271,7 +271,7 @@ func (c *FilesController) DownloadDataFile(ctx context.Context, req *DownloadDat
 }
 
 func (c *FilesController) DeleteDataFile(ctx context.Context, req *DeleteDataFileReq) (*DeleteDataFileRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -288,7 +288,7 @@ func (c *FilesController) DeleteDataFile(ctx context.Context, req *DeleteDataFil
 }
 
 func (c *FilesController) CreateConnection(ctx context.Context, req *CreateConnectionReq) (*CreateConnectionRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "connections")
 	if err != nil {
 		return nil, err
 	}
@@ -301,7 +301,7 @@ func (c *FilesController) CreateConnection(ctx context.Context, req *CreateConne
 }
 
 func (c *FilesController) ListConnections(ctx context.Context, _ *ListConnectionsReq) (*ListConnectionsRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "connections", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -313,7 +313,7 @@ func (c *FilesController) ListConnections(ctx context.Context, _ *ListConnection
 }
 
 func (c *FilesController) UpdateConnection(ctx context.Context, req *UpdateConnectionReq) (*UpdateConnectionRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "connections")
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +326,7 @@ func (c *FilesController) UpdateConnection(ctx context.Context, req *UpdateConne
 }
 
 func (c *FilesController) DeleteConnection(ctx context.Context, req *DeleteConnectionReq) (*DeleteConnectionRes, error) {
-	user, err := Require(ctx, "datasets.manage")
+	user, err := RequirePage(ctx, "datasets.manage", "connections")
 	if err != nil {
 		return nil, err
 	}
@@ -362,7 +362,7 @@ func (c *FilesController) UploadFile(ctx context.Context, req *UploadFileReq) (*
 }
 
 func (c *FilesController) UploadImport(ctx context.Context, req *UploadImportReq) (*UploadImportRes, error) {
-	user, err := Require(ctx, "data.write")
+	user, err := RequirePage(ctx, "data.write", "data", "import", "databases")
 	if err != nil {
 		return nil, err
 	}

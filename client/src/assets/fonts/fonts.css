@@ -1,0 +1,36 @@
+:root {
+  --rd-font-family: "MiSans", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+
+/* Local GB2312 subsets; source, weight mapping and license: public/licenses/misans.txt. */
+@font-face {
+  font-family: "MiSans";
+  src: url("./MiSans-Regular.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "MiSans";
+  src: url("./MiSans-Medium.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 500;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "MiSans";
+  src: url("./MiSans-Demibold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "MiSans";
+  src: url("./MiSans-Semibold.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}

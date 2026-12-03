@@ -6,10 +6,13 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/gogf/gf/v2/frame/g"
 )
@@ -44,14 +47,12 @@ func verifyPassword(hash, password string) bool {
 	return e == nil && subtle.ConstantTimeCompare(want, key) == 1
 }
 func (a *App) UserByID(ctx context.Context, id string) (*User, error) {
-	u := &User{}
-	var permissions string
-	err := a.DB.QueryRowContext(ctx, "SELECT id,username,permissions,disabled FROM users WHERE id=?", id).Scan(&u.ID, &u.Username, &permissions, &u.Disabled)
+	u, err := a.loadUser(ctx, id)
 	if err != nil || u.Disabled {
 		return nil, Error(401, "unauthenticated", "登录已失效")
 	}
-	if json.Unmarshal([]byte(permissions), &u.Permissions) != nil {
-		return nil, Error(401, "unauthenticated", "登录已失效")
+	if err := a.resolveUserRoles(ctx, u); err != nil {
+		return nil, err
 	}
 	return u, nil
 }
@@ -90,13 +91,20 @@ func (c *AuthController) Login(ctx context.Context, r *LoginReq) (*SessionResult
 	a.authMu.Lock()
 	defer a.authMu.Unlock()
 	var id, hash string
-	err := a.DB.QueryRowContext(ctx, "SELECT id,password_hash FROM users WHERE username=? AND NOT disabled", r.Username).Scan(&id, &hash)
+	identifier := strings.TrimSpace(r.Username)
+	var disabled bool
+	err := a.DB.QueryRowContext(ctx, "SELECT id,password_hash,disabled FROM users WHERE username=?", identifier).Scan(&id, &hash, &disabled)
+	if errors.Is(err, sql.ErrNoRows) && phonePattern.MatchString(identifier) {
+		err = a.DB.QueryRowContext(ctx, `SELECT id,password_hash,disabled FROM users
+			WHERE phone<>'' AND translate(phone,' ()-','')=translate(?,' ()-','')
+			QUALIFY count(*) OVER ()=1`, identifier).Scan(&id, &hash, &disabled)
+	}
 	// Hash work also runs for an unknown account, avoiding a fast username oracle.
 	if err != nil {
 		hash = "pbkdf2-sha256$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
 	}
 	valid := verifyPassword(hash, r.Password)
-	if err != nil || !valid {
+	if err != nil || disabled || !valid {
 		a.Audit(ctx, "", "auth", "login", "", "denied", 0)
 		return nil, Error(401, "invalid_credentials", "用户名或密码错误")
 	}
@@ -221,26 +229,61 @@ type UsersRes struct {
 	Items []*User `json:"items"`
 }
 
-func (c *AuthController) Users(ctx context.Context, r *UsersReq) (*UsersRes, error) {
-	if _, err := Require(ctx, "users.manage"); err != nil {
+type GetUserReq struct {
+	g.Meta `path:"/api/v1/users/{id}" method:"get" tags:"系统管理" summary:"用户详情"`
+	ID     string `json:"id" in:"path" v:"required"`
+}
+
+func (c *AuthController) GetUser(ctx context.Context, r *GetUserReq) (*User, error) {
+	current := CurrentUser(ctx)
+	if current == nil {
+		return nil, Error(401, "unauthenticated", "请先登录")
+	}
+	if current.ID != r.ID {
+		if _, err := RequirePage(ctx, "users.manage", "users", "user-roles"); err != nil {
+			return nil, err
+		}
+	}
+	user, err := c.App.loadUser(ctx, r.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, Error(404, "user_not_found", "用户不存在")
+	}
+	if err != nil {
 		return nil, err
 	}
-	rows, err := c.App.DB.QueryContext(ctx, "SELECT id,username,permissions,disabled FROM users ORDER BY username")
+	if err = c.App.resolveUserRoles(ctx, user); err != nil {
+		return nil, err
+	}
+	return user, nil
+}
+
+func (c *AuthController) Users(ctx context.Context, r *UsersReq) (*UsersRes, error) {
+	if _, err := RequirePage(ctx, "users.manage", "users", "user-roles"); err != nil {
+		return nil, err
+	}
+	rows, err := c.App.DB.QueryContext(ctx, `SELECT `+userSelectColumns+` FROM users ORDER BY username`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	res := &UsersRes{Items: []*User{}}
 	for rows.Next() {
-		u := &User{}
-		var p string
-		if err = rows.Scan(&u.ID, &u.Username, &p, &u.Disabled); err != nil {
-			return nil, err
+		u, scanErr := scanUser(rows)
+		if scanErr != nil {
+			return nil, scanErr
 		}
-		json.Unmarshal([]byte(p), &u.Permissions)
 		res.Items = append(res.Items, u)
 	}
-	return res, rows.Err()
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	rows.Close()
+	for _, user := range res.Items {
+		if err = c.App.resolveUserRoles(ctx, user); err != nil {
+			return nil, err
+		}
+	}
+	return res, nil
 }
 
 type SaveUserReq struct {
@@ -248,42 +291,92 @@ type SaveUserReq struct {
 	Username    string   `json:"username" v:"required|length:1,100"`
 	Password    string   `json:"password" v:"required|length:12,256"`
 	Permissions []string `json:"permissions"`
+	RoleIDs     []string `json:"roleIds"`
+	Disabled    bool     `json:"disabled"`
+	DisplayName string   `json:"displayName"`
+	Phone       string   `json:"phone"`
+	Email       string   `json:"email"`
+	Company     string   `json:"company"`
+	Department  string   `json:"department"`
+	Section     string   `json:"section"`
+	Position    string   `json:"position"`
 }
 
 func (c *AuthController) CreateUser(ctx context.Context, r *SaveUserReq) (*User, error) {
-	if _, err := Require(ctx, "users.manage"); err != nil {
+	if _, err := RequirePage(ctx, "users.manage", "users"); err != nil {
 		return nil, err
 	}
-	if len(r.Permissions) > 100 {
-		return nil, Error(400, "invalid_permissions", "权限数量超限")
+	if err := validatePermissions(r.Permissions); err != nil {
+		return nil, err
 	}
-	u := &User{ID: NewID(), Username: r.Username, Permissions: r.Permissions}
+	profile, err := normalizedProfile(userProfileValues{
+		DisplayName: r.DisplayName, Phone: r.Phone, Email: r.Email, Company: r.Company, Department: r.Department, Section: r.Section, Position: r.Position,
+	})
+	if err != nil {
+		return nil, err
+	}
+	username := strings.TrimSpace(r.Username)
+	if username == "" || utf8.RuneCountInString(username) > 100 {
+		return nil, Error(400, "invalid_username", "用户名不能为空且长度不能超过100个字符")
+	}
+	u := &User{ID: NewID(), Username: username, Permissions: r.Permissions}
 	hash, err := hashPassword(r.Password)
 	if err != nil {
 		return nil, err
 	}
 	p, _ := json.Marshal(r.Permissions)
-	_, err = c.App.DB.ExecContext(ctx, "INSERT INTO users VALUES (?,?,?,?,false,?)", u.ID, u.Username, hash, string(p), time.Now().UTC())
+	c.App.authMu.Lock()
+	defer c.App.authMu.Unlock()
+	var usernameCount int
+	if err = c.App.DB.QueryRowContext(ctx, `SELECT count(*) FROM users WHERE username=? OR (phone<>'' AND translate(phone,' ()-','')=translate(?,' ()-',''))`, username, username).Scan(&usernameCount); err != nil {
+		return nil, err
+	}
+	if usernameCount != 0 {
+		return nil, Error(409, "username_conflict", "用户名已存在")
+	}
+	if err = c.App.ensureUniqueUserContact(ctx, u.ID, profile.Phone, profile.Email); err != nil {
+		return nil, err
+	}
+	tx, err := c.App.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	_, err = tx.ExecContext(ctx, `INSERT INTO users(
+		id,username,password_hash,permissions,disabled,created_at,nickname,phone,email,company,department,section,position,updated_at
+	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		u.ID, u.Username, hash, string(p), r.Disabled, now, profile.DisplayName, profile.Phone, profile.Email, profile.Company, profile.Department, profile.Section, profile.Position, now)
 	if err != nil {
 		return nil, Error(409, "user_conflict", "用户已存在或内容无效")
 	}
-	return u, nil
+	if err = saveUserRoles(ctx, tx, u.ID, r.RoleIDs); err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return c.GetUser(ctx, &GetUserReq{ID: u.ID})
 }
 
 type UpdateUserReq struct {
 	g.Meta      `path:"/api/v1/users/{id}" method:"put" tags:"系统管理" summary:"更新用户授权及启用状态"`
 	ID          string   `json:"id" in:"path"`
 	Permissions []string `json:"permissions"`
+	RoleIDs     []string `json:"roleIds"`
 	Disabled    bool     `json:"disabled"`
 }
 
 func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Empty, error) {
-	u, err := Require(ctx, "users.manage")
+	u, err := RequirePage(ctx, "users.manage", "users")
 	if err != nil {
 		return nil, err
 	}
 	if u.ID == r.ID {
 		return nil, Error(409, "self_admin_change", "不能通过此接口撤销自己的管理权限")
+	}
+	if err = validatePermissions(r.Permissions); err != nil {
+		return nil, err
 	}
 	p, _ := json.Marshal(r.Permissions)
 	c.App.authMu.Lock()
@@ -293,13 +386,16 @@ func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Emp
 		return nil, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, "UPDATE users SET permissions=?,disabled=? WHERE id=?", string(p), r.Disabled, r.ID)
+	res, err := tx.ExecContext(ctx, "UPDATE users SET permissions=?,disabled=?,updated_at=? WHERE id=?", string(p), r.Disabled, time.Now().UTC(), r.ID)
 	if err != nil {
 		return nil, err
 	}
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return nil, Error(404, "user_not_found", "用户不存在")
+	}
+	if err = saveUserRoles(ctx, tx, r.ID, r.RoleIDs); err != nil {
+		return nil, err
 	}
 	if r.Disabled {
 		if _, err = tx.ExecContext(ctx, "UPDATE sessions SET revoked=true WHERE user_id=?", r.ID); err != nil {
@@ -310,6 +406,107 @@ func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Emp
 		return nil, err
 	}
 	return &Empty{}, tx.Commit()
+}
+
+type PatchUserReq struct {
+	g.Meta      `path:"/api/v1/users/{id}" method:"patch" tags:"系统管理" summary:"按字段更新用户"`
+	ID          string    `json:"id" in:"path" v:"required"`
+	Permissions *[]string `json:"permissions"`
+	RoleIDs     *[]string `json:"roleIds"`
+	Disabled    *bool     `json:"disabled"`
+	DisplayName *string   `json:"displayName"`
+	Phone       *string   `json:"phone"`
+	Email       *string   `json:"email"`
+	Company     *string   `json:"company"`
+	Department  *string   `json:"department"`
+	Section     *string   `json:"section"`
+	Position    *string   `json:"position"`
+}
+
+func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User, error) {
+	current := CurrentUser(ctx)
+	if current == nil {
+		return nil, Error(401, "unauthenticated", "请先登录")
+	}
+	authChanged := r.Permissions != nil || r.RoleIDs != nil || r.Disabled != nil
+	if current.ID == r.ID {
+		if authChanged {
+			return nil, Error(409, "self_admin_change", "不能通过此接口撤销自己的管理权限")
+		}
+	} else if _, err := RequirePage(ctx, "users.manage", "users"); err != nil {
+		return nil, err
+	}
+	if r.Permissions != nil {
+		if err := validatePermissions(*r.Permissions); err != nil {
+			return nil, err
+		}
+	}
+	patch := userProfilePatch{DisplayName: r.DisplayName, Phone: r.Phone, Email: r.Email, Company: r.Company, Department: r.Department, Section: r.Section, Position: r.Position}
+	a := c.App
+	a.authMu.Lock()
+	defer a.authMu.Unlock()
+	existing, err := a.loadUser(ctx, r.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, Error(404, "user_not_found", "用户不存在")
+	}
+	if err != nil {
+		return nil, err
+	}
+	profile := applyProfilePatch(profileValuesFromUser(existing), patch)
+	profile, err = normalizedProfile(profile)
+	if err != nil {
+		return nil, err
+	}
+	if err = a.ensureUniqueUserContact(ctx, r.ID, profile.Phone, profile.Email); err != nil {
+		return nil, err
+	}
+	permissions := existing.Permissions
+	if r.Permissions != nil {
+		permissions = *r.Permissions
+	}
+	disabled := existing.Disabled
+	if r.Disabled != nil {
+		disabled = *r.Disabled
+	}
+	permissionsJSON, _ := json.Marshal(permissions)
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE users SET nickname=?,phone=?,email=?,company=?,department=?,section=?,position=?,updated_at=?,permissions=?,disabled=? WHERE id=?`, profile.DisplayName, profile.Phone, profile.Email, profile.Company, profile.Department, profile.Section, profile.Position, time.Now().UTC(), string(permissionsJSON), disabled, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	if count, _ := result.RowsAffected(); count == 0 {
+		return nil, Error(404, "user_not_found", "用户不存在")
+	}
+	if r.RoleIDs != nil {
+		if err = saveUserRoles(ctx, tx, r.ID, *r.RoleIDs); err != nil {
+			return nil, err
+		}
+	}
+	if r.Disabled != nil && *r.Disabled {
+		if _, err = tx.ExecContext(ctx, "UPDATE sessions SET revoked=true WHERE user_id=?", r.ID); err != nil {
+			return nil, err
+		}
+	}
+	if authChanged {
+		if err = bumpAuthorization(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	updated, err := a.loadUser(ctx, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	if err = a.resolveUserRoles(ctx, updated); err != nil {
+		return nil, err
+	}
+	return updated, nil
 }
 
 type DocTicketReq struct {

@@ -1,6 +1,7 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 
-export type User = { id: string; username: string; permissions: string[]; disabled: boolean; authzRevision?: number | string };
+export type UserProfile = { displayName?: string; phone?: string; email?: string; company?: string; department?: string; section?: string; position?: string };
+export type User = UserProfile & { id: string; username: string; permissions: string[]; directPermissions?: string[]; roleIds?: string[]; menuIds?: string[]; disabled: boolean; authzRevision?: number | string; builtin?: boolean; createdAt?: string; updatedAt?: string };
 export type ConnectionSettings = { serverUrl: string; discoveryUrl?: string; allowPublicRelay: boolean };
 export type TransportState = {
   settings: ConnectionSettings;

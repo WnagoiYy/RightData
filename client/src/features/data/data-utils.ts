@@ -244,6 +244,21 @@ export function parseJobProgress(progress: unknown): { phase: string; percent?: 
   return { phase: 'queued' }
 }
 
+export function parseJobResult(value: unknown): Record<string, unknown> | null {
+  if (typeof value === 'string') {
+    try {
+      return parseJobResult(JSON.parse(value) as unknown)
+    } catch {
+      return null
+    }
+  }
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null
+}
+
+export function jobStateText(state: string): string {
+  return ({ queued: '等待处理', running: '处理中', succeeded: '已完成', complete: '已完成', failed: '失败', canceled: '已取消', expired: '已过期' } as Record<string, string>)[state] || '处理中'
+}
+
 export function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB', 'TB']

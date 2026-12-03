@@ -1,6 +1,6 @@
 # RightData discovery reference service
 
-This stateless Node.js service publishes short-lived Iroh endpoint records. It stores no business credentials, access tokens, or backend URLs. State is held in memory because clients renew every 20 seconds and each effective lease lasts at most 60 seconds.
+This stateless Node.js service publishes short-lived Iroh endpoint records. It stores no business credentials, access tokens, or backend URLs. State is held in memory because healthy registered clients renew every 30 seconds and each effective lease lasts at most 60 seconds.
 
 ## 当前部署
 

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       run_id:
-        description: RightData release run with all five build jobs successful
+        description: RightData release run with all six build jobs successful
         required: true
         type: string
 permissions:
@@ -33,8 +33,8 @@ jobs:
           const run = await get(`/actions/runs/${id}`);
           if (run.path !== '.github/workflows/release.yml' || run.status !== 'completed' || run.event === 'pull_request' || run.head_repository.full_name !== process.env.GITHUB_REPOSITORY) throw new Error('Unexpected build provenance');
           const {jobs} = await get(`/actions/runs/${id}/jobs?per_page=100`);
-          const builds = jobs.filter(j => ['server','server-linux'].includes(j.name) || j.name.startsWith('build ('));
-          if (builds.length !== 5 || builds.some(j => j.conclusion !== 'success')) throw new Error('All five build jobs must succeed');
+          const builds = jobs.filter(j => ['server','server-linux','server-linux-arm64'].includes(j.name) || j.name.startsWith('build ('));
+          if (builds.length !== 6 || builds.some(j => j.conclusion !== 'success')) throw new Error('All six build jobs must succeed');
           if (!/^[0-9a-f]{40}$/.test(run.head_sha)) throw new Error('Invalid build commit');
           appendFileSync(process.env.GITHUB_ENV, `RIGHTDATA_BUILD_SHA=${run.head_sha}\n`);
           console.log(`Reusing verified build ${id} at ${run.head_sha}`);

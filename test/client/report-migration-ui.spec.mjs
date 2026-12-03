@@ -1,0 +1,64 @@
+import { test, expect } from '../../client/node_modules/@playwright/test/index.mjs';
+import { installNativeMock } from './mock-native.mjs';
+import { fileURLToPath } from 'node:url';
+
+test('主内容区报表配置读取字段、保存能力并预览精确整数', async ({ page }) => {
+  const control = await installNativeMock(page);
+  await page.goto('/#reports');
+  await page.getByRole('button', { name: '新增报表', exact: true }).click();
+  const editor = page.getByRole('region', { name: '报表编辑', exact: true });
+  await expect(editor).toBeVisible();
+  await expect(page.locator('.ant-drawer')).toHaveCount(0);
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await editor.getByLabel('报表名称', { exact: true }).fill('迁移报表');
+  await editor.getByLabel('数据库连接', { exact: true }).click();
+  await page.getByText('权益业务库', { exact: true }).click();
+  await editor.getByLabel('数据表', { exact: true }).click();
+  await page.locator('.ant-select-item-option-content').filter({ hasText: '权益明细' }).click();
+  await editor.getByRole('tab', { name: '字段显示', exact: true }).click();
+  await expect(editor.getByLabel('编号 显示名称', { exact: true })).toHaveValue('编号');
+  await editor.getByLabel('编号 显示名称', { exact: true }).fill('流水编号');
+  await editor.getByRole('tab', { name: '基础信息', exact: true }).click();
+  await editor.getByRole('switch', { name: '允许编辑', exact: true }).click();
+  await editor.getByRole('tab', { name: '查询与编辑', exact: true }).click();
+  await editor.getByRole('checkbox', { name: '金额 可编辑', exact: true }).check();
+  await editor.getByLabel('地市 查询类型', { exact: true }).click();
+  await page.getByText('文本精确匹配', { exact: true }).click();
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect.poll(() => [...control.configs.values()].find(item => item.name === '迁移报表')?.version).toBe(1);
+  const saved = [...control.configs.values()].find(item => item.name === '迁移报表');
+  expect(saved.body.source).toEqual({ datasetId: 'rights-db', table: '权益明细' });
+  expect(saved.body.fields.find(field => field.fieldName === '金额').canEdit).toBe(true);
+  expect(saved.body.fields.find(field => field.fieldName === '地市').searchType).toBe('文本精确匹配');
+  await editor.getByRole('button', { name: '预览', exact: true }).click();
+  await expect(editor.getByRole('cell', { name: '9007199254740993', exact: true })).toBeVisible();
+  await editor.getByRole('textbox', { name: '地市', exact: true }).fill('贵阳');
+  await editor.getByRole('button', { name: /查询$/ }).click();
+  await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/preview').at(-1)?.body.filters).toEqual([{ field: '地市', op: 'eq', value: '贵阳' }]);
+  await expect(editor.getByRole('button', { name: '编辑', exact: true })).toHaveCount(0);
+  await page.screenshot({ path: fileURLToPath(new URL('../results/report-migration-preview.png', import.meta.url)) });
+});
+
+test('资源维护使用记录令牌和字段白名单，分页向服务端读取', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const config = control.configs.get('daily-report');
+  config.body = { enabled: true, permissions: [], definitionIds: [], source: { datasetId: 'rights-db', table: '权益明细' }, canDownload: false, canSearch: true, canEdit: true, canDelete: true, useSummary: true, pageSize: 20, fields: [
+    { fieldName: '编号', labelName: '编号', dataType: 'BIGINT', isShow: true, width: 180, align: 'left', showType: '整数', unitFormat: 'raw', searchType: '无', canAdd: false, canEdit: false },
+    { fieldName: '金额', labelName: '金额', dataType: 'DECIMAL(18,2)', isShow: true, width: 180, align: 'right', showType: '小数', unitFormat: '2', searchType: '数字范围', canAdd: false, canEdit: true, canSummary: true },
+  ] };
+  control.queryTotal = 45;
+  control.querySummary = { 金额: '12000.50' };
+  control.rowTokens = control.rows.map((_, i) => `token-${i}`);
+  await page.goto('/#resource:daily-menu');
+  await expect(page.getByText('合计：12000.50', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '导出', exact: true })).toHaveCount(0);
+  await page.getByRole('button', { name: '编辑', exact: true }).first().click();
+  const modal = page.getByRole('dialog', { name: '编辑记录' });
+  await expect(modal.getByRole('textbox')).toHaveCount(1);
+  await modal.getByRole('textbox').fill('1500.25');
+  await modal.getByRole('button', { name: '保存', exact: true }).click();
+  await expect.poll(() => control.requests.find(item => item.path === '/api/v1/resources/daily-report/records:mutate')?.body).toEqual({ version: 1, operations: [{ action: 'update', rowToken: 'token-0', values: { 金额: '1500.25' } }] });
+  await page.locator('.ant-pagination-item-2').click();
+  await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/daily-report/execute').at(-1)?.body.offset).toBe(20);
+});
+

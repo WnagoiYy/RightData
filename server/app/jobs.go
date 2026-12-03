@@ -75,12 +75,13 @@ type BackupJobSpec struct {
 }
 
 type jobPayload struct {
-	Import       *ImportJobSpec `json:"import,omitempty"`
-	Export       *ExportJobSpec `json:"export,omitempty"`
-	Backup       *BackupJobSpec `json:"backup,omitempty"`
-	UploadSHA256 string         `json:"uploadSha256,omitempty"`
-	Source       string         `json:"source,omitempty"`
-	RequestID    string         `json:"requestId,omitempty"`
+	ReportExport *ReportExportSpec `json:"reportExport,omitempty"`
+	Import       *ImportJobSpec    `json:"import,omitempty"`
+	Export       *ExportJobSpec    `json:"export,omitempty"`
+	Backup       *BackupJobSpec    `json:"backup,omitempty"`
+	UploadSHA256 string            `json:"uploadSha256,omitempty"`
+	Source       string            `json:"source,omitempty"`
+	RequestID    string            `json:"requestId,omitempty"`
 }
 
 type jobArtifact struct {
@@ -370,6 +371,15 @@ func (a *App) runJob(ctx context.Context, job Job) (jobArtifact, error) {
 		if payload.Export == nil {
 			return jobArtifact{}, Error(500, "invalid_job_payload", "导出任务参数损坏")
 		}
+		if payload.ReportExport != nil {
+			spec, err := a.reportExportSpec(ctx, *payload.ReportExport)
+			if err != nil {
+				return jobArtifact{}, err
+			}
+			payload.Export = &spec
+		} else if _, err := RequirePage(ctx, "data.export", "data", "databases"); err != nil {
+			return jobArtifact{}, err
+		}
 		return a.runExportJob(ctx, job, *payload.Export)
 	case "backup":
 		if payload.Backup == nil {
@@ -557,6 +567,9 @@ func readImportColumns(ctx context.Context, tx *sql.Tx, table string) ([]importC
 }
 
 func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, expectedUploadSHA256 string) (jobArtifact, error) {
+	if _, err := RequirePage(ctx, "data.write", "data", "import", "databases"); err != nil {
+		return jobArtifact{}, err
+	}
 	if spec.DatasetID == "" || spec.Table == "" || spec.UploadID == "" {
 		return jobArtifact{}, Error(400, "invalid_import", "导入任务缺少数据集、数据表或上传标识")
 	}
@@ -571,8 +584,7 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	if err != nil {
 		return jobArtifact{}, Error(500, "authorization_unavailable", "无法读取导入授权版本")
 	}
-	policy, err := a.AuthorizeTable(ctx, spec.DatasetID, spec.Table, "write", spec.Columns)
-	if err != nil {
+	if err = RequireTableOperation(ctx, spec.Table, "write"); err != nil {
 		return jobArtifact{}, err
 	}
 	if mode == "replace_all" {
@@ -637,9 +649,6 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	} else {
 		spec.Columns = headers
 	}
-	if policy, err = a.AuthorizeTable(ctx, spec.DatasetID, spec.Table, "write", headers); err != nil {
-		return jobArtifact{}, err
-	}
 	database, err := a.DatasetDB(ctx, spec.DatasetID)
 	if err != nil {
 		return jobArtifact{}, err
@@ -659,28 +668,8 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 		return jobArtifact{}, Error(404, "table_not_found", "目标数据表不存在")
 	}
 	byName := map[string]importColumn{}
-	policyFields := make([]Field, len(columns))
 	for _, column := range columns {
 		byName[strings.ToLower(column.Name)] = column
-	}
-	for i, column := range columns {
-		dataType, typeErr := normalizeFieldType(column.DataType)
-		if typeErr != nil {
-			return jobArtifact{}, typeErr
-		}
-		policyFields[i] = Field{Name: column.Name, DataType: dataType, Nullable: column.Nullable, Ordinal: i + 1}
-	}
-	authorizationColumns := headers
-	if mode == "replace_all" {
-		authorizationColumns = make([]string, len(columns))
-		for i, column := range columns {
-			authorizationColumns[i] = column.Name
-		}
-		fullPolicy, authErr := a.AuthorizeTable(ctx, spec.DatasetID, spec.Table, "write", authorizationColumns)
-		if authErr != nil || fullPolicy.Row != nil {
-			return jobArtifact{}, Error(403, "replace_all_forbidden", "全表替换需要完整数据范围和全部字段权限")
-		}
-		policy = fullPolicy
 	}
 	for _, name := range headers {
 		if _, ok := byName[strings.ToLower(name)]; !ok {
@@ -694,20 +683,12 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 		columnSQL[i], placeholders[i] = jobQuote(byName[strings.ToLower(name)].Name), "?"
 	}
 	insertSQL := `INSERT INTO ` + tableSQL + ` (` + strings.Join(columnSQL, ",") + `) VALUES (` + strings.Join(placeholders, ",") + `) RETURNING *`
-	policySQL, policyArgs, err := CompilePolicySQL(policy, policyFields, "")
-	if err != nil {
-		return jobArtifact{}, err
-	}
 	artifact := jobArtifact{RolledBack: true}
 	if mode == "replace_all" {
 		if len(rows) == 1 {
 			return jobArtifact{}, Error(422, "empty_replace_rejected", "空文件不能执行全表替换")
 		}
-		deleteSQL := `DELETE FROM ` + tableSQL
-		if policySQL != "" {
-			deleteSQL += ` WHERE (` + policySQL + `)`
-		}
-		res, deleteErr := tx.ExecContext(ctx, deleteSQL, policyArgs...)
+		res, deleteErr := tx.ExecContext(ctx, `DELETE FROM `+tableSQL)
 		if deleteErr != nil {
 			return jobArtifact{}, Error(422, "replace_failed", "全表替换清理失败")
 		}
@@ -735,17 +716,13 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 		}
 		deleteSQL := `DELETE FROM ` + tableSQL + ` WHERE ` + jobQuote(column.Name) + `=?`
 		deleteArgs := []any{spec.Condition.Value}
-		if policySQL != "" {
-			deleteSQL += ` AND (` + policySQL + `)`
-			deleteArgs = append(deleteArgs, policyArgs...)
-		}
 		res, deleteErr := tx.ExecContext(ctx, deleteSQL, deleteArgs...)
 		if deleteErr != nil {
 			return jobArtifact{}, Error(422, "replace_failed", "按条件替换清理失败")
 		}
 		artifact.Deleted, _ = res.RowsAffected()
 	}
-	keyIndexes, err := validateImportKeys(ctx, tx, tableSQL, headers, spec.KeyFields, mode, policySQL, policyArgs)
+	keyIndexes, err := validateImportKeys(ctx, tx, tableSQL, headers, spec.KeyFields, mode)
 	if err != nil {
 		return jobArtifact{}, err
 	}
@@ -778,12 +755,9 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 		}
 		switch mode {
 		case "merge":
-			updated, fullRow, execErr := mergeImportRow(ctx, tx, tableSQL, headers, keyIndexes, values, columns, policySQL, policyArgs)
+			updated, execErr := mergeImportRow(ctx, tx, tableSQL, headers, keyIndexes, values, columns)
 			if execErr != nil {
 				return jobArtifact{}, Error(422, "import_row_invalid", fmt.Sprintf("CSV 第 %d 条逻辑记录校验或写入失败", rowIndex+1))
-			}
-			if policyErr := CheckPolicyValues(ctx, tx, policy, policyFields, fullRow); policyErr != nil {
-				return jobArtifact{}, policyErr
 			}
 			if updated {
 				artifact.Updated++
@@ -791,7 +765,7 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 				artifact.Inserted++
 			}
 		case "skip_existing":
-			exists, queryErr := importKeyExists(ctx, tx, tableSQL, headers, keyIndexes, values, policySQL, policyArgs)
+			exists, queryErr := importKeyExists(ctx, tx, tableSQL, headers, keyIndexes, values)
 			if queryErr != nil {
 				return jobArtifact{}, Error(422, "import_row_invalid", fmt.Sprintf("CSV 第 %d 条逻辑记录校验失败", rowIndex+1))
 			}
@@ -799,21 +773,15 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 				artifact.Skipped++
 				continue
 			}
-			fullRow, execErr := queryImportRow(ctx, tx, insertSQL, values, columns)
+			execErr := queryImportRow(ctx, tx, insertSQL, values, columns)
 			if execErr != nil {
 				return jobArtifact{}, Error(422, "import_row_invalid", fmt.Sprintf("CSV 第 %d 条逻辑记录校验或写入失败", rowIndex+1))
-			}
-			if policyErr := CheckPolicyValues(ctx, tx, policy, policyFields, fullRow); policyErr != nil {
-				return jobArtifact{}, policyErr
 			}
 			artifact.Inserted++
 		default:
-			fullRow, execErr := queryImportRow(ctx, tx, insertSQL, values, columns)
+			execErr := queryImportRow(ctx, tx, insertSQL, values, columns)
 			if execErr != nil {
 				return jobArtifact{}, Error(422, "import_row_invalid", fmt.Sprintf("CSV 第 %d 条逻辑记录校验或写入失败", rowIndex+1))
-			}
-			if policyErr := CheckPolicyValues(ctx, tx, policy, policyFields, fullRow); policyErr != nil {
-				return jobArtifact{}, policyErr
 			}
 			artifact.Inserted++
 		}
@@ -822,12 +790,8 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	if revisionErr != nil || currentRevision != authzRevision {
 		return jobArtifact{}, Error(403, "import_authorization_changed", "导入期间授权已变化，请重新创建任务")
 	}
-	latestPolicy, authErr := a.AuthorizeTable(ctx, spec.DatasetID, spec.Table, "write", authorizationColumns)
-	if authErr != nil || mode == "replace_all" && latestPolicy.Row != nil {
-		if authErr != nil {
-			return jobArtifact{}, authErr
-		}
-		return jobArtifact{}, Error(403, "replace_all_forbidden", "全表替换需要完整数据范围和全部字段权限")
+	if authErr := RequireTableOperation(ctx, spec.Table, "write"); authErr != nil {
+		return jobArtifact{}, authErr
 	}
 	artifact.RolledBack = false
 	operationResult, _ := json.Marshal(artifact)
@@ -840,7 +804,7 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	return artifact, nil
 }
 
-func validateImportKeys(ctx context.Context, tx *sql.Tx, tableSQL string, headers, keys []string, mode, policySQL string, policyArgs []any) ([]int, error) {
+func validateImportKeys(ctx context.Context, tx *sql.Tx, tableSQL string, headers, keys []string, mode string) ([]int, error) {
 	if mode != "merge" && mode != "skip_existing" {
 		return nil, nil
 	}
@@ -867,13 +831,9 @@ func validateImportKeys(ctx context.Context, tx *sql.Tx, tableSQL string, header
 			return nil, Error(422, "import_key_missing", "键字段必须存在于 CSV 和目标表")
 		}
 	}
-	query := `SELECT 1 FROM ` + tableSQL
-	if policySQL != "" {
-		query += ` WHERE (` + policySQL + `)`
-	}
-	query += ` GROUP BY ` + strings.Join(quoted, ",") + ` HAVING COUNT(*)>1 LIMIT 1`
+	query := `SELECT 1 FROM ` + tableSQL + ` GROUP BY ` + strings.Join(quoted, ",") + ` HAVING COUNT(*)>1 LIMIT 1`
 	var one int
-	err := tx.QueryRowContext(ctx, query, policyArgs...).Scan(&one)
+	err := tx.QueryRowContext(ctx, query).Scan(&one)
 	if err == nil {
 		return nil, Error(409, "target_key_not_unique", "目标表中的键字段当前不唯一")
 	}
@@ -893,12 +853,8 @@ func importKeyWhere(headers []string, indexes []int, values []any) (string, []an
 	return strings.Join(predicates, ` AND `), args
 }
 
-func importKeyExists(ctx context.Context, tx *sql.Tx, tableSQL string, headers []string, indexes []int, values []any, policySQL string, policyArgs []any) (bool, error) {
+func importKeyExists(ctx context.Context, tx *sql.Tx, tableSQL string, headers []string, indexes []int, values []any) (bool, error) {
 	where, args := importKeyWhere(headers, indexes, values)
-	if policySQL != "" {
-		where += ` AND (` + policySQL + `)`
-		args = append(args, policyArgs...)
-	}
 	var one int
 	err := tx.QueryRowContext(ctx, `SELECT 1 FROM `+tableSQL+` WHERE `+where+` LIMIT 1`, args...).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -907,27 +863,16 @@ func importKeyExists(ctx context.Context, tx *sql.Tx, tableSQL string, headers [
 	return err == nil, err
 }
 
-func queryImportRow(ctx context.Context, tx *sql.Tx, query string, args []any, columns []importColumn) (map[string]any, error) {
+func queryImportRow(ctx context.Context, tx *sql.Tx, query string, args []any, columns []importColumn) error {
 	values := make([]any, len(columns))
 	pointers := make([]any, len(columns))
 	for i := range values {
 		pointers[i] = &values[i]
 	}
-	if err := tx.QueryRowContext(ctx, query, args...).Scan(pointers...); err != nil {
-		return nil, err
-	}
-	result := make(map[string]any, len(columns))
-	for i, column := range columns {
-		dataType, err := normalizeFieldType(column.DataType)
-		if err != nil {
-			return nil, err
-		}
-		result[column.Name] = normalizeWireValue(values[i], dataType)
-	}
-	return result, nil
+	return tx.QueryRowContext(ctx, query, args...).Scan(pointers...)
 }
 
-func mergeImportRow(ctx context.Context, tx *sql.Tx, tableSQL string, headers []string, keyIndexes []int, values []any, tableColumns []importColumn, policySQL string, policyArgs []any) (bool, map[string]any, error) {
+func mergeImportRow(ctx context.Context, tx *sql.Tx, tableSQL string, headers []string, keyIndexes []int, values []any, tableColumns []importColumn) (bool, error) {
 	keySet := map[int]bool{}
 	for _, index := range keyIndexes {
 		keySet[index] = true
@@ -941,34 +886,30 @@ func mergeImportRow(ctx context.Context, tx *sql.Tx, tableSQL string, headers []
 	}
 	where, keyArgs := importKeyWhere(headers, keyIndexes, values)
 	args = append(args, keyArgs...)
-	if policySQL != "" {
-		where += ` AND (` + policySQL + `)`
-		args = append(args, policyArgs...)
-	}
 	if len(sets) > 0 {
-		row, err := queryImportRow(ctx, tx, `UPDATE `+tableSQL+` SET `+strings.Join(sets, `,`)+` WHERE `+where+` RETURNING *`, args, tableColumns)
+		err := queryImportRow(ctx, tx, `UPDATE `+tableSQL+` SET `+strings.Join(sets, `,`)+` WHERE `+where+` RETURNING *`, args, tableColumns)
 		if err == nil {
-			return true, row, nil
+			return true, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return false, nil, err
+			return false, err
 		}
 	} else {
 		selectSQL := `SELECT * FROM ` + tableSQL + ` WHERE ` + where + ` LIMIT 1`
-		row, err := queryImportRow(ctx, tx, selectSQL, args, tableColumns)
+		err := queryImportRow(ctx, tx, selectSQL, args, tableColumns)
 		if err == nil {
-			return true, row, nil
+			return true, nil
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
-			return false, nil, err
+			return false, err
 		}
 	}
 	insertColumns, placeholders := make([]string, len(headers)), make([]string, len(headers))
 	for i, header := range headers {
 		insertColumns[i], placeholders[i] = jobQuote(header), "?"
 	}
-	row, err := queryImportRow(ctx, tx, `INSERT INTO `+tableSQL+` (`+strings.Join(insertColumns, `,`)+`) VALUES (`+strings.Join(placeholders, `,`)+`) RETURNING *`, values, tableColumns)
-	return false, row, err
+	err := queryImportRow(ctx, tx, `INSERT INTO `+tableSQL+` (`+strings.Join(insertColumns, `,`)+`) VALUES (`+strings.Join(placeholders, `,`)+`) RETURNING *`, values, tableColumns)
+	return false, err
 }
 
 func exportJSONValue(value any) any {
@@ -1075,11 +1016,12 @@ func (a *App) runExportJob(ctx context.Context, job Job, spec ExportJobSpec) (jo
 		return nil
 	}
 	total, err := a.StreamQuery(ctx, QueryRequest{
-		DatasetID: spec.DatasetID,
-		Table:     spec.Table,
-		Fields:    spec.Fields,
-		Filters:   spec.Filters,
-		OrderBy:   spec.OrderBy,
+		allowHiddenOrder: true,
+		DatasetID:        spec.DatasetID,
+		Table:            spec.Table,
+		Fields:           spec.Fields,
+		Filters:          spec.Filters,
+		OrderBy:          spec.OrderBy,
 	}, "export", func(fields []Field) error {
 		return encoder.Encode(map[string]any{"type": "schema", "fields": fields})
 	}, func(source []any) error {
@@ -1305,7 +1247,8 @@ func (a *App) cleanupExpired(ctx context.Context) {
 	_, _ = a.DB.ExecContext(ctx, `DELETE FROM doc_tickets WHERE expires_at<?`, now)
 	_, _ = a.DB.ExecContext(ctx, `DELETE FROM doc_sessions WHERE expires_at<?`, now)
 	_, _ = a.DB.ExecContext(ctx, `DELETE FROM sessions WHERE refresh_expires<?`, now)
-	_, _ = a.DB.ExecContext(ctx, `DELETE FROM audit WHERE created_at<?`, now.Add(-90*24*time.Hour))
-	_, _ = a.DB.ExecContext(ctx, `DELETE FROM query_logs WHERE created_at<?`, now.Add(-90*24*time.Hour))
+	_ = a.flushPendingAudit(ctx)
+	_, _ = a.DB.ExecContext(ctx, `DELETE FROM rdlog.main.audit WHERE created_at<?`, now.Add(-90*24*time.Hour))
+	_, _ = a.DB.ExecContext(ctx, `DELETE FROM rdlog.main.query_logs WHERE created_at<?`, now.Add(-90*24*time.Hour))
 	_ = a.CleanupScreenFiles(ctx, now)
 }

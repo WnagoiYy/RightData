@@ -81,8 +81,12 @@ impl AppState {
         let settings = storage.load_settings()?;
         let session = match storage.load_session() {
             Ok(Some(mut session)) => {
-                session.remember = true;
-                Some(session)
+                // Login persistence now remembers only the account name in
+                // the WebView. Remove sessions written by older clients so
+                // they cannot silently restore a login after an upgrade.
+                session.clear_secrets();
+                let _ = storage.delete_session();
+                None
             }
             Ok(None) => None,
             Err(_) => {
@@ -152,14 +156,20 @@ impl AppState {
         };
         if self.settings_explicit.load(Ordering::Relaxed) {
             let settings = self.inner.lock().await.settings.clone();
-            let status = network_service::configure(&ServiceConfig {
-                server_url: settings.server_url,
-                discovery_url: settings.discovery_url,
-                bound_instance_id: settings.bound_instance_id,
-                allow_public_relay: settings.allow_public_relay,
-                enabled: status.enabled,
-            })
-            .await?;
+            // Reconfiguring an unchanged service resets peer discovery and health.
+            // Keep its live connection; ensure_direct still probes before use.
+            let status = if service_settings_match(&settings, &status) {
+                status
+            } else {
+                network_service::configure(&ServiceConfig {
+                    server_url: settings.server_url,
+                    discovery_url: settings.discovery_url,
+                    bound_instance_id: settings.bound_instance_id,
+                    allow_public_relay: settings.allow_public_relay,
+                    enabled: status.enabled,
+                })
+                .await?
+            };
             self.apply_service_status(&status).await;
             return self.clear_mismatched_session().await;
         }
@@ -251,6 +261,7 @@ impl AppState {
             && previous_instance
                 .as_deref()
                 .is_some_and(|value| value != probe.instance_id)
+            && !is_loopback_server_url(&server_url)
             && !input.rebind_instance
         {
             state.connection = ConnectionStatus {
@@ -304,19 +315,19 @@ impl AppState {
             self.mark_disconnected(&error).await;
             return Err(error);
         }
-        if let Some(bound) = settings.bound_instance_id.as_deref() {
-            if bound != probe.instance_id {
-                let error = TransportError::new(
-                    ErrorKind::Validation,
-                    "instance_mismatch",
-                    "当前地址返回了其他服务实例，已阻止发送业务凭据",
-                );
-                self.mark_disconnected(&error).await;
-                return Err(error);
-            }
-        }
+        let instance_changed = settings
+            .bound_instance_id
+            .as_deref()
+            .is_some_and(|bound| bound != probe.instance_id);
         let mut state = self.inner.lock().await;
-        if state.settings.bound_instance_id.is_none() {
+        if instance_changed {
+            // The configured address is the connection authority. An updated
+            // service may publish a new instance ID without requiring the
+            // user to rebind before logging in again.
+            clear_session_locked(&self.storage, &mut state)?;
+            state.settings.bound_instance_id = Some(probe.instance_id.clone());
+            self.storage.save_settings(&state.settings)?;
+        } else if state.settings.bound_instance_id.is_none() {
             state.settings.bound_instance_id = Some(probe.instance_id.clone());
             self.storage.save_settings(&state.settings)?;
         }
@@ -327,6 +338,24 @@ impl AppState {
             mode,
             latency_ms: started.elapsed().as_millis() as u64,
         })
+    }
+
+    pub async fn rebind_current_instance(&self) -> Result<TransportStateView> {
+        self.initialize_network_service().await?;
+        let settings = { self.inner.lock().await.settings.clone() };
+        let probe = self.probe_at(&settings.server_url).await?;
+        validate_probe(&probe)?;
+        let mut state = self.inner.lock().await;
+        state.settings.bound_instance_id = Some(probe.instance_id.clone());
+        if let Some(session) = state.session.as_mut() {
+            session.instance_id = probe.instance_id.clone();
+            if session.remember {
+                self.storage.save_session(session)?;
+            }
+        }
+        self.storage.save_settings(&state.settings)?;
+        state.connection = self.connection_status(&probe, Duration::ZERO).await;
+        Ok(state_to_view(&state))
     }
 
     async fn adopt_service_settings(&self) -> Result<()> {
@@ -470,7 +499,10 @@ impl AppState {
                 remember: false,
             });
         }
-        match self.refresh_access_force(true).await {
+        // A WebView reload should reuse a still-valid access token. Forcing
+        // refresh here rotates the refresh token on every reload and makes a
+        // normal DACP refresh depend on an unnecessary network round trip.
+        match self.refresh_access().await {
             Ok(_) => {
                 let state = self.inner.lock().await;
                 let session = state.session.as_ref();
@@ -746,6 +778,16 @@ impl AppState {
     }
 
     async fn http_client_with_mode(&self) -> Result<(reqwest::Client, bool)> {
+        // Local development and the bundled single-machine server should not
+        // depend on a stale relay/proxy instance. Keep loopback traffic on the
+        // direct client; non-local endpoints retain the network-service path.
+        let local_server = {
+            let settings = self.inner.lock().await.settings.clone();
+            is_loopback_server_url(&settings.server_url)
+        };
+        if local_server {
+            return Ok((self.client.clone(), false));
+        }
         match network_service::status().await {
             Ok(status) if status.enabled => {
                 build_proxy_client(&status).map(|client| (client, true))
@@ -816,6 +858,20 @@ fn direct_status(probe: &ProbeData, elapsed: Duration) -> ConnectionStatus {
         latency_ms: Some(elapsed.as_millis() as u64),
         last_error: None,
     }
+}
+
+fn service_settings_match(settings: &ConnectionSettings, status: &ServiceStatus) -> bool {
+    settings.server_url.trim_end_matches('/') == status.server_url.trim_end_matches('/')
+        && settings
+            .discovery_url
+            .as_deref()
+            .map(|url| url.trim_end_matches('/'))
+            == status
+                .discovery_url
+                .as_deref()
+                .map(|url| url.trim_end_matches('/'))
+        && settings.bound_instance_id == status.bound_instance_id
+        && settings.allow_public_relay == status.allow_public_relay
 }
 
 fn service_status(
@@ -982,6 +1038,16 @@ pub fn validate_server_url(value: &str) -> Result<Url> {
     Ok(url)
 }
 
+fn is_loopback_server_url(value: &str) -> bool {
+    Url::parse(value)
+        .ok()
+        .and_then(|url| {
+            url.host_str()
+                .map(|host| matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1"))
+        })
+        .unwrap_or(false)
+}
+
 fn validate_discovery_url(value: &str) -> Result<Url> {
     let url = validate_server_url(value)
         .map_err(|_| TransportError::validation("invalid_discovery_url", "发现服务地址格式无效"))?;
@@ -1132,6 +1198,12 @@ async fn parse_typed_response<T: DeserializeOwned>(response: Response) -> Result
         header_request_id.clone(),
     )
     .await?;
+    // Gate on HTTP status before decoding a successful authentication envelope.
+    // Proxies can return an empty body or HTML for gateway failures.
+    if !(200..300).contains(&status) {
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        return Err(error_from_value(status, &value, header_request_id));
+    }
     let envelope: Envelope<T> = serde_json::from_slice(&bytes).map_err(|_| {
         TransportError::server(
             status,
@@ -1206,14 +1278,25 @@ fn error_from_value(
     value: &Value,
     header_request_id: Option<String>,
 ) -> TransportError {
+    let (default_code, default_message) = match status {
+        401 => ("unauthenticated", "登录已失效，请重新登录"),
+        403 => ("forbidden", "没有操作权限"),
+        408 | 504 => ("gateway_timeout", "连接服务超时，请稍后重试"),
+        429 => ("rate_limited", "请求较多，请稍后重试"),
+        502 => ("backend_unavailable", "暂时无法连接服务，请稍后重试"),
+        503 => ("service_unavailable", "服务暂不可用，请稍后重试"),
+        _ => ("request_failed", "请求失败，请重试"),
+    };
     let code = value
         .get("code")
         .and_then(Value::as_str)
-        .unwrap_or("request_failed");
+        .filter(|value| !value.is_empty() && *value != "ok")
+        .unwrap_or(default_code);
     let message = value
         .get("message")
         .and_then(Value::as_str)
-        .unwrap_or("请求失败");
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default_message);
     let request_id = value
         .get("requestId")
         .and_then(Value::as_str)
@@ -1239,6 +1322,43 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
+    #[tokio::test]
+    async fn gateway_errors_keep_http_status_even_with_empty_or_html_bodies() {
+        for body in ["", "<html>Bad Gateway</html>"] {
+            for typed in [false, true] {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let address = listener.local_addr().unwrap();
+                let reply = format!(
+                    "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nX-Request-ID: gateway-test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                tokio::spawn(async move {
+                    let (mut stream, _) = listener.accept().await.unwrap();
+                    let _ = read_request_headers(&mut stream).await;
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                });
+                let response = reqwest::Client::builder()
+                    .no_proxy()
+                    .build()
+                    .unwrap()
+                    .get(format!("http://{address}/api/v1/auth/me"))
+                    .send()
+                    .await
+                    .unwrap();
+                let error = if typed {
+                    parse_typed_response::<Value>(response).await.unwrap_err()
+                } else {
+                    parse_api_response(response).await.unwrap_err()
+                };
+                assert_eq!(error.status, Some(502));
+                assert_eq!(error.code, "backend_unavailable");
+                assert!(error.retryable);
+                assert_eq!(error.request_id.as_deref(), Some("gateway-test"));
+            }
+        }
+    }
+
     fn service_status_fixture(enabled: bool, ready: bool) -> ServiceStatus {
         ServiceStatus {
             running: true,
@@ -1256,6 +1376,35 @@ mod tests {
             peer_id: None,
             last_error: None,
         }
+    }
+
+    #[test]
+    fn startup_reuses_only_matching_service_configuration() {
+        let mut status = service_status_fixture(true, true);
+        let settings = ConnectionSettings {
+            server_url: "http://127.0.0.1:8003/".into(),
+            discovery_url: Some("https://discovery.example.test/".into()),
+            bound_instance_id: Some("test-instance".into()),
+            allow_public_relay: false,
+        };
+        status.discovery_url = Some("https://discovery.example.test".into());
+        assert!(service_settings_match(&settings, &status));
+        // Pausing and health changes must not cause configuration resets.
+        status.enabled = false;
+        status.ready = false;
+        assert!(service_settings_match(&settings, &status));
+        let mut changed = status.clone();
+        changed.server_url = "http://127.0.0.1:8004".into();
+        assert!(!service_settings_match(&settings, &changed));
+        changed = status.clone();
+        changed.discovery_url = None;
+        assert!(!service_settings_match(&settings, &changed));
+        changed = status.clone();
+        changed.bound_instance_id = Some("different-instance".into());
+        assert!(!service_settings_match(&settings, &changed));
+        changed = status.clone();
+        changed.allow_public_relay = true;
+        assert!(!service_settings_match(&settings, &changed));
     }
 
     async fn read_request_headers(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
@@ -1278,6 +1427,14 @@ mod tests {
         assert!(validate_server_url("http://127.0.0.1:8003").is_ok());
         assert!(validate_server_url("https://user:pass@example.test").is_err());
         assert!(validate_server_url("https://example.test/api").is_err());
+    }
+
+    #[test]
+    fn loopback_instance_changes_are_safe_to_adopt_after_service_updates() {
+        assert!(is_loopback_server_url("http://127.0.0.1:8003"));
+        assert!(is_loopback_server_url("http://localhost:8003/"));
+        assert!(is_loopback_server_url("http://[::1]:8003"));
+        assert!(!is_loopback_server_url("https://service.example.test"));
     }
 
     #[test]

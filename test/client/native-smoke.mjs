@@ -23,7 +23,7 @@ try {
   await invoke('auth_logout');
   await page.reload();
   await expect(page.getByRole('heading', { name: '用户登录' })).toBeVisible({ timeout: 30000 });
-  await page.getByLabel('账号', { exact: true }).fill(session.username);
+  await page.getByLabel('账号或手机号', { exact: true }).fill(session.username);
   await page.getByLabel('密码', { exact: true }).fill(session.password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await expect(page.getByText('我的报表与看板', { exact: true })).toBeVisible({ timeout: 30000 });
@@ -61,7 +61,8 @@ try {
   const draft = { id: resourceId, kind: 'h5', name: '原生预览验证', version: 0, body: { enabled: true, permissions: [], definitionIds: [], html: '<main><h2>原生隔离验证</h2><p id="safe"></p><script>(async()=>{let protectedParent=false;try{parent.document.body}catch{protectedParent=true}let nativeAccess="blocked";if(window.__TAURI_INTERNALS__){try{const result=await Promise.race([window.__TAURI_INTERNALS__.invoke("transport_get_state"),new Promise((_,reject)=>setTimeout(()=>reject(Error("denied")),1500))]);if(result)nativeAccess="allowed"}catch{}}document.querySelector("#safe").textContent=nativeAccess+":"+protectedParent})()</script></main>' } };
   const saved = await api('PUT', `/api/v1/configs/${resourceId}`, draft);
   await api('PUT', `/api/v1/configs/${menuId}`, { kind: 'menu', name: '原生预览验证', version: 0, body: { enabled: true, permissions: [], resourceId, resourceKind: 'h5', order: 99 } });
-  await page.evaluate(id => { window.dispatchEvent(new Event('focus')); location.hash = `resource:${id}`; }, menuId);
+  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await page.evaluate(id => { location.hash = `resource:${id}`; }, menuId);
   const ordinaryFrame = page.frameLocator('iframe[title="通报内容"]');
   await expect(ordinaryFrame.locator('#safe')).toHaveText('blocked:true', { timeout: 20000 });
   await page.getByRole('button', { name: '进入全屏' }).click();

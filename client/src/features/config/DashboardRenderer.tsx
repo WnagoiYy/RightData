@@ -1,8 +1,10 @@
+import { Failure } from '../../components/Feedback'
+import { usePageVisible } from '../../lib/page-visibility'
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
-import { Alert, Empty, Skeleton, Statistic, Tag, Typography } from 'antd'
+import { Empty, Skeleton, Statistic, Tag, Typography } from 'antd'
 import { formatError } from './core'
 import { aggregateDashboardRows, dashboardNumericValue, dashboardResultIsPartial, dashboardWidgetRows, mapDashboardWidgetParams, resolveDashboardLayouts } from './dashboard-model'
-import { ImageExportButtons, captureElement, parameterDefaults, ResourceParameterBar, ResultTable, type RendererProps } from './resource-ui'
+import { ImageExportButtons, ResourceViewActions, captureElement, parameterDefaults, ResourceParameterBar, ResultTable, type RendererProps } from './resource-ui'
 import type { DashboardBody, DashboardViewport, DashboardWidget, QueryResult } from './types'
 
 function formatWidgetValue(value: number | undefined, widget: DashboardWidget): string {
@@ -28,7 +30,9 @@ function chartValues(widget: DashboardWidget, result: QueryResult | undefined, f
     const grouped = new Map<string, Array<Record<string, unknown>>>()
     for (const row of rows) {
       const label = String(row[category] ?? '--')
-      grouped.set(label, [...(grouped.get(label) ?? []), row])
+      const group = grouped.get(label)
+      if (group) group.push(row)
+      else grouped.set(label, [row])
     }
     return Array.from(grouped, ([label, group]) => ({ label, value: aggregateDashboardRows(group, valueField, widget.aggregation) }))
       .flatMap((item) => item.value === undefined ? [] : [{ label: item.label, value: item.value }])
@@ -95,7 +99,7 @@ function ProgressWidget({ widget, result }: { widget: DashboardWidget; result?: 
   return <div className="rd-config-progress" role="progressbar" aria-label={widget.title || '进度'} aria-valuemin={0} aria-valuemax={maximum} aria-valuenow={value}><div><i style={{ width: `${percent}%`, background: widget.color }} /></div><strong style={{ color: widget.color, fontSize: widget.fontSize }}>{formatWidgetValue(value, widget)}</strong></div>
 }
 
-function DashboardWidgetView({ widget, result, loading, style }: { widget: DashboardWidget; result?: QueryResult; loading: boolean; style: CSSProperties }) {
+export function LegacyDashboardWidgetView({ widget, result, loading, style }: { widget: DashboardWidget; result?: QueryResult; loading: boolean; style: CSSProperties }) {
   const tableResult = result ? { ...result, rows: dashboardWidgetRows(widget, result) } : undefined
   const partial = dashboardResultIsPartial(result) ? `当前组件仅基于已返回的 ${result!.rows.length} 条记录，查询总数 ${result!.total} 条` : undefined
   const numericField = widget.valueField || result?.fields[0]?.name
@@ -123,6 +127,7 @@ function widgetGridStyle(widgetId: string, layouts: Record<DashboardViewport, Re
 }
 
 export function DashboardRenderer({ resource, body, params, onParamsChange, execute }: RendererProps & { body: DashboardBody }) {
+  const visible = usePageVisible()
   const [results, setResults] = useState<Record<string, QueryResult>>({}), [querying, setQuerying] = useState(false), [error, setError] = useState('')
   const initialQuery = useRef(false), querySequence = useRef(0), exportSurface = useRef<HTMLDivElement>(null)
   const paramsKey = JSON.stringify(params), previousParamsKey = useRef(paramsKey), widgets = body.widgets ?? []
@@ -130,12 +135,27 @@ export function DashboardRenderer({ resource, body, params, onParamsChange, exec
   const query = useCallback(async () => {
     const queryWidgets = widgets.filter((widget) => widget.definitionId), sequence = ++querySequence.current
     setQuerying(true); setError('')
-    try { const next = await Promise.all(queryWidgets.map(async (widget) => [widget.id, await execute(widget.definitionId!, mapDashboardWidgetParams(widget, params))] as const)); if (sequence === querySequence.current) setResults(Object.fromEntries(next)) }
+    try {
+      const requests = new Map<string, Promise<QueryResult>>()
+      const next = await Promise.all(queryWidgets.map(async widget => {
+        const values = mapDashboardWidgetParams(widget, params)
+        const key = JSON.stringify([widget.definitionId, values])
+        let pending = requests.get(key)
+        if (!pending) { pending = execute(widget.definitionId!, values); requests.set(key, pending) }
+        return [widget.id, await pending] as const
+      }))
+      if (sequence === querySequence.current) setResults(Object.fromEntries(next))
+    }
     catch (cause) { if (sequence === querySequence.current) setError(formatError(cause, '看板查询失败')) }
     finally { if (sequence === querySequence.current) setQuerying(false) }
   }, [execute, params, widgets])
   useEffect(() => { if (previousParamsKey.current !== paramsKey) { previousParamsKey.current = paramsKey; querySequence.current += 1; setResults({}); setError(''); setQuerying(false) } }, [paramsKey])
   useEffect(() => { const parameters = body.parameters ?? []; if (parameters.length && Object.keys(params).length === 0) { onParamsChange(parameterDefaults(parameters)); return } if (!widgets.some((widget) => widget.definitionId) || initialQuery.current) return; initialQuery.current = true; void query() }, [body.parameters, onParamsChange, params, query, widgets])
-  useEffect(() => { if (!body.refreshSeconds) return; const timer = window.setInterval(() => void query(), body.refreshSeconds * 1000); return () => window.clearInterval(timer) }, [body.refreshSeconds, query])
-  return <div className={`rd-config-runtime rd-config-dashboard rd-config-dashboard-${body.theme ?? 'light'}`}><ResourceParameterBar parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} />{error ? <Alert type="error" showIcon message={error} /> : null}<div className="rd-config-export-actions"><ImageExportButtons name={resource.name} capture={(format) => captureElement(exportSurface.current, format, body.theme === 'dark' ? '#111827' : '#f5f7fb')} /></div><div ref={exportSurface} className="rd-config-dashboard-export-surface">{widgets.length ? <div className="rd-config-widget-grid">{widgets.map((widget) => <DashboardWidgetView key={widget.id} widget={widget} result={results[widget.id]} loading={querying && !results[widget.id]} style={widgetGridStyle(widget.id, layouts)} />)}</div> : <Empty description="尚未添加看板组件" />}</div></div>
+  useEffect(() => {
+    if (!visible || querying || !body.refreshSeconds) return
+    const timer = window.setInterval(() => { if (!document.hidden) void query() }, Math.max(1, body.refreshSeconds) * 1000)
+    return () => window.clearInterval(timer)
+  }, [body.refreshSeconds, query, querying, visible])
+  return <div className={`rd-config-runtime rd-config-dashboard rd-config-dashboard-${body.theme ?? 'light'}`}><div className="rd-resource-toolbar"><ResourceParameterBar parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} /><ResourceViewActions><ImageExportButtons name={resource.name} capture={(format) => captureElement(exportSurface.current, format, body.theme === 'dark' ? '#111827' : '#f5f7fb')} /></ResourceViewActions></div><Failure error={error} retry={() => void query()} /><div ref={exportSurface} className="rd-config-dashboard-export-surface">{widgets.length ? <div className="rd-config-widget-grid">{widgets.map((widget) => <LegacyDashboardWidgetView key={widget.id} widget={widget} result={results[widget.id]} loading={querying && !results[widget.id]} style={widgetGridStyle(widget.id, layouts)} />)}</div> : <Empty description="尚未添加看板组件" />}</div></div>
 }
+

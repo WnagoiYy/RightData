@@ -56,6 +56,34 @@ jobs:
           name: server-linux-x64
           path: test/artifacts/release/*
           if-no-files-found: error
+  server-linux-arm64:
+    if: ${{ !inputs.windows_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Build and smoke test the Debian 12 compatible ARM64 package
+        shell: bash
+        run: |
+          version=$(node -p 'require("./client/package.json").version')
+          mkdir -p test/artifacts/release
+          docker build --platform linux/amd64 -t rightdata-server-arm64-builder -f deploy/server/linux/arm64.Dockerfile deploy/server/linux
+          docker run --rm --platform linux/amd64 \
+            --mount "type=bind,source=$PWD,target=/source,readonly" \
+            --mount "type=bind,source=$PWD/test/artifacts/release,target=/output" \
+            rightdata-server-arm64-builder sh /source/deploy/server/linux/package-arm64.sh "$version" "RightDataServer-$version-linux-arm64.tar.gz"
+      - name: Sign ARM64 server package
+        env:
+          RIGHTDATA_UPDATE_SIGNING_KEY: ${{ secrets.RIGHTDATA_UPDATE_SIGNING_KEY }}
+        run: node deploy/github/sign-server.mjs test/artifacts/release/RightDataServer-$(node -p 'require("./client/package.json").version')-linux-arm64.tar.gz linux arm64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: server-linux-arm64
+          path: test/artifacts/release/*
+          if-no-files-found: error
   server:
     if: ${{ !inputs.windows_only }}
     runs-on: windows-latest
@@ -192,7 +220,7 @@ jobs:
           if-no-files-found: error
   publish:
     if: ${{ !inputs.windows_only && (startsWith(github.ref, 'refs/tags/v') || inputs.publish) }}
-    needs: [build, server, server-linux]
+    needs: [build, server, server-linux, server-linux-arm64]
     runs-on: ubuntu-latest
     permissions:
       contents: write

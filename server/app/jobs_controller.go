@@ -59,7 +59,7 @@ func requestIdempotencyKey(ctx context.Context, body string) string {
 }
 
 func (c *JobsController) CreateImportJob(ctx context.Context, req *CreateImportJobReq) (*CreateImportJobRes, error) {
-	user, err := Require(ctx, "data.write")
+	user, err := RequirePage(ctx, "data.write", "data", "import", "databases")
 	if err != nil {
 		return nil, err
 	}
@@ -80,11 +80,11 @@ func (c *JobsController) CreateImportJob(ctx context.Context, req *CreateImportJ
 }
 
 func (c *JobsController) CreateExportJob(ctx context.Context, req *CreateExportJobReq) (*CreateExportJobRes, error) {
-	user, err := Require(ctx, "data.export")
+	user, err := RequirePage(ctx, "data.export", "data", "databases")
 	if err != nil {
 		return nil, err
 	}
-	if _, err = c.App.AuthorizeTable(ctx, req.DatasetID, req.Table, "export", req.Fields); err != nil {
+	if err = RequireTableOperation(ctx, req.Table, "export"); err != nil {
 		return nil, err
 	}
 	payload := jobPayload{Export: &req.ExportJobSpec}
@@ -97,16 +97,15 @@ func (c *JobsController) CreateExportJob(ctx context.Context, req *CreateExportJ
 }
 
 func (c *JobsController) GetJob(ctx context.Context, req *GetJobReq) (*GetJobRes, error) {
-	user, err := Require(ctx, "jobs.read")
-	if err != nil {
+	if _, err := authenticatedUser(ctx); err != nil {
 		return nil, err
 	}
 	job, err := c.App.readJob(ctx, req.ID)
 	if err != nil {
 		return nil, safePublicError(err, "读取任务失败")
 	}
-	if job.ActorID != user.ID && !HasPermission(user, "system.manage") {
-		return nil, Error(403, "forbidden", "不能查看其他用户的任务")
+	if _, err = c.App.requireJobAccess(ctx, job, "jobs.read"); err != nil {
+		return nil, err
 	}
 	var clientReport *ClientReport
 	if job.Kind == "export" {
@@ -120,11 +119,18 @@ func (c *JobsController) GetJob(ctx context.Context, req *GetJobReq) (*GetJobRes
 }
 
 func (c *JobsController) CancelJob(ctx context.Context, req *CancelJobReq) (*CancelJobRes, error) {
-	user, err := Require(ctx, "jobs.cancel")
+	if _, err := authenticatedUser(ctx); err != nil {
+		return nil, err
+	}
+	job, err := c.App.readJob(ctx, req.ID)
+	if err != nil {
+		return nil, safePublicError(err, "读取任务失败")
+	}
+	user, err := c.App.requireJobAccess(ctx, job, "jobs.cancel")
 	if err != nil {
 		return nil, err
 	}
-	job, err := c.App.cancelJob(ctx, user, req.ID)
+	job, err = c.App.cancelJob(ctx, user, req.ID)
 	if err != nil {
 		return nil, safePublicError(err, "取消任务失败")
 	}
@@ -154,10 +160,17 @@ func (c *JobsController) DownloadJob(ctx context.Context, req *DownloadJobReq) (
 	if json.Unmarshal(job.Payload, &payload) != nil || payload.Export == nil {
 		return nil, Error(500, "invalid_job_payload", "导出任务参数损坏")
 	}
-	if _, err = c.App.AuthorizeTable(ctx, payload.Export.DatasetID, payload.Export.Table, "export", payload.Export.Fields); err != nil {
+	if payload.ReportExport != nil {
+		if _, err = c.App.reportExportSpec(ctx, *payload.ReportExport); err != nil {
+			return nil, err
+		}
+	} else if _, err = RequirePage(ctx, "data.export", "data", "databases"); err != nil {
 		return nil, err
 	}
-	if _, err = c.App.AuthorizeTable(ctx, payload.Export.DatasetID, payload.Export.Table, "read", payload.Export.Fields); err != nil {
+	if err = RequireTableOperation(ctx, payload.Export.Table, "export"); err != nil {
+		return nil, err
+	}
+	if err = RequireTableOperation(ctx, payload.Export.Table, "read"); err != nil {
 		return nil, err
 	}
 	var raw string

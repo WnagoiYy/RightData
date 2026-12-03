@@ -1,18 +1,28 @@
-mod client_events;
 #[path = "../../platform/build_defaults.rs"]
 mod build_defaults;
+mod client_events;
+mod collector;
 mod commands;
+#[path = "../../platform/connection_address.rs"]
+mod connection_address;
+mod dacp;
 mod error;
+#[path = "../../platform/launch_agent.rs"]
+mod launch_agent;
 mod models;
 mod network_service;
 mod screen;
 mod storage;
 mod transport;
 mod updater;
-#[path = "../../platform/launch_agent.rs"]
-mod launch_agent;
 
+use collector::*;
 use commands::*;
+use dacp::{
+    ai_settings_get, ai_settings_save, dacp_close, dacp_credential_save, dacp_open, dacp_resize,
+    dacp_set_visible, dacp_status, online_link_close, online_link_open, online_link_resize,
+    online_link_set_visible, python_settings_get, python_settings_save,
+};
 use error::TransportError;
 use screen::ScreenManager;
 use std::path::PathBuf;
@@ -45,7 +55,7 @@ pub(crate) fn debug_browser_args() -> Option<String> {
 }
 
 fn show_main_window(app: &tauri::AppHandle) {
-    if let Some(window) = app.get_webview_window("main") {
+    if let Some(window) = app.get_window("main") {
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -106,6 +116,15 @@ fn app_data_root(app: &tauri::App) -> error::Result<PathBuf> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut context = tauri::generate_context!();
+    #[cfg(debug_assertions)]
+    if let Some(root) = std::env::var_os("RIGHTDATA_CLIENT_DATA_DIR")
+        && let Some(window) = context.config_mut().app.windows.first_mut()
+    {
+        let root = PathBuf::from(root);
+        if root.is_absolute() {
+            window.data_directory = Some(root.join("main-webview"));
+        }
+    }
     if let Some(args) = debug_browser_args()
         && let Some(window) = context.config_mut().app.windows.first_mut()
     {
@@ -136,6 +155,7 @@ pub fn run() {
             app.manage(event_queue);
             app.manage(updater::UpdateManager::from_build(root.join("updates")));
             app.manage(ScreenManager::new(root.join("screens")));
+            app.manage(dacp::DacpManager::new(root.join("dacp")));
             app.manage(PreviewStore::default());
             install_tray(app)?;
             let initialization_handle = app.handle().clone();
@@ -159,11 +179,17 @@ pub fn run() {
                             std::time::Duration::ZERO,
                         )
                         .await;
+                    return;
                 }
-                let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
+                deliver_client_events(&handle).await;
+            });
+            let scheduler_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));
+                interval.tick().await;
                 loop {
                     interval.tick().await;
-                    let _ = flush_pending_client_events(&handle).await;
+                    collector::run_scheduled_jobs(&scheduler_handle).await;
                 }
             });
             Ok(())
@@ -180,6 +206,7 @@ pub fn run() {
             transport_get_state,
             transport_get_logs,
             transport_configure,
+            transport_rebind,
             transport_probe,
             network_service_get_state,
             network_service_set_enabled,
@@ -202,6 +229,29 @@ pub fn run() {
             preview_get_state,
             screen_prepare,
             screen_release,
+            dacp_status,
+            dacp_credential_save,
+            dacp_open,
+            dacp_resize,
+            dacp_set_visible,
+            dacp_close,
+            online_link_open,
+            online_link_resize,
+            online_link_set_visible,
+            online_link_close,
+            ai_settings_get,
+            ai_settings_save,
+            python_settings_get,
+            python_settings_save,
+            collector_job_list,
+            collector_job_save,
+            collector_job_delete,
+            collector_preview,
+            collector_runtime_list,
+            collector_runtime_verify,
+            collector_run_start,
+            collector_run_pause,
+            collector_run_list,
         ])
         .run(context)
         .expect("error while running RightData desktop application");

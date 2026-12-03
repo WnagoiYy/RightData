@@ -104,6 +104,9 @@ func (c *DataController) Query(ctx context.Context, req *QueryAPIRequest) (*Quer
 	return &result, nil
 }
 func (c *DataController) Mutate(ctx context.Context, req *MutateAPIRequest) (*MutationResult, error) {
+	if _, err := RequirePage(ctx, "data.write", "data", "import", "databases"); err != nil {
+		return nil, err
+	}
 	result, err := c.App.Mutate(ctx, MutationRequest{DatasetID: req.DatasetID, Table: req.Table, IdempotencyKey: requestIdempotencyKey(ctx, req.IdempotencyKey), Operations: req.Operations})
 	if err != nil {
 		return nil, err

@@ -1,16 +1,30 @@
-import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef } from 'react'
-import { createId, formatError, policyOf, sandboxDocument } from './core'
+import { Failure } from '../../components/Feedback'
+import { forwardRef, useEffect, useImperativeHandle, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { createId, formatError, policyOf } from './core'
+import { bulletinDocument } from './bulletin-document'
 import { screenDocument } from './screen-document'
 import type { Execute, ImageFormat } from './resource-ui'
 import type { BulletinBody } from './types'
 export type BulletinFrameHandle = { capture: (format: ImageFormat) => Promise<string> }
 
-export const BulletinFrame = forwardRef<BulletinFrameHandle, { body: BulletinBody; params: Record<string, unknown>; execute: Execute; className?: string; baseUrl?: string; title?: string }>(function BulletinFrame({ body, params, execute, className, baseUrl, title }, ref) {
+export const BulletinFrame = forwardRef<BulletinFrameHandle, { body: BulletinBody; params: Record<string, unknown>; execute: Execute; className?: string; baseUrl?: string; title?: string; style?: CSSProperties; onAssetError?: () => void }>(function BulletinFrame({ body, params, execute, className, baseUrl, title, style, onAssetError }, ref) {
   const frame = useRef<HTMLIFrameElement>(null)
   const channel = useMemo(() => createId('bulletin-channel'), [body.html, baseUrl])
   const captures = useRef(new Map<string, { resolve: (dataUrl: string) => void; reject: (cause: Error) => void; timer: number }>())
   const policy = policyOf(body)
-  const document = useMemo(() => baseUrl ? screenDocument(body.html ?? '', channel, baseUrl) : sandboxDocument(body.html ?? '', channel), [body.html, channel, baseUrl])
+  const [document, setDocument] = useState<{ channel: string; html: string; url?: string; error?: string }>()
+  useEffect(() => {
+    let active = true
+    let objectUrl: string | undefined
+    void (baseUrl ? Promise.resolve(screenDocument(body.html ?? '', channel, baseUrl)) : bulletinDocument(body.html ?? '', channel)).then(html => {
+      if (!active) return
+      // WebView2 can bypass custom-protocol loading for srcdoc subresources.
+      // Give screen documents a stable URL while retaining the opaque sandbox.
+      if (baseUrl) objectUrl = URL.createObjectURL(new Blob([html], { type: 'text/html;charset=utf-8' }))
+      setDocument({ channel, html, url: objectUrl })
+    }).catch(cause => { if (active) setDocument({ channel, html: '', error: formatError(cause, '通报加载失败') }) })
+    return () => { active = false; if (objectUrl) URL.revokeObjectURL(objectUrl) }
+  }, [body.html, channel, baseUrl])
   useImperativeHandle(ref, () => ({
     capture(format) {
       return new Promise<string>((resolve, reject) => {
@@ -29,8 +43,9 @@ export const BulletinFrame = forwardRef<BulletinFrameHandle, { body: BulletinBod
   useEffect(() => {
     const listener = (event: MessageEvent<Record<string, unknown>>) => {
       if (event.source !== frame.current?.contentWindow || event.data?.channel !== channel) return
+      if (event.data.type === 'rightdata:asset-error') { onAssetError?.(); return }
       if (event.data.type === 'rightdata:ready') {
-        frame.current?.contentWindow?.postMessage({ type: 'rightdata:params', channel, params }, '*')
+        frame.current?.contentWindow?.postMessage({ type: 'rightdata:params', channel, params, autoSourceKeys: (body.dataSources ?? []).filter(source => source.autoRun).map(source => source.key) }, '*')
         return
       }
       if (event.data.type === 'rightdata:capture-result') {
@@ -46,19 +61,22 @@ export const BulletinFrame = forwardRef<BulletinFrameHandle, { body: BulletinBod
       if (event.data.type !== 'rightdata:query') return
       const requestId = String(event.data.requestId ?? '')
       const definitionId = String(event.data.definitionId ?? '')
+      const sourceKey = String(event.data.sourceKey ?? '')
       const requestParams = event.data.params && typeof event.data.params === 'object' && !Array.isArray(event.data.params) ? event.data.params as Record<string, unknown> : {}
       const respond = (payload: Record<string, unknown>) => frame.current?.contentWindow?.postMessage({ ...payload, type: 'rightdata:result', channel, requestId }, '*')
-      if (!policy.definitionIds.includes(definitionId)) { respond({ error: '查询定义未绑定到此通报' }); return }
-      void execute(definitionId, requestParams).then((data) => respond({ data })).catch((cause) => respond({ error: formatError(cause, '查询失败') }))
+      if (sourceKey ? definitionId || !(body.dataSources ?? []).some(source => source.key === sourceKey) : !policy.definitionIds.includes(definitionId)) { respond({ error: '数据源未绑定到此通报' }); return }
+      void execute(definitionId, { ...params, ...requestParams }, sourceKey ? { sourceKey } : undefined).then((data) => respond({ data })).catch((cause) => respond({ error: formatError(cause, '查询失败') }))
     }
     window.addEventListener('message', listener)
     return () => window.removeEventListener('message', listener)
-  }, [channel, execute, params, policy.definitionIds])
+  }, [channel, execute, params, policy.definitionIds, body.dataSources, onAssetError])
   useEffect(() => () => {
     for (const task of captures.current.values()) { window.clearTimeout(task.timer); task.reject(new Error('通报内容已关闭')) }
     captures.current.clear()
   }, [channel])
-  useEffect(() => { frame.current?.contentWindow?.postMessage({ type: 'rightdata:params', channel, params }, '*') }, [channel, params])
-  return <iframe ref={frame} className={className ?? 'rd-config-bulletin-frame'} title={title ?? '通报内容'} sandbox="allow-scripts" srcDoc={document} />
+  useEffect(() => { frame.current?.contentWindow?.postMessage({ type: 'rightdata:params', channel, params, autoSourceKeys: (body.dataSources ?? []).filter(source => source.autoRun).map(source => source.key) }, '*') }, [channel, params, body.dataSources])
+  if (document?.channel !== channel) return null
+  if (document.error) return <Failure error={document.error} />
+  return <iframe ref={frame} className={className ?? 'rd-config-bulletin-frame'} style={style} title={title ?? '通报内容'} sandbox="allow-scripts" src={document.url} srcDoc={document.url ? undefined : document.html} />
 })
 

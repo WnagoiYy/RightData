@@ -1,24 +1,10 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
-import Editor, { loader, type OnMount } from '@monaco-editor/react'
-import * as monaco from 'monaco-editor'
-import EditorWorker from 'monaco-editor/editor/editor.worker.js?worker'
-import CSSWorker from 'monaco-editor/language/css/css.worker.js?worker'
-import HTMLWorker from 'monaco-editor/language/html/html.worker.js?worker'
-import TypeScriptWorker from 'monaco-editor/language/typescript/ts.worker.js?worker'
+import Editor, { type OnMount } from '@monaco-editor/react'
+import '../../lib/monaco'
+import type { monaco } from '../../lib/monaco'
 import { formatBulletinSource } from './bulletinFormatter'
 
-self.MonacoEnvironment = {
-  getWorker(_moduleId: string, label: string) {
-    if (label === 'css' || label === 'scss' || label === 'less') return new CSSWorker()
-    if (label === 'html' || label === 'handlebars' || label === 'razor') return new HTMLWorker()
-    if (label === 'typescript' || label === 'javascript') return new TypeScriptWorker()
-    return new EditorWorker()
-  },
-}
-
-loader.config({ monaco })
-
-export type BulletinEditorDefinition = { id: string; name: string }
+export type BulletinEditorDefinition = { id: string; name: string; sourceKey?: boolean }
 
 export type BulletinSourceEditorHandle = {
   format: () => Promise<'changed' | 'unchanged' | 'stale'>
@@ -101,12 +87,13 @@ export const BulletinSourceEditor = forwardRef<BulletinSourceEditorHandle, Bulle
         const range = new api.Range(position.lineNumber, word.startColumn, position.lineNumber, word.endColumn)
         const sourceSuggestions = definitionsRef.current.map((definition) => {
           const id = JSON.stringify(definition.id)
+          const query = definition.sourceKey ? 'RDP.query' : 'rightData.query'
           return {
-            label: `rightData.query(${id})`,
+            label: `${query}(${id})`,
             detail: definition.name,
             documentation: `执行已绑定查询定义：${definition.name}`,
             kind: api.languages.CompletionItemKind.Function,
-            insertText: `window.rightData.query(${id}, \${1:{}}).then(function (result) {\n  \${2:console.log(result.rows)};\n});`,
+            insertText: `window.${query}(${id}, \${1:{}}).then(function (result) {\n  \${2:console.log(result.rows)};\n});`,
             insertTextRules: api.languages.CompletionItemInsertTextRule.InsertAsSnippet,
             range,
           }
@@ -179,3 +166,4 @@ export const BulletinSourceEditor = forwardRef<BulletinSourceEditorHandle, Bulle
     }}
   />
 })
+

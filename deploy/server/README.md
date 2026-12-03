@@ -7,7 +7,7 @@
 - `credentials.json` 保存初始管理员账号、密码和保护主密钥。不得上传 GitHub；完整恢复时必须保留该文件。服务日志不包含密码。
 - Windows 防火墙允许本地子网访问 TCP 8003；文档 Cookie 保持 Secure，桌面业务使用 Bearer Token。
 
-GitHub 发布工作流在 `v*` 标签上执行后端 Go 测试、前端和 Rust 测试，生成三个客户端包、后端 Windows x64 ZIP 和 Linux x64 tar.gz，全部成功才发布。后端包带离线 DuckDB 扩展、SHA-256 与 Minisign 签名；Windows 包附带所需 MinGW DLL。Linux 的安装、依赖和备份说明见 [Linux 部署](linux/README.md)。
+GitHub 发布工作流在 `v*` 标签上执行后端 Go 测试、前端和 Rust 测试，生成三个客户端包及 Windows x64、Linux x64、Linux ARM64 服务端包，全部成功才发布。后端包带离线 DuckDB 扩展、SHA-256 与 Minisign 签名。Windows 包附带所需 MinGW DLL。Linux x64 的安装、依赖和备份说明见 [Linux 部署](linux/README.md)，ARM64 包沿用下文的手机部署结构。
 
 dacp 不直接访问 GitHub。先在联网机器取得同一次 Release 中的后端 ZIP 和 `latest-server-windows-x64.json`，再执行：
 
@@ -19,4 +19,13 @@ dacp 不直接访问 GitHub。先在联网机器取得同一次 Release 中的�
 
 本方案的 GitHub 构建发布自动执行；向私网 dacp 的部署需要从可 SSH 访问的机器运行上述命令，不依赖常驻代理或公网入站端口。
 
-正式客户端首次启动默认 `192.168.3.123:8003`，debug 测试构建默认 `127.0.0.1:8003`。已保存的连接设置优先，升级不会覆盖用户地址。
+正式客户端首次启动默认 `http://192.168.3.30:8003`，debug 测试构建默认 `127.0.0.1:8003`。正式版仅在内置地址变化时统一切换一次，此后保留用户手动设置，直到下一次内置地址变化。
+
+## iQOO U5x（Termux / PRoot Debian）
+
+在 Windows 项目目录运行 `./deploy/server/deploy-u5x.ps1`。脚本通过 Docker 交叉编译当前服务端源码，生成含 DuckDB 2.0.1 离线 `httpfs` 的 Linux ARM64 包。加 `-BuildOnly` 可只构建，产物位于 `test/artifacts/release`。
+
+部署通过 `~/.ssh/rightdata_u5x_config` 中的 `rightdata-u5x-easytier` 别名走 SSH/SCP。脚本验证包的架构和 SHA-256，备份旧发布和启动脚本到手机的 `~/rightdata-mobile/backups/<部署标识>`，沿用 `rightdata-debian` 和现有 `launch.sh` 启动服务。手机本机健康检查失败时，脚本恢复上一份发布。启动日志留在该备份目录。
+
+RightData 客户端连接 `http://192.168.3.30:8003`，节点发现沿用原地址。Windows 部署脚本通过 `http://10.231.1.3:8003/api/probe` 验证 EasyTier 路径。Wi-Fi 访问使用同一局域网内另一台设备打开 `http://192.168.3.30:8003/api/probe` 验证。
+

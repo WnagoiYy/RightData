@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"strings"
 	"time"
 )
@@ -85,69 +84,33 @@ func fieldMap(fields []Field) map[string]Field {
 // ListDatasets returns the minimal client-facing registry. Storage paths,
 // passwords and ownership remain confined to database operations APIs.
 func (a *App) ListDatasets(ctx context.Context) ([]DatasetSummary, error) {
-	u, err := Require(ctx, "data.read")
-	if err != nil {
+	if _, err := Require(ctx, "data.read"); err != nil {
 		return nil, err
 	}
-	if HasPermission(u, "*") {
-		rows, err := a.DB.QueryContext(ctx, `SELECT id,name FROM data_files WHERE kind='business' ORDER BY name,id`)
-		if err != nil {
-			return nil, err
-		}
-		defer rows.Close()
-		var result []DatasetSummary
-		for rows.Next() {
-			var item DatasetSummary
-			if err := rows.Scan(&item.ID, &item.Name); err != nil {
-				return nil, err
-			}
-			result = append(result, item)
-		}
-		return result, rows.Err()
-	}
-	rows, err := a.DB.QueryContext(ctx, `SELECT d.id,d.name,g.operations FROM data_files d JOIN grants g ON g.dataset_id=d.id WHERE d.kind='business' AND g.user_id=? ORDER BY d.name,d.id`, u.ID)
+	rows, err := a.DB.QueryContext(ctx, `SELECT f.id,COALESCE((SELECT NULLIF(c.name,'') FROM connections c WHERE c.file_id=f.id ORDER BY c.created_at,c.id LIMIT 1),f.name) FROM data_files f WHERE f.kind='business' ORDER BY 2,f.id`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	seen := map[string]struct{}{}
 	var result []DatasetSummary
 	for rows.Next() {
 		var item DatasetSummary
-		var operationsJSON string
-		if err := rows.Scan(&item.ID, &item.Name, &operationsJSON); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name); err != nil {
 			return nil, err
 		}
-		var operations []string
-		if json.Unmarshal([]byte(operationsJSON), &operations) != nil {
-			return nil, Error(500, "invalid_grant", "授权操作配置无效")
-		}
-		allowed := false
-		for _, operation := range operations {
-			if operation == "read" || operation == "*" {
-				allowed = true
-				break
-			}
-		}
-		if allowed {
-			if _, ok := seen[item.ID]; !ok {
-				seen[item.ID] = struct{}{}
-				result = append(result, item)
-			}
-		}
+		result = append(result, item)
 	}
 	return result, rows.Err()
 }
 
-// Schema returns only columns visible to a read grant.
+// Schema returns the public fields of a business table to data readers.
 func (a *App) Schema(ctx context.Context, datasetID, table string) ([]Field, error) {
 	return a.SchemaForOperation(ctx, datasetID, table, "read")
 }
 
 // SchemaForOperation is useful to imports where a writer may not have read permission.
 func (a *App) SchemaForOperation(ctx context.Context, datasetID, table, operation string) ([]Field, error) {
-	policy, err := a.AuthorizeTable(ctx, datasetID, table, operation, nil)
-	if err != nil {
+	if err := RequireTableOperation(ctx, table, operation); err != nil {
 		return nil, err
 	}
 	database, err := a.DatasetDB(ctx, datasetID)
@@ -158,23 +121,7 @@ func (a *App) SchemaForOperation(ctx context.Context, datasetID, table, operatio
 		return nil, err
 	}
 	defer database.Mu.Unlock()
-	fields, err := a.rawSchema(ctx, database, table)
-	if err != nil {
-		return nil, err
-	}
-	if policy.AllColumns {
-		return fields, nil
-	}
-	visible := make([]Field, 0, len(fields))
-	for _, f := range fields {
-		if _, ok := policy.Columns[strings.ToLower(f.Name)]; ok {
-			visible = append(visible, f)
-		}
-	}
-	if len(visible) == 0 {
-		return nil, Error(403, "column_forbidden", "授权未包含可访问的字段")
-	}
-	return visible, nil
+	return a.rawSchema(ctx, database, table)
 }
 
 func (a *App) ListTables(ctx context.Context, datasetID string) ([]string, error) {
@@ -200,11 +147,7 @@ func (a *App) ListTables(ctx context.Context, datasetID string) ([]string, error
 		if err := rows.Scan(&table); err != nil {
 			return nil, err
 		}
-		if _, err := a.AuthorizeTable(ctx, datasetID, table, "read", nil); err == nil {
-			tables = append(tables, table)
-		} else if !IsAPIError(err) {
-			return nil, err
-		}
+		tables = append(tables, table)
 	}
 	return tables, rows.Err()
 }
@@ -311,6 +254,12 @@ func (c *filterCompiler) compile(f Filter, depth int) (string, []any, []string, 
 		return ref + " IS NULL", refArgs, col, nil
 	case "is_not_null":
 		return ref + " IS NOT NULL", refArgs, col, nil
+	case "like":
+		value, ok := f.Value.(string)
+		if field.DataType != "VARCHAR" || !ok {
+			return "", nil, nil, Error(400, "invalid_filter", "LIKE 需要文本字段和字符串值")
+		}
+		return ref + " LIKE CAST(? AS VARCHAR)", append(refArgs, value), col, nil
 	case "contains", "starts_with", "ends_with":
 		if field.DataType != "VARCHAR" {
 			return "", nil, nil, Error(400, "invalid_filter", "文本匹配仅支持 VARCHAR 字段")
@@ -338,6 +287,16 @@ func compileFilter(f *Filter, fields map[string]Field, ref func(Field) (string, 
 		return "", nil, nil, nil
 	}
 	return (&filterCompiler{fields: fields, ref: ref}).compile(*f, 0)
+}
+
+func combineQueryFilters(filters []Filter) *Filter {
+	if len(filters) == 0 {
+		return nil
+	}
+	if len(filters) == 1 {
+		return &filters[0]
+	}
+	return &Filter{Logic: "and", Rules: filters}
 }
 
 func (a *App) Query(ctx context.Context, req QueryRequest) (QueryResult, error) {
@@ -372,8 +331,7 @@ func (a *App) query(ctx context.Context, req QueryRequest) (result QueryResult, 
 		}
 		a.QueryAudit(ctx, req.DatasetID, req.Table, QueryKind(ctx), sqlTemplate, outcome, since(started))
 	}()
-	_, err = a.AuthorizeTable(ctx, req.DatasetID, req.Table, "read", nil)
-	if err != nil {
+	if err = RequireTableOperation(ctx, req.Table, "read"); err != nil {
 		return QueryResult{}, err
 	}
 	database, err := a.DatasetDB(ctx, req.DatasetID)
@@ -390,7 +348,7 @@ func (a *App) query(ctx context.Context, req QueryRequest) (result QueryResult, 
 	if err != nil {
 		return QueryResult{}, err
 	}
-	plan, err := a.prepareQuery(ctx, req, fields, []string{"read"}, true)
+	plan, err := a.prepareQuery(req, fields, true)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -429,37 +387,17 @@ type queryPlan struct {
 	countArgs []any
 }
 
-func (a *App) prepareQuery(ctx context.Context, req QueryRequest, fields []Field, operations []string, paged bool) (queryPlan, error) {
+func (a *App) prepareQuery(req QueryRequest, fields []Field, paged bool) (queryPlan, error) {
 	allFields := fieldMap(fields)
-	initial := make([]Policy, 0, len(operations))
-	for _, operation := range operations {
-		policy, err := a.AuthorizeTable(ctx, req.DatasetID, req.Table, operation, nil)
-		if err != nil {
-			return queryPlan{}, err
-		}
-		initial = append(initial, policy)
-	}
 	available := make([]string, 0, len(fields))
 	for _, field := range fields {
-		allowed := true
-		for _, policy := range initial {
-			if ensurePolicyColumns(policy, field.Name) != nil {
-				allowed = false
-				break
-			}
-		}
-		if allowed {
-			available = append(available, field.Name)
-		}
+		available = append(available, field.Name)
 	}
 	selected := append([]string(nil), req.Fields...)
 	if len(selected) == 0 {
 		if len(req.Aggregates) > 0 {
 			selected = append(selected, req.GroupBy...)
 		} else {
-			if len(available) == 0 {
-				return queryPlan{}, Error(403, "column_forbidden", "授权未包含可访问的字段")
-			}
 			selected = available
 		}
 	}
@@ -475,14 +413,6 @@ func (a *App) prepareQuery(ctx context.Context, req QueryRequest, fields []Field
 			return queryPlan{}, Error(400, "unknown_field", "查询字段不存在")
 		}
 		required[i] = field.Name
-	}
-	policies := make([]Policy, 0, len(operations))
-	for _, operation := range operations {
-		policy, err := a.AuthorizeTable(ctx, req.DatasetID, req.Table, operation, required)
-		if err != nil {
-			return queryPlan{}, err
-		}
-		policies = append(policies, policy)
 	}
 	if len(req.Aggregates) > 0 {
 		groups := map[string]struct{}{}
@@ -534,30 +464,15 @@ func (a *App) prepareQuery(ctx context.Context, req QueryRequest, fields []Field
 	if len(selectParts) == 0 {
 		return queryPlan{}, Error(400, "empty_select", "查询字段不能为空")
 	}
-	userWhere, userArgs, userCols, err := compileFilter(combineFilters(req.Filters, nil), allFields, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
+	userWhere, userArgs, _, err := compileFilter(combineQueryFilters(req.Filters), allFields, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
 	if err != nil {
 		return queryPlan{}, err
-	}
-	for _, policy := range policies {
-		if err := ensurePolicyColumns(policy, userCols...); err != nil {
-			return queryPlan{}, err
-		}
 	}
 	whereParts := []string{}
 	args := []any{}
 	if userWhere != "" {
 		whereParts = append(whereParts, "("+userWhere+")")
 		args = append(args, userArgs...)
-	}
-	for _, policy := range policies {
-		policyWhere, policyArgs, _, err := compileFilter(policy.Row, allFields, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
-		if err != nil {
-			return queryPlan{}, err
-		}
-		if policyWhere != "" {
-			whereParts = append(whereParts, "("+policyWhere+")")
-			args = append(args, policyArgs...)
-		}
 	}
 	fromWhere := " FROM " + qualifiedTable(req.Table)
 	if len(whereParts) > 0 {
@@ -574,7 +489,10 @@ func (a *App) prepareQuery(ctx context.Context, req QueryRequest, fields []Field
 	querySQL := "SELECT " + strings.Join(selectParts, ",") + fromWhere + groupSQL
 	for _, order := range req.OrderBy {
 		if _, ok := outputNames[strings.ToLower(order.Field)]; !ok {
-			return queryPlan{}, Error(400, "invalid_order", "排序字段必须出现在查询结果中")
+			_, actual := allFields[strings.ToLower(order.Field)]
+			if !req.allowHiddenOrder || !actual || len(req.Aggregates) > 0 || len(req.GroupBy) > 0 {
+				return queryPlan{}, Error(400, "invalid_order", "排序字段必须出现在查询结果中")
+			}
 		}
 		direction := strings.ToUpper(order.Direction)
 		if direction == "" {
@@ -647,7 +565,7 @@ func (a *App) StreamQuery(ctx context.Context, req QueryRequest, operation strin
 		return 0, Error(400, "invalid_operation", "流式查询仅支持 read 或 export")
 	}
 	for _, op := range operations {
-		if _, err := a.AuthorizeTable(ctx, req.DatasetID, req.Table, op, nil); err != nil {
+		if err := RequireTableOperation(ctx, req.Table, op); err != nil {
 			return 0, err
 		}
 	}
@@ -663,7 +581,7 @@ func (a *App) StreamQuery(ctx context.Context, req QueryRequest, operation strin
 	if err != nil {
 		return 0, err
 	}
-	plan, err := a.prepareQuery(ctx, req, fields, operations, false)
+	plan, err := a.prepareQuery(req, fields, false)
 	if err != nil {
 		return 0, err
 	}

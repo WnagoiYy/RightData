@@ -30,7 +30,7 @@ test('更换通报源码后旧文档的迟到查询不能覆盖新文档', async
   await page.keyboard.press('Control+A');
   await page.keyboard.press('Backspace');
   await page.keyboard.insertText(source('new'));
-  const result = page.frameLocator('iframe[title="通报内容"]').locator('#result');
+  const result = page.frameLocator('iframe[title="通报编辑预览"]').locator('#result');
   await expect(result).toHaveText('新结果');
   await result.evaluate(() => {
     window.__lateResultSeen = false;
@@ -48,12 +48,16 @@ test('修改筛选参数后不再展示先前数据源测试的迟到结果', as
   await holdFirstPreview(page);
   await page.goto('/#bulletins');
   await page.locator('.rd-config-name-button').filter({ hasText: bulletin.name }).click();
+  await page.getByRole('button', { name: '数据源', exact: true }).click();
   await page.getByRole('button', { name: '测试', exact: true }).click();
   await expect.poll(() => page.evaluate(() => typeof window.__releasePreview)).toBe('function');
-  const city = page.locator('.rd-config-preview .rd-config-param').filter({ hasText: '地市' }).getByRole('textbox');
+  await page.getByRole('dialog').getByRole('button', { name: '完成', exact: true }).click();
+  const city = page.locator('.rd-bulletin-editor .rd-config-param').filter({ hasText: '地市' }).getByRole('textbox');
   await city.fill('遵义');
   await page.evaluate(() => window.__releasePreview());
   await expect(page.locator('.rd-config-source-result')).toHaveCount(0);
+  await page.getByRole('button', { name: '数据源', exact: true }).click();
   await page.getByRole('button', { name: '测试', exact: true }).click();
   await expect(page.locator('.rd-config-source-result')).toContainText('新结果');
 });
+

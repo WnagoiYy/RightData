@@ -1,0 +1,46 @@
+import { useRef } from 'react'
+import Editor, { type OnMount } from '@monaco-editor/react'
+import { monaco } from '../../lib/monaco'
+
+export default function SqlEditor({ value, onChange, onExecute }: {
+  value: string
+  onChange: (value: string) => void
+  onExecute: () => void
+}) {
+  const executeRef = useRef(onExecute)
+  executeRef.current = onExecute
+  const mount: OnMount = editor => {
+    editor.addAction({
+      id: 'rightdata.execute-sql',
+      label: '执行查询',
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter],
+      run: () => executeRef.current(),
+    })
+  }
+  return <Editor
+    height="100%"
+    language="sql"
+    theme="vs"
+    value={value}
+    onChange={next => onChange(next ?? '')}
+    onMount={mount}
+    loading={<div className="rd-sql-loading">正在加载编辑器…</div>}
+    options={{
+      ariaLabel: 'SQL 查询编辑器',
+      automaticLayout: true,
+      fontFamily: '"Cascadia Code", "SFMono-Regular", Consolas, monospace',
+      fontSize: 13,
+      lineHeight: 21,
+      minimap: { enabled: false },
+      lineNumbersMinChars: 3,
+      scrollBeyondLastLine: false,
+      padding: { top: 12, bottom: 12 },
+      tabSize: 2,
+      wordWrap: 'on',
+      renderLineHighlight: 'line',
+      overviewRulerLanes: 0,
+      hideCursorInOverviewRuler: true,
+      scrollbar: { verticalScrollbarSize: 7, horizontalScrollbarSize: 7 },
+    }}
+  />
+}

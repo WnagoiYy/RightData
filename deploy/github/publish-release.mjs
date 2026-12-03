@@ -9,9 +9,11 @@ if (tagCommit.status !== 0 || tagCommit.stdout.trim() !== buildSha) throw new Er
 if (process.env.GITHUB_REF_TYPE === 'tag' && process.env.GITHUB_REF_NAME !== tag) throw new Error('Tag and package version differ');
 const directory = 'test/artifacts/release';
 const files = await readdir(directory);
-for (const platform of ['windows', 'linux']) {
-  const server = JSON.parse(await readFile(`${directory}/latest-server-${platform}-x64.json`));
-  if (server.version !== version || !files.includes(server.fileName) || !files.includes(`${server.fileName}.minisig`)) throw new Error(`Incomplete ${platform} server package`);
+for (const target of ['windows-x64', 'linux-x64', 'linux-arm64']) {
+  const [platform, arch] = target.split('-');
+  const name = `RightDataServer-${version}-${target}.${platform === 'windows' ? 'zip' : 'tar.gz'}`;
+  const server = JSON.parse(await readFile(`${directory}/latest-server-${target}.json`));
+  if (server.version !== version || server.platform !== platform || server.arch !== arch || server.fileName !== name || !files.includes(name) || !files.includes(`${name}.minisig`)) throw new Error(`Incomplete ${target} server package`);
 }
 for (const target of ['windows-x64', 'macos-arm64', 'macos-x64']) {
   const manifest = JSON.parse(await readFile(`${directory}/latest-${target}.json`));

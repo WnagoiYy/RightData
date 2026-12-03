@@ -1,0 +1,5 @@
+.user-profile-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); column-gap: 20px; }
+.user-profile-grid .ant-form-item { margin-bottom: 16px; }
+.user-profile-modal .ant-collapse-header { padding-inline: 0 !important; font-weight: 600; }
+.user-profile-modal .ant-collapse-body { padding-inline: 0 !important; }
+@media (max-width: 600px) { .user-profile-grid { grid-template-columns: minmax(0, 1fr); } }

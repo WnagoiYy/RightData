@@ -3,8 +3,8 @@ import { mkdir, readdir, copyFile, readFile, writeFile, lstat } from 'node:fs/pr
 import { resolve, join, dirname } from 'node:path';
 const root = resolve('.');
 const destination = join(root, 'deploy/github/repository');
-const excludedNames = new Set(['node_modules', 'target', 'dist', 'dist-ssr', '__pycache__', '.git', '.idea', '.vscode', '.staging']);
-const excludedPaths = ['server/data', 'server/bin', 'server/runtime', 'server/manifest/output', 'client/src-tauri/gen', 'test/runtime', 'test/results', 'test/build', 'test/artifacts', 'test/doc', 'test/client/config-results', 'deploy/github/repository'];
+const excludedNames = new Set(['node_modules', 'target', 'dist', 'dist-ssr', '__pycache__', '.git', '.idea', '.vscode', '.staging', '.playwright-cli']);
+const excludedPaths = ['server/data', 'server/bin', 'server/runtime', 'server/manifest/output', 'client/src-tauri/gen', 'client/design', 'test/cache', 'test/plan', 'test/smoke/audit-snapshot', 'test/smoke/audit-snapshot-20261030', 'test/runtime', 'test/results', 'test/build', 'test/artifacts', 'test/doc', 'test/client/config-results', 'deploy/github/repository'];
 const files = [];
 async function collect(relative) {
   for (const entry of await readdir(join(root, relative), { withFileTypes: true })) {
@@ -38,7 +38,7 @@ await copyFile(join(root, 'deploy/github/workflows/verify-release.yml'), join(de
 await copyFile(join(root, 'deploy/github/workflows/publish-built.yml'), join(destination, '.github/workflows/publish-built.yml'));
 await mkdir(join(destination, 'server/manifest/config'), { recursive: true });
 await writeFile(join(destination, 'server/manifest/config/config.example.yaml'), 'server:\n  address: ":8003"\n  openapiPath: "/api/api.json"\n  swaggerPath: "/api/swagger"\nlogger:\n  level: "info"\n  stdout: true\nrightdata:\n  dataDir: "data"\n  adminUsername: "admin"\n  cookieSecure: true\n');
-await writeFile(join(destination, '.gitignore'), 'node_modules/\ntarget/\ndist/\n__pycache__/\n*.log\n*.exe\n*.exe~\n*.dll\n*.pdb\n*.credential\n*.duckdb*\n.env*\n/server/data/\n/server/bin/\n/server/.staging/\n/server/manifest/config/config.yaml\n/client/src-tauri/gen/\n/test/runtime/\n/test/results/\n/test/build/\n/test/artifacts/\n/test/client/config-results/\n/deploy/github/repository/\n');
+await writeFile(join(destination, '.gitignore'), 'node_modules/\ntarget/\ndist/\n__pycache__/\n*.log\n*.exe\n*.exe~\n*.dll\n*.pdb\n*.credential\n*.duckdb*\n.env*\n/server/data/\n/server/bin/\n/server/.staging/\n/server/manifest/config/config.yaml\n/client/src-tauri/gen/\n/test/runtime/\n/test/cache/\n/test/.playwright-cli/\n/client/design/\n/test/plan/\n/test/smoke/audit-snapshot/\n/test/smoke/audit-snapshot-20261030/\n/test/results/\n/test/build/\n/test/artifacts/\n/test/client/config-results/\n/deploy/github/repository/\n');
 await writeFile(join(destination, 'AGENTS.md'), (await readFile(join(root, 'AGENTS.md'), 'utf8')) + '\n\n## GitHub 发布仓库例外\n`.github/workflows/` 与根目录 `.gitignore` 是 GitHub 自动构建所需的固定路径；工作流源文件维护在 `deploy/github/workflows/`。\n');
 await mkdir(join(root, 'test/results'), { recursive: true });
 await writeFile(join(root, 'test/results/public-source-inventory.json'), JSON.stringify({ count: files.length, excludedPaths, files }, null, 2));

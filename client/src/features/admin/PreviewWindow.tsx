@@ -4,7 +4,7 @@ import { listen } from '@tauri-apps/api/event';
 import { native, type Api } from '../../lib/api';
 import { Failure } from '../../components/Feedback';
 import { ResourceRenderer } from '../config/ResourceRenderer';
-import type { QueryResult, SharedConfig } from '../config/types';
+import type { ResourcePreviewResponse, SharedConfig } from '../config/types';
 
 export function PreviewWindow({ api }: { api: Api }) {
   const [state, setState] = useState<{ resource: SharedConfig; params: Record<string, unknown> }>();
@@ -19,7 +19,9 @@ export function PreviewWindow({ api }: { api: Api }) {
   }, []);
   if (error) return <Failure error={error} />;
   if (!state) return <Spin />;
-  return <ResourceRenderer preview resource={state.resource} params={state.params} onParamsChange={params => setState({ ...state, params })} execute={async (definitionId, params) => {
-    const result = await api.request<{ data: QueryResult }>('/api/v1/resources/preview', { method: 'POST', body: { id: state.resource.id, kind: state.resource.kind, body: state.resource.body, definitionId, params } }); return result.data;
+  return <ResourceRenderer preview resource={state.resource} params={state.params} onParamsChange={params => setState({ ...state, params })} execute={async (definitionId, params, options) => {
+    const result = await api.request<ResourcePreviewResponse>('/api/v1/resources/preview', { method: 'POST', body: { id: state.resource.id, kind: state.resource.kind, body: state.resource.body, definitionId: definitionId || undefined, params, ...options } });
+    if (!result.data) throw new Error('查询未返回数据');
+    return result.data;
   }} />;
 }

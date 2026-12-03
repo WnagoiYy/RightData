@@ -45,6 +45,7 @@ pub enum ClientEventOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingClientEvent {
+    pub actor_id: String,
     pub event_id: String,
     pub occurred_at: String,
     pub instance_id: String,
@@ -92,6 +93,7 @@ impl QueuedClientEvent {
 
     fn outbound(&self) -> PendingClientEvent {
         PendingClientEvent {
+            actor_id: self.user_id.clone(),
             event_id: self.event_id.clone(),
             occurred_at: self.occurred_at.clone(),
             instance_id: self.instance_id.clone(),
@@ -106,6 +108,7 @@ impl QueuedClientEvent {
 pub struct ClientEventQueue {
     path: PathBuf,
     state: Mutex<ClientEventQueueState>,
+    pub(crate) delivery_changed: tokio::sync::Notify,
 }
 
 struct ClientEventQueueState {
@@ -150,6 +153,7 @@ impl ClientEventQueue {
         };
         Ok(Self {
             path,
+            delivery_changed: tokio::sync::Notify::new(),
             state: Mutex::new(ClientEventQueueState {
                 entries,
                 initialization_error,
@@ -237,7 +241,17 @@ impl ClientEventQueue {
             entries.push(entry);
             Ok(())
         })?;
+        self.delivery_changed.notify_one();
         Ok(outbound)
+    }
+
+    pub fn next_delivery_ms(&self, binding: &ClientEventBinding) -> Result<Option<u64>> {
+        let state = self.state.lock()
+            .map_err(|_| queue_unavailable("无法读取客户端事件队列"))?;
+        Ok(state.entries.iter()
+            .filter(|entry| entry.rejection.is_none() && entry.matches(binding))
+            .map(|entry| entry.next_attempt_at_ms)
+            .min())
     }
 
     pub fn ready(
@@ -418,7 +432,7 @@ fn validate_identifier(value: &str, max_len: usize, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn unix_time_ms() -> u64 {
+pub(crate) fn unix_time_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -555,6 +569,7 @@ mod tests {
         );
         let outbound = serde_json::to_value(reopened.ready(&alice, u64::MAX, 10).unwrap()).unwrap();
         assert_eq!(outbound[0]["instanceId"], "instance-a");
+        assert_eq!(outbound[0]["actorId"], "alice");
         assert!(outbound[0].get("userId").is_none());
         assert_eq!(outbound[0]["category"], "client_export");
         assert_eq!(outbound[0]["action"], "file_generation");
@@ -587,6 +602,9 @@ mod tests {
             .enqueue_export(&binding, "job-1", ClientEventOutcome::Failed)
             .unwrap();
         assert!(queue.mark_retry(&event.event_id, 10_000).unwrap());
+        assert_eq!(queue.next_delivery_ms(&binding).unwrap(), Some(12_000));
+        let bob = ClientEventBinding::new("instance-a", "bob").unwrap();
+        assert_eq!(queue.next_delivery_ms(&bob).unwrap(), None);
         assert!(queue.ready(&binding, 11_999, 10).unwrap().is_empty());
         assert_eq!(
             queue.ready(&binding, 12_000, 10).unwrap(),
@@ -596,7 +614,9 @@ mod tests {
             queue.mark_retry(&event.event_id, attempt * 1_000).unwrap();
         }
         assert!(queue.ready(&binding, 318_999, 10).unwrap().is_empty());
-        assert_eq!(queue.ready(&binding, 319_000, 10).unwrap(), vec![event]);
+        assert_eq!(queue.ready(&binding, 319_000, 10).unwrap(), vec![event.clone()]);
+        queue.acknowledge(&event.event_id).unwrap();
+        assert_eq!(queue.next_delivery_ms(&binding).unwrap(), None);
         cleanup_test_root(&root);
     }
 

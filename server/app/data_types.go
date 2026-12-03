@@ -44,15 +44,16 @@ type Order struct {
 }
 
 type QueryRequest struct {
-	DatasetID  string      `json:"datasetId"`
-	Table      string      `json:"table"`
-	Fields     []string    `json:"fields,omitempty"`
-	Filters    []Filter    `json:"filters,omitempty"`
-	GroupBy    []string    `json:"groupBy,omitempty"`
-	Aggregates []Aggregate `json:"aggregates,omitempty"`
-	OrderBy    []Order     `json:"orderBy,omitempty"`
-	Limit      int         `json:"limit,omitempty"`
-	Offset     int         `json:"offset,omitempty"`
+	allowHiddenOrder bool
+	DatasetID        string      `json:"datasetId"`
+	Table            string      `json:"table"`
+	Fields           []string    `json:"fields,omitempty"`
+	Filters          []Filter    `json:"filters,omitempty"`
+	GroupBy          []string    `json:"groupBy,omitempty"`
+	Aggregates       []Aggregate `json:"aggregates,omitempty"`
+	OrderBy          []Order     `json:"orderBy,omitempty"`
+	Limit            int         `json:"limit,omitempty"`
+	Offset           int         `json:"offset,omitempty"`
 }
 
 type QueryResult struct {
@@ -117,13 +118,6 @@ type ControlledSQLRequest struct {
 	DatasetID string         `json:"datasetId"`
 	SQL       string         `json:"sql"`
 	Params    map[string]any `json:"params,omitempty"`
-}
-
-type Policy struct {
-	Operation  string
-	AllColumns bool
-	Columns    map[string]struct{}
-	Row        *Filter
 }
 
 func validatePublicIdentifier(name, kind string) error {

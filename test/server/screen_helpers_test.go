@@ -233,7 +233,7 @@ func screenInsertConfig(t *testing.T, a *app.App, id, kind, name string, body an
 	}
 }
 
-func screenGrantTable(t *testing.T, a *app.App, userID, datasetID, table string, operations, columns []string, row any) {
+func screenInsertLegacyGrant(t *testing.T, a *app.App, userID, datasetID, table string, operations, columns []string, row any) {
 	t.Helper()
 	opsJSON, _ := json.Marshal(operations)
 	columnsJSON, _ := json.Marshal(columns)

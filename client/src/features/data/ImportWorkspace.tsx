@@ -24,7 +24,6 @@ import {
   SwapOutlined,
 } from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import * as XLSX from 'xlsx/dist/xlsx.full.min.js'
 import {
   DATA_TYPES,
   createImportCsv,
@@ -35,10 +34,13 @@ import {
   hasPermission,
   normalizeParsedRows,
   parseJobProgress,
+  parseJobResult,
+  jobStateText,
   settleOperation,
   stableOperation,
 } from './data-utils'
-import { JobRecoveryControls, useRecoverableJob } from './job-recovery'
+import { DataJobHistory, useRecoverableJob } from './job-recovery'
+import { JobNotice } from './JobNotice'
 import type {
   DataFeatureProps,
   DataField,
@@ -61,17 +63,6 @@ type ParsedWorkbook = {
 }
 
 const terminalStates = new Set<JobState>(['succeeded', 'failed', 'canceled', 'expired'])
-
-function jobResult(value: unknown): Record<string, unknown> | null {
-  if (typeof value === 'string') {
-    try {
-      return jobResult(JSON.parse(value) as unknown)
-    } catch {
-      return null
-    }
-  }
-  return value && typeof value === 'object' ? value as Record<string, unknown> : null
-}
 
 function fileExtension(name: string): string {
   return name.split('.').pop()?.toLocaleLowerCase() ?? ''
@@ -149,9 +140,8 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     job,
     setJob,
     references: jobReferences,
-    activeId: activeJobId,
     activeReference,
-    recovering: recoveringJob,
+    noticeRevision,
     recover: refreshJob,
     rememberSubmitted,
     clearCurrent: clearJob,
@@ -218,16 +208,14 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       const target = targetMode === 'create'
         ? source
         : targetFields.find((field) => field.name.toLocaleLowerCase() === source.toLocaleLowerCase())?.name ?? ''
-      const existing = mappings.find((mapping) => mapping.source === source)
       return {
         source,
-        target: existing?.target || target,
-        dataType: existing?.dataType || parsed.inferredTypes[index] || 'VARCHAR',
-        included: existing?.included ?? Boolean(target),
+        target,
+        dataType: parsed.inferredTypes[index] || 'VARCHAR',
+        included: targetMode === 'create' || Boolean(target),
       }
     }))
-  // Mapping is intentionally rebuilt when the target schema changes.
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+  // A new file, sheet or target starts fresh mappings instead of reusing another target's choices.
   }, [parsed, targetFields, targetMode])
 
   const parseSheet = useCallback((source: ParsedWorkbook, nextSheet: string) => {
@@ -246,6 +234,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     }
     setParsing(true)
     try {
+      const XLSX = await import('xlsx/dist/xlsx.full.min.js')
       const bytes = await file.arrayBuffer()
       const source = XLSX.read(bytes, { type: 'array', raw: true, cellDates: true, codepage: 65001 })
       const sheets: Record<string, unknown[][]> = {}
@@ -355,7 +344,6 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
         expiresAt: receipt.expiresAt,
       } satisfies DataJob
       rememberSubmitted(submitted, target)
-      message.success('导入任务已提交')
       if (canReadJobs) await refreshJob(created.jobId)
     } catch (error) {
       message.error(errorMessage(error))
@@ -399,7 +387,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
   }
 
   const progress = parseJobProgress(job?.progress)
-  const result = jobResult(job?.result)
+  const result = parseJobResult(job?.result)
 
   return <section className="rd-workspace rd-import-workspace">
     <aside className="rd-import-config">
@@ -452,7 +440,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       >
         {parsing ? <LoadingOutlined /> : <CloudUploadOutlined />}
         <b>{parsing ? '正在解析…' : '选择 Excel 或 CSV'}</b>
-        <small>文件只在本地解析，提交时生成严格 CSV</small>
+
       </Upload.Dragger>
 
       {workbook && <div className="rd-import-file">
@@ -466,24 +454,23 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
 
     <main className="rd-import-stage">
       <div className="rd-import-stage-head">
-        <span><b>{parsed ? `${parsed.sheetName} · 字段映射` : '字段映射'}</b><small>{parsed ? `${selectedMappings.length}/${parsed.headers.length} 个字段参与导入` : '选择文件后配置'}</small></span>
-      </div>
-
-      {canReadJobs && <JobRecoveryControls
+        <span><b>{parsed ? `${parsed.sheetName} · 字段映射` : '字段映射'}</b>{parsed && <small>{selectedMappings.length}/{parsed.headers.length} 个字段参与导入</small>}</span>
+      {canReadJobs && <DataJobHistory
         kind="import"
-        kindLabel="导入"
+        api={api}
+        datasets={datasets}
+        taskScope={taskScope}
         references={jobReferences}
-        activeId={activeJobId}
-        recovering={recoveringJob}
-        onRecover={(id, label) => { void refreshJob(id, label) }}
-      />}
+      />}</div>
 
-      {job && <div className={`rd-job-strip state-${job.state}`} data-testid="import-job-status" data-state={job.state} data-job-id={job.id}>
+
+
+      {job && <JobNotice job={job} revision={noticeRevision}><div className={`rd-job-strip state-${job.state}`} data-testid="import-job-status" data-state={job.state} data-job-id={job.id}>
         <div className="rd-job-icon">{job.state === 'succeeded' ? <CheckCircleOutlined /> : job.state === 'failed' || job.state === 'canceled' || job.state === 'expired' ? <CloseCircleOutlined /> : <LoadingOutlined spin />}</div>
         <div className="rd-job-main">
-          <div><b>{activeReference?.label || '导入任务'} · 导入</b><Tag>{job.state}</Tag><code>{job.id}</code></div>
+          <div><b>{activeReference?.label || '导入任务'} · 导入</b><Tag>{jobStateText(job.state)}</Tag></div>
           <Progress size="small" percent={progress.percent ?? (job.state === 'succeeded' ? 100 : undefined)} status={job.state === 'failed' ? 'exception' : job.state === 'succeeded' ? 'success' : 'active'} />
-          <small>{job.error || `阶段：${progress.phase}`}</small>
+          {job.error && <small>{job.error}</small>}
         </div>
         {result && <div className="rd-job-counts">
           <span>新增 <b>{formatCell(result.insertedRows ?? 0)}</b></span>
@@ -491,7 +478,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
           <span>跳过 <b>{formatCell(result.skippedRows ?? 0)}</b></span>
         </div>}
         {canCancelJobs && !terminalStates.has(job.state) && <Button danger size="small" onClick={() => void cancelJob()}>取消</Button>}
-      </div>}
+      </div></JobNotice>}
 
       {!parsed ? <Empty className="rd-import-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description="选择文件后在此预览和映射字段" /> : <Spin spinning={parsing}>
         {targetMode === 'existing' && !targetFields.length && <Alert type="warning" showIcon title="目标表结构尚未加载，暂不能完成字段映射" />}

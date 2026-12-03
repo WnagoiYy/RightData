@@ -1,9 +1,16 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { isPrimaryPage } from '../../lib/navigation';
+import type { ExecuteOptions } from './types'
+import { WorkspaceTable } from '../../components/WorkspaceTable';
+import { FilterField } from '../../components/FilterField';
+import { permissionNames } from '../../lib/permissions'
+import { ActivePage } from '../../lib/page-visibility'
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Alert,
+  App,
   Button,
-  Collapse,
-  Drawer,
+  Dropdown,
+  Modal,
   Empty,
   Input,
   InputNumber,
@@ -13,11 +20,10 @@ import {
   Select,
   Space,
   Switch,
-  Table,
-  Tabs,
   Tag,
   Tooltip,
 } from 'antd'
+import { ArrowLeftOutlined, FileTextOutlined, FolderOutlined, HistoryOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import {
   CONFIG_KINDS,
@@ -31,21 +37,19 @@ import {
   formatError,
   idempotencyKey,
   isConflict,
-  policyOf,
   toServerKind,
   toWorkspaceKind,
 } from './core'
 import { ResourceRenderer } from './ResourceRenderer'
 import { ReportEditor } from './ReportEditor'
-import { DashboardEditor } from './DashboardEditor'
+import { DashboardStudio } from './DashboardStudio'
 import { ScreenPackageEditor } from './ScreenPackageEditor'
-import type { BulletinSourceEditorHandle } from './BulletinSourceEditor'
+import { BulletinEditor } from './BulletinEditor'
 import type {
   BulletinBody,
   ConfigListResponse,
   ConfigWorkspaceProps,
   ConfigApi,
-  DashboardBody,
   MenuBody,
   QueryDefinitionBody,
   QueryResult,
@@ -71,12 +75,6 @@ type LocalDraftStore = Record<string, LocalDraftSnapshot[]>
 const LOCAL_DRAFT_HISTORY_PREFIX = 'rightdata.config.local-history.v1.'
 const LOCAL_DRAFT_HISTORY_COUNT = 6
 const LOCAL_DRAFT_HISTORY_LIMIT = 1_500_000
-const BULLETIN_ASSET_LIMIT = 256 * 1024
-const BULLETIN_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-const LazyBulletinSourceEditor = lazy(async () => {
-  const module = await import('./BulletinSourceEditor')
-  return { default: module.BulletinSourceEditor }
-})
 
 function localDraftStorageKey(scope?: string): string | undefined {
   const value = scope?.trim()
@@ -148,9 +146,6 @@ function clearLocalDraftHistory(scope: string | undefined, id: string) {
   }
 }
 
-function escapeHtmlAttribute(value: string): string {
-  return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-}
 
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T
@@ -165,10 +160,6 @@ function kindTag(kind: ServerConfigKind) {
   const workspaceKind = toWorkspaceKind(kind)
   const color = ({ report: 'blue', dashboard: 'purple', screen: 'magenta', menu: 'cyan', bulletin: 'gold', query: 'geekblue', role: 'green', all: 'default' } as const)[workspaceKind]
   return <Tag color={color}>{KIND_LABELS[workspaceKind]}</Tag>
-}
-
-function StringTags({ value, onChange, placeholder }: { value: string[]; onChange: (value: string[]) => void; placeholder: string }) {
-  return <Select mode="tags" value={value} onChange={onChange} tokenSeparators={[',', '，']} placeholder={placeholder} options={value.map((item) => ({ value: item, label: item }))} />
 }
 
 function Field({ label, children, wide }: { label: string; children: React.ReactNode; wide?: boolean }) {
@@ -192,115 +183,23 @@ function ParameterEditor({ value, onChange }: { value: ResourceParameter[]; onCh
   </div>
 }
 
-function BulletinEditor({ value, definitions, params, execute, onChange, onSave }: {
-  value: BulletinBody
-  definitions: SharedConfig[]
-  params: Record<string, unknown>
-  execute: (definitionId: string, params: Record<string, unknown>) => Promise<QueryResult>
-  onChange: (value: BulletinBody) => void
-  onSave: () => void
-}) {
-  const assetInput = useRef<HTMLInputElement>(null)
-  const sourceEditor = useRef<BulletinSourceEditorHandle>(null)
-  const sourceTestSequence = useRef(0)
-  const [sourceReady, setSourceReady] = useState(false)
-  const [formatting, setFormatting] = useState(false)
-  const [testingSource, setTestingSource] = useState(false)
-  const [testDefinitionId, setTestDefinitionId] = useState(value.definitionIds?.[0] ?? '')
-  const [sourceResult, setSourceResult] = useState<QueryResult>()
-  const [sourceError, setSourceError] = useState('')
-  const definitionNames = new Map(definitions.map((item) => [item.id, item.name]))
-  const boundDefinitions = (value.definitionIds ?? []).map((id) => ({ id, name: definitionNames.get(id) ?? id }))
-
-  useEffect(() => {
-    sourceTestSequence.current += 1
-    if (!(value.definitionIds ?? []).includes(testDefinitionId)) setTestDefinitionId(value.definitionIds?.[0] ?? '')
-    setSourceResult(undefined)
-    setSourceError('')
-    setTestingSource(false)
-  }, [params, testDefinitionId, value.definitionIds])
-  useEffect(() => () => { sourceTestSequence.current += 1 }, [])
-
-  const formatSource = async () => {
-    if (!sourceEditor.current) return
-    setFormatting(true)
-    try {
-      const result = await sourceEditor.current.format()
-      if (result === 'stale') message.warning('源码在格式化期间已更新，请重试')
-      else message[result === 'changed' ? 'success' : 'info'](result === 'changed' ? 'HTML、CSS 和 JavaScript 已格式化' : '当前源码已经是规范格式')
-    } catch (cause) {
-      message.error(formatError(cause, '源码格式化失败'))
-    } finally {
-      setFormatting(false)
-    }
-  }
-
-  const testSource = async () => {
-    if (!testDefinitionId) return
-    const sequence = ++sourceTestSequence.current
-    setTestingSource(true)
-    setSourceError('')
-    setSourceResult(undefined)
-    try {
-      const result = await execute(testDefinitionId, params)
-      if (sequence === sourceTestSequence.current) setSourceResult(result)
-    } catch (cause) {
-      if (sequence !== sourceTestSequence.current) return
-      const error = formatError(cause, '数据源测试失败')
-      setSourceError(error)
-      message.error(error)
-    } finally {
-      if (sequence === sourceTestSequence.current) setTestingSource(false)
-    }
-  }
-
-  const addImageAsset = async (file?: File) => {
-    if (!file) return
-    if (!BULLETIN_IMAGE_TYPES.has(file.type)) { message.warning('仅支持 PNG、JPEG、WebP 或 GIF 图片'); return }
-    if (file.size > BULLETIN_ASSET_LIMIT) { message.warning('图片素材不能超过 256 KiB'); return }
-    try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader()
-        reader.onload = () => typeof reader.result === 'string' ? resolve(reader.result) : reject(new Error('图片读取失败'))
-        reader.onerror = () => reject(reader.error ?? new Error('图片读取失败'))
-        reader.readAsDataURL(file)
-      })
-      const tag = `<img src="${dataUrl}" alt="${escapeHtmlAttribute(file.name)}">`
-      const html = `${value.html ?? ''}${tag}`
-      if (JSON.stringify({ ...value, html }).length > 900_000) { message.warning('插入后配置接近服务端 1 MiB 限制，请压缩图片'); return }
-      if (!sourceEditor.current?.insertText(tag)) { message.warning('源码编辑器尚未就绪'); return }
-      message.success('图片素材已插入光标位置')
-    } catch (cause) {
-      message.error(formatError(cause, '图片素材读取失败'))
-    } finally {
-      if (assetInput.current) assetInput.current.value = ''
-    }
-  }
-  return <div className="rd-config-form-grid">
-    <Field label="简介" wide><Input.TextArea rows={2} value={value.description} onChange={(event) => onChange({ ...value, description: event.target.value })} /></Field>
-    <div className="rd-config-field-wide"><ParameterEditor value={value.parameters ?? []} onChange={(parameters) => onChange({ ...value, parameters })} /></div>
-    <div className="rd-config-source-test rd-config-field-wide">
-      <div className="rd-config-section-head"><strong>数据源测试</strong><Space.Compact><Select aria-label="测试数据源" value={testDefinitionId || undefined} placeholder="选择已绑定查询" options={boundDefinitions.map((item) => ({ value: item.id, label: item.name }))} onChange={setTestDefinitionId} /><Button loading={testingSource} disabled={!testDefinitionId} onClick={() => void testSource()}>测试</Button></Space.Compact></div>
-      {sourceError ? <Alert type="error" showIcon message={sourceError} /> : null}
-      {sourceResult ? <div className="rd-config-source-result"><Tag color="success">{sourceResult.total} 条</Tag><Table size="small" pagination={false} scroll={{ x: true, y: 180 }} rowKey="__key" dataSource={sourceResult.rows.map((row, index) => ({ ...row, __key: index }))} columns={sourceResult.fields.map((field) => ({ title: field.name, dataIndex: field.name, ellipsis: true, render: (cell: unknown) => cell == null ? '' : typeof cell === 'object' ? JSON.stringify(cell) : String(cell) }))} /></div> : null}
-    </div>
-    <div className="rd-config-source rd-config-field-wide">
-      <div className="rd-config-section-head"><strong>HTML / CSS / JavaScript</strong><Space size={4}><Button size="small" loading={formatting} disabled={!sourceReady} onClick={() => void formatSource()}>格式化</Button><Button size="small" disabled={!sourceReady} onClick={() => assetInput.current?.click()}>插入图片</Button><input ref={assetInput} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={(event) => void addImageAsset(event.target.files?.[0])} /></Space></div>
-      <div className="rd-config-bulletin-source"><Suspense fallback={<div className="rd-config-editor-loading">正在加载源码编辑器…</div>}><LazyBulletinSourceEditor ref={sourceEditor} value={value.html ?? ''} definitions={boundDefinitions} parameterKeys={(value.parameters ?? []).map((item) => item.key)} onChange={(html) => onChange({ ...value, html })} onSave={onSave} onFormatRequest={() => void formatSource()} onReadyChange={setSourceReady} /></Suspense></div>
-    </div>
-  </div>
-}
-
-function MenuEditor({ value, menus, resources, onChange }: { value: MenuBody; menus: SharedConfig[]; resources: SharedConfig[]; onChange: (value: MenuBody) => void }) {
+function MenuEditor({ id, value, menus, resources, roles, onChange }: { id: string; value: MenuBody; menus: SharedConfig[]; resources: SharedConfig[]; roles: SharedConfig[]; onChange: (value: MenuBody) => void }) {
   const resource = resources.find((item) => item.id === value.resourceId)
+  const descendants = new Set([id])
+  for (let pass = 0; pass < menus.length; pass++) for (const menu of menus) if (descendants.has(String(menu.body.parentId || ''))) descendants.add(menu.id)
+  const parents = menus.filter(item => !descendants.has(item.id) && !item.body.resourceId && !item.body.page && (!value.system || item.body.system === true))
+  const fixedRoot = value.system && isPrimaryPage(value.page)
+  const hasChildren = menus.some(item => item.body.parentId === id)
   return <div className="rd-config-form-grid">
-    <Field label="上级菜单"><Select allowClear showSearch optionFilterProp="label" value={value.parentId || undefined} options={menus.map((item) => ({ value: item.id, label: item.name }))} onChange={(parentId) => onChange({ ...value, parentId: parentId ?? '' })} /></Field>
+    <Field label="上级菜单"><Select disabled={value.system && (!value.page || fixedRoot)} allowClear={!value.system} showSearch optionFilterProp="label" placeholder={fixedRoot ? '一级菜单' : undefined} value={fixedRoot ? undefined : value.parentId || undefined} options={parents.map((item) => ({ value: item.id, label: item.name }))} onChange={(parentId) => onChange({ ...value, parentId: parentId ?? '' })} /></Field>
     <Field label="排序"><InputNumber min={-9999} max={9999} value={value.order} onChange={(order) => onChange({ ...value, order: order ?? 0 })} /></Field>
-    <Field label="绑定资源" wide><Select allowClear showSearch optionFilterProp="label" value={value.resourceId || undefined} options={resources.map((item) => ({ value: item.id, label: `${item.name} · ${KIND_LABELS[toWorkspaceKind(item.kind)]}` }))} onChange={(resourceId) => {
+    {!value.system && <Field label="绑定资源" wide><Select disabled={hasChildren} placeholder="不绑定资源时作为目录" allowClear showSearch optionFilterProp="label" value={value.resourceId || undefined} options={resources.map((item) => ({ value: item.id, label: `${item.name} · ${KIND_LABELS[toWorkspaceKind(item.kind)]}${item.body.enabled === true ? '' : '（已停用）'}` }))} onChange={(resourceId) => {
       const next = resources.find((item) => item.id === resourceId)
       onChange({ ...value, resourceId: resourceId ?? '', resourceKind: (next?.kind ?? '') as MenuBody['resourceKind'] })
-    }} /></Field>
-    <Field label="资源类型"><Input disabled value={resource ? KIND_LABELS[toWorkspaceKind(resource.kind)] : '目录'} /></Field>
+    }} /></Field>}
+    {value.enabled && resource && resource.body.enabled !== true && <Alert className="rd-config-field-wide" type="warning" showIcon message="绑定资源已停用，此菜单暂不显示在侧栏" />}
+    <Field label="允许访问的角色" wide><Select mode="multiple" allowClear optionFilterProp="label" value={value.roleIds ?? []} options={roles.map(role => ({ value: role.id, label: role.name }))} placeholder="不限制角色" onChange={roleIds => onChange({ ...value, roleIds })} /></Field>
+    {!value.system && <><Field label="资源类型"><Input disabled value={resource ? KIND_LABELS[toWorkspaceKind(resource.kind)] : '目录'} /></Field><Field label="隐藏导航入口"><Switch checked={value.hidden === true} onChange={hidden => onChange({ ...value, hidden })} /></Field></>}
   </div>
 }
 
@@ -313,7 +212,6 @@ function QueryEditor({ value, onChange }: { value: QueryDefinitionBody; onChange
   }
   return <div className="rd-config-form-grid">
     <Field label="数据集标识" wide><Input value={value.datasetId} onChange={(event) => onChange({ ...value, datasetId: event.target.value })} placeholder="受权限控制的数据集 ID" /></Field>
-    <Field label="访问权限" wide><StringTags value={value.permissions ?? []} onChange={(permissions) => onChange({ ...value, permissions })} placeholder="输入权限标识并回车" /></Field>
     <Field label="受控 SQL" wide><Input.TextArea className="rd-config-code" rows={10} value={value.sql} onChange={(event) => onChange({ ...value, sql: event.target.value, query: undefined })} placeholder="使用命名参数的 SELECT 查询" /></Field>
     <Field label="结构化查询 JSON" wide><Input.TextArea className="rd-config-code" rows={8} value={queryText} status={queryError ? 'error' : undefined} onChange={(event) => setQueryText(event.target.value)} onBlur={applyQuery} /></Field>
     {queryError ? <Alert className="rd-config-field-wide" type="error" showIcon message={queryError} /> : null}
@@ -321,54 +219,41 @@ function QueryEditor({ value, onChange }: { value: QueryDefinitionBody; onChange
 }
 
 function RoleEditor({ value, onChange }: { value: RoleBody; onChange: (value: RoleBody) => void }) {
-  return <div className="rd-config-form-grid"><Field label="说明" wide><Input.TextArea rows={3} value={value.description} onChange={(event) => onChange({ ...value, description: event.target.value })} /></Field><Field label="权限标识" wide><StringTags value={value.permissions ?? []} onChange={(permissions) => onChange({ ...value, permissions })} placeholder="输入权限标识并回车" /></Field></div>
+  return <div className="rd-config-form-grid"><Field label="说明" wide><Input.TextArea rows={3} value={value.description} onChange={(event) => onChange({ ...value, description: event.target.value })} /></Field><Field label="启用"><Switch checked={value.enabled !== false} onChange={enabled => onChange({ ...value, enabled })} /></Field><Field label="附加功能权限" wide><Select mode="tags" optionFilterProp="label" value={value.permissions ?? []} options={Object.entries(permissionNames).map(([value, label]) => ({ value, label }))} onChange={permissions => onChange({ ...value, permissions })} /></Field></div>
 }
 
-function RawJsonEditor({ value, onChange }: { value: Record<string, unknown>; onChange: (value: Record<string, unknown>) => void }) {
-  const [text, setText] = useState(() => JSON.stringify(value, null, 2))
-  const [error, setError] = useState('')
-  useEffect(() => { setText(JSON.stringify(value, null, 2)); setError('') }, [value])
-  const apply = () => {
-    try { onChange(asObject(JSON.parse(text))); setError('') } catch { setError('请输入有效的 JSON 对象') }
-  }
-  return <div><Input.TextArea className="rd-config-code" rows={18} value={text} status={error ? 'error' : undefined} spellCheck={false} onChange={(event) => setText(event.target.value)} onBlur={apply} />{error ? <div className="rd-config-json-error">{error}</div> : null}</div>
-}
-
-function EditorBody({ api, draft, items, definitions, previewParams, executePreview, onChange, onSave }: {
+function EditorBody({ api, draft, items, definitions, previewParams, executePreview, onChange, onSave, bulletinPanel, onBulletinPanelChange }: {
   api: ConfigApi
   draft: Draft
   items: SharedConfig[]
   definitions: SharedConfig[]
   previewParams: Record<string, unknown>
-  executePreview: (definitionId: string, params: Record<string, unknown>) => Promise<QueryResult>
+  executePreview: (definitionId: string, params: Record<string, unknown>, options?: ExecuteOptions) => Promise<QueryResult>
   onChange: (body: Record<string, unknown>) => void
   onSave: () => void
+  bulletinPanel?: 'sources' | 'parameters' | 'settings'
+  onBulletinPanelChange: (panel?: 'sources' | 'parameters' | 'settings') => void
 }) {
   const workspaceKind = toWorkspaceKind(draft.kind)
   const body = draft.body
   if (workspaceKind === 'report') return <ReportEditor api={api} value={body as ReportBody} definitions={definitions} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
-  if (workspaceKind === 'dashboard') return <DashboardEditor value={body as DashboardBody} definitions={definitions} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
+  if (workspaceKind === 'dashboard') return <DashboardStudio api={api} value={body} execute={executePreview} onChange={onChange} />
   if (workspaceKind === 'screen') return <ParameterEditor value={(body as ScreenBody).parameters ?? []} onChange={(parameters) => onChange({ ...body, parameters })} />
-  if (workspaceKind === 'bulletin') return <BulletinEditor value={body as BulletinBody} definitions={definitions} params={previewParams} execute={executePreview} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} onSave={onSave} />
-  if (workspaceKind === 'menu') return <MenuEditor value={body as MenuBody} menus={items.filter((item) => item.kind === 'menu' && item.id !== draft.id)} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
+  if (workspaceKind === 'bulletin') return <BulletinEditor panel={bulletinPanel} onPanelChange={onBulletinPanelChange} api={api} value={body as BulletinBody} definitions={definitions} params={previewParams} execute={executePreview} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} onSave={onSave} />
+  if (workspaceKind === 'menu') return <MenuEditor id={draft.id} value={body as MenuBody} roles={items.filter(item => item.kind === 'role')} menus={items.filter((item) => item.kind === 'menu')} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   if (workspaceKind === 'query') return <QueryEditor value={body as QueryDefinitionBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   return <RoleEditor value={body as RoleBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
 }
 
-function ResourcePolicyEditor({ body, definitions, onChange }: { body: Record<string, unknown>; definitions: SharedConfig[]; onChange: (body: Record<string, unknown>) => void }) {
-  const policy = policyOf(body)
-  return <div className="rd-config-policy-bar">
-    <label><span>启用</span><Switch size="small" checked={policy.enabled} onChange={(enabled) => onChange({ ...body, enabled })} /></label>
-    <label><span>访问权限</span><StringTags value={policy.permissions} onChange={(permissions) => onChange({ ...body, permissions })} placeholder="输入权限标识" /></label>
-    <label><span>绑定数据源</span><Select mode="multiple" allowClear showSearch optionFilterProp="label" value={policy.definitionIds} options={definitions.map((item) => ({ value: item.id, label: item.name }))} onChange={(definitionIds) => onChange({ ...body, definitionIds })} placeholder="选择可执行查询" /></label>
-  </div>
-}
 
 export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, historyScope, className, emptyExtra }: ConfigWorkspaceProps) {
+  const { notification } = App.useApp()
+  const active = useContext(ActivePage)
   const [items, setItems] = useState<SharedConfig[]>([])
   const [activeKind, setActiveKind] = useState<WorkspaceKind>(kind)
   const [keyword, setKeyword] = useState('')
   const [loading, setLoading] = useState(false)
+  const [expandedMenuKeys, setExpandedMenuKeys] = useState<React.Key[]>()
   const [saving, setSaving] = useState(false)
   const [draft, setDraft] = useState<Draft>()
   const [dirty, setDirty] = useState(false)
@@ -376,10 +261,17 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
   const [previewParams, setPreviewParams] = useState<Record<string, unknown>>({})
   const [localHistory, setLocalHistory] = useState<LocalDraftSnapshot[]>([])
   const [screenVersion, setScreenVersion] = useState<string>()
+  const [previewOpen, setPreviewOpen] = useState(false)
+  const [bulletinPanel, setBulletinPanel] = useState<'sources' | 'parameters' | 'settings'>()
 
+  const cleanConfig = (item: SharedConfig): SharedConfig => {
+    if (item.kind === 'role') return item
+    const body = { ...item.body }; delete body.permissions
+    return { ...item, body }
+  }
   const load = useCallback(async () => {
     setLoading(true)
-    try { setItems((await api.request<ConfigListResponse>(configListPath())).items ?? []) } catch (cause) { message.error(formatError(cause, '配置加载失败')) } finally { setLoading(false) }
+    try { setItems(((await api.request<ConfigListResponse>(configListPath())).items ?? []).map(cleanConfig)) } catch (cause) { message.error(formatError(cause, '配置加载失败')) } finally { setLoading(false) }
   }, [api])
   useEffect(() => { void load() }, [load])
   useEffect(() => { setActiveKind(kind) }, [kind])
@@ -387,33 +279,86 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
 
   const definitions = useMemo(() => items.filter((item) => item.kind === 'query'), [items])
   const visibleItems = useMemo(() => items.filter((item) => {
+    if (!['report', 'dashboard', 'screen', 'menu', 'h5', 'query', 'role'].includes(item.kind)) return false
     if (activeKind !== 'all' && toWorkspaceKind(item.kind) !== activeKind) return false
+    if (item.kind === 'menu' && item.body.hidden === true) return false
     return !keyword.trim() || `${item.name} ${item.id}`.toLowerCase().includes(keyword.trim().toLowerCase())
   }), [activeKind, items, keyword])
 
   const open = (item: SharedConfig) => {
+    setBulletinPanel(undefined); setPreviewOpen(false)
     setScreenVersion(undefined)
     setDraft(clone(item) as Draft); setDirty(false); setConflict(false); setPreviewParams({}); setLocalHistory(localDraftHistory(historyScope, item.id))
   }
-  const create = () => {
+  const create = (parentId = '') => {
+    setBulletinPanel(undefined); setPreviewOpen(false)
     setScreenVersion(undefined)
     const selected = activeKind === 'all' ? 'report' : activeKind
     const serverKind = toServerKind(selected)
-    setDraft({ id: createId(serverKind), kind: serverKind, name: `新建${KIND_LABELS[selected]}`, body: emptyBody(selected) as unknown as Record<string, unknown>, ownerId: '', version: 0, updatedAt: '' })
+    setDraft({ id: createId(serverKind), kind: serverKind, name: `新建${KIND_LABELS[selected]}`, body: { ...emptyBody(selected), ...(serverKind === 'menu' ? { parentId } : {}) } as unknown as Record<string, unknown>, ownerId: '', version: 0, updatedAt: '' })
     setDirty(true); setConflict(false); setPreviewParams({}); setLocalHistory([])
   }
-  const changeBody = (body: Record<string, unknown>) => { setDraft((current) => current ? { ...current, body } : current); setDirty(true); setConflict(false) }
+  const duplicate = (item: SharedConfig) => {
+    setBulletinPanel(undefined); setPreviewOpen(false); setScreenVersion(undefined)
+    const body = clone(item.body); delete body.permissions
+    setDraft({ id: createId(item.kind), kind: item.kind, name: item.name.slice(0, 196) + ' 副本', body: { ...body, enabled: false }, ownerId: '', version: 0, updatedAt: '' })
+    setDirty(true); setConflict(false); setPreviewParams({}); setLocalHistory([])
+  }
+  const close = () => {
+    if (saving) return
+    if (!dirty) { setDraft(undefined); return }
+    Modal.confirm({ title: '放弃未保存的修改？', okText: '放弃修改', cancelText: '继续编辑', onOk: () => setDraft(undefined) })
+  }
+  useEffect(() => {
+    if (!dirty || !draft) return
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
+    window.addEventListener('beforeunload', warn)
+    return () => window.removeEventListener('beforeunload', warn)
+  }, [dirty, !!draft])
+  useEffect(() => {
+    if (!active || !dirty || !draft) return
+    const beforeNavigate = (event: Event) => {
+      event.preventDefault()
+      const proceed = (event as CustomEvent<{ proceed: () => void }>).detail.proceed
+      Modal.confirm({
+        title: '放弃未保存的修改？', okText: '放弃修改', cancelText: '继续编辑',
+        onOk: () => {
+          setDraft(undefined)
+          setDirty(false)
+          setConflict(false)
+          proceed()
+        },
+      })
+    }
+    window.addEventListener('rightdata:before-navigate', beforeNavigate)
+    return () => window.removeEventListener('rightdata:before-navigate', beforeNavigate)
+  }, [active, dirty, !!draft])
+  const protectedBody = (current: Draft, next: Record<string, unknown>) => current.kind === 'menu' && current.body.system === true
+    ? { ...current.body, ...Object.fromEntries(['enabled', 'parentId', 'order', 'roleIds'].filter(key => key in next).map(key => [key, next[key]])) }
+    : next
+  const changeBody = (body: Record<string, unknown>) => { setDraft((current) => current ? { ...current, body: protectedBody(current, body) } : current); setDirty(true); setConflict(false) }
   const changeName = (name: string) => { setDraft((current) => current ? { ...current, name } : current); setDirty(true); setConflict(false) }
 
   const persist = async (version: number) => {
     if (!draft) return
     if (!draft.name.trim()) { message.warning('请输入配置名称'); return }
+    if (draft.kind === 'h5') {
+      const body = draft.body as BulletinBody
+      const sources = body.dataSources ?? []; const parameters = body.parameters ?? []
+      if (sources.some(source => !source.key || !source.datasetId || (source.mode === 'visual' ? !source.visualQuery?.table : !source.sql?.trim())) || new Set(sources.map(source => source.key)).size !== sources.length) { message.warning('请完整填写数据源并使用唯一标识'); return }
+      if (parameters.some(parameter => !parameter.key || (parameter.optionsMode === 'source' && !sources.some(source => source.key === parameter.optionsSourceKey))) || new Set(parameters.map(parameter => parameter.key)).size !== parameters.length) { message.warning('请检查参数标识和选项数据源'); return }
+    }
+    if (draft.kind === 'report' && draft.body.source) {
+      const report = draft.body as ReportBody
+      if (!report.source?.datasetId || !report.source.table || !report.fields?.some(field => field.isShow)) { message.warning('请选择数据表并至少显示一个字段'); return }
+      if (report.canDrillDown && (!report.drillDownReportId || !report.fields.some(field => field.drillDownField))) { message.warning('请选择下钻报表并设置关联字段'); return }
+    }
     setSaving(true)
     try {
       const saved = await api.request<SharedConfig>(configPath(draft.id), {
         method: 'PUT',
         idempotencyKey: idempotencyKey('save', draft.id),
-        body: { kind: draft.kind, name: draft.name.trim(), body: draft.body, version },
+        body: { kind: draft.kind, name: draft.name.trim(), body: cleanConfig(draft).body, version },
       })
       setItems((current) => [saved, ...current.filter((item) => item.id !== saved.id)])
       setDraft(clone(saved) as Draft); setLocalHistory(recordLocalDraft(historyScope, saved as Draft)); setDirty(false); setConflict(false); message.success('配置已保存'); onChanged?.(saved)
@@ -425,7 +370,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
   const loadLatestDraft = async () => {
     if (!draft) return
     try {
-      const latestItems = (await api.request<ConfigListResponse>(configListPath())).items ?? []
+      const latestItems = ((await api.request<ConfigListResponse>(configListPath())).items ?? []).map(cleanConfig)
       setItems(latestItems)
       const latest = findLatest(latestItems, draft.id)
       if (!latest) { message.warning('服务端已不存在此配置'); return }
@@ -441,62 +386,110 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     } catch (cause) { message.error(formatError(cause, '读取最新版本失败')) }
   }
   const remove = async (item: SharedConfig) => {
+    if (item.kind === 'menu' && asObject(item.body).system === true) return
+    if (item.kind === 'menu' && items.some(child => child.kind === 'menu' && child.body.parentId === item.id)) { message.warning('请先移除或移动子菜单'); return }
     try {
       await api.request(configPath(item.id, item.version), { method: 'DELETE' })
       setItems((current) => current.filter((candidate) => candidate.id !== item.id)); clearLocalDraftHistory(historyScope, item.id); if (draft?.id === item.id) setDraft(undefined); message.success('已删除'); onChanged?.(null)
     } catch (cause) { message.error(isConflict(cause) ? '配置已被他人更新，列表已刷新' : formatError(cause, '删除失败')); if (isConflict(cause)) void load() }
   }
-  const executePreview = async (definitionId: string, params: Record<string, unknown>): Promise<QueryResult> => {
+  const executePreview = async (definitionId: string, params: Record<string, unknown>, options?: ExecuteOptions): Promise<QueryResult> => {
     if (!draft || !['report', 'dashboard', 'h5', 'screen'].includes(draft.kind)) throw new Error('当前配置不可预览')
-    const result = await api.request<ResourcePreviewResponse>('/api/v1/resources/preview', { method: 'POST', body: { id: draft.id, kind: draft.kind, body: draft.body, definitionId, params } })
+    const result = await api.request<ResourcePreviewResponse>('/api/v1/resources/preview', { method: 'POST', body: { id: draft.id, kind: draft.kind, body: draft.body, definitionId: definitionId || undefined, params, ...options } })
     if (!result.data) throw new Error('查询未返回数据')
     return result.data
   }
   const restoreLocalDraft = (snapshot: LocalDraftSnapshot) => {
-    setDraft((current) => current ? { ...current, name: snapshot.config.name, body: clone(snapshot.config.body) } : current)
+    setDraft((current) => current ? { ...current, name: snapshot.config.name, body: protectedBody(current, cleanConfig(snapshot.config).body) } : current)
     setDirty(true); setConflict(false); message.success(`已载入本机 V${snapshot.config.version} 内容，保存时仍校验当前服务器版本`)
   }
 
   const columns: ColumnsType<SharedConfig> = [
-    { title: '名称', dataIndex: 'name', ellipsis: true, render: (value, record) => <button className="rd-config-name-button" type="button" onClick={() => open(record)}><strong>{value}</strong><small>{record.id}</small></button> },
+    { title: '名称', dataIndex: 'name', ellipsis: true, className: activeKind === 'menu' ? 'rd-menu-name-cell' : undefined, render: (value, record) => <button className="rd-config-name-button" type="button" onClick={() => open(record)}>{record.kind === 'menu' && (record.body.resourceId || record.body.page ? <FileTextOutlined aria-hidden /> : <FolderOutlined aria-hidden />)}<strong>{value}</strong>{record.kind === 'menu' && asObject(record.body).system === true && <small>内置</small>}</button> },
     ...(activeKind === 'all' ? [{ title: '类型', dataIndex: 'kind', width: 100, render: (value: ServerConfigKind) => kindTag(value) }] : []),
-    { title: '状态', width: 86, render: (_, record) => ['report', 'dashboard', 'h5', 'screen', 'menu'].includes(record.kind) ? <Tag color={asObject(record.body).enabled === true ? 'success' : 'default'}>{asObject(record.body).enabled === true ? '启用' : '停用'}</Tag> : <Tag>有效</Tag> },
+    { title: '状态', width: activeKind === 'menu' ? 116 : 86, render: (_, record) => {
+      if (record.kind === 'menu' && record.body.enabled === true) {
+        if (record.body.resourceId) {
+          const resource = items.find(item => item.id === record.body.resourceId)
+          if (!resource) return <Tag color="warning">资源不存在</Tag>
+          if (resource.body.enabled !== true) return <Tag color="warning">资源已停用</Tag>
+        }
+      }
+      return ['report', 'dashboard', 'h5', 'screen', 'menu', 'role'].includes(record.kind) ? <Tag color={(record.kind === 'role' ? asObject(record.body).enabled !== false : asObject(record.body).enabled === true) ? 'success' : 'default'}>{(record.kind === 'role' ? asObject(record.body).enabled !== false : asObject(record.body).enabled === true) ? '启用' : '停用'}</Tag> : <Tag>有效</Tag>
+    } },
+    { title: '创建人', dataIndex: 'ownerName', width: 120, ellipsis: true, render: (value, record) => value || record.ownerId || '—' },
     { title: '版本', dataIndex: 'version', width: 72, render: (version) => <span className="rd-config-version">V{version}</span> },
     { title: '更新时间', dataIndex: 'updatedAt', width: 172, render: dateText },
-    { title: '操作', width: 188, fixed: 'right', render: (_, record) => <Space size={0}><Button type="link" size="small" onClick={() => open(record)}>编辑</Button>{['report', 'dashboard', 'h5'].includes(record.kind) && onOpenResource ? <Button type="link" size="small" onClick={() => onOpenResource(record, {})}>打开</Button> : null}<Popconfirm title="确认删除此配置？" onConfirm={() => void remove(record)}><Button danger type="link" size="small">删除</Button></Popconfirm></Space> },
+    { title: '操作', width: 224, fixed: 'right', render: (_, record) => <Space size={0}>{record.kind === 'menu' && !record.body.page && !record.body.resourceId && <Button type="link" size="small" onClick={() => create(record.id)}>添加子菜单</Button>}<Button type="link" size="small" onClick={() => open(record)}>编辑</Button>{['report', 'dashboard', 'h5'].includes(record.kind) && <Button type="link" size="small" onClick={() => duplicate(record)}>复制</Button>}{['report', 'dashboard', 'h5'].includes(record.kind) && onOpenResource ? <Button type="link" size="small" onClick={() => onOpenResource(record, {})}>打开</Button> : null}{!(record.kind === 'menu' && asObject(record.body).system === true) && <Popconfirm title="确认删除此配置？" onConfirm={() => void remove(record)}><Button danger type="link" size="small">删除</Button></Popconfirm>}</Space> },
   ]
 
+  type MenuRow = SharedConfig & { children?: MenuRow[] }
+  const menuParent = (item: SharedConfig) => item.body.system && isPrimaryPage(String(item.body.page)) ? '' : String(item.body.parentId || '');
+  const menuRows = (parentId = '', seen = new Set<string>()): MenuRow[] => items
+    .filter(item => item.kind === 'menu' && !seen.has(item.id) && menuParent(item) === parentId)
+    .sort((a, b) => Number(a.body.order || 0) - Number(b.body.order || 0) || a.id.localeCompare(b.id))
+    .flatMap(item => {
+      const children = menuRows(item.id, new Set([...seen, item.id]))
+      return item.body.hidden === true ? children : [{ ...item, ...(children.length ? { children } : {}) }]
+    })
+  const tableItems = activeKind === 'menu' && !keyword.trim() ? menuRows() : visibleItems
   const isResource = draft && ['report', 'dashboard', 'h5', 'screen'].includes(draft.kind)
   const previewDraft = draft?.kind === 'screen' ? { ...draft, previewVersion: screenVersion } : draft
-  const editorTabs = draft ? [{
-    key: 'form', label: '配置', children: <div className="rd-config-editor-scroll">
-      <div className="rd-config-identity"><Field label="配置名称" wide><Input value={draft.name} maxLength={200} onChange={(event) => changeName(event.target.value)} /></Field><span>{draft.id}</span></div>
-      {isResource ? <ResourcePolicyEditor body={draft.body} definitions={definitions} onChange={changeBody} /> : draft.kind === 'menu' ? <ResourcePolicyEditor body={{ ...draft.body, definitionIds: [] }} definitions={[]} onChange={(body) => { const next = { ...body }; delete next.definitionIds; changeBody(next) }} /> : null}
-      <EditorBody api={api} draft={draft} items={items} definitions={definitions} previewParams={previewParams} executePreview={executePreview} onChange={changeBody} onSave={() => { if (!saving) void persist(draft.version) }} />
-      {draft.kind === 'screen' ? <ScreenPackageEditor api={api} resource={draft} configDirty={dirty} selectedVersion={screenVersion} onSelect={setScreenVersion} onPublished={() => onChanged?.(draft)} /> : null}
-      <Collapse ghost size="small" items={[
-        { key: 'raw', label: '原始 JSON', children: <RawJsonEditor value={draft.body} onChange={changeBody} /> },
-        { key: 'local-history', label: `本机保存记录${localHistory.length ? ` (${localHistory.length})` : ''}`, children: <div className="rd-config-local-history"><div className="rd-config-local-history-head"><span>仅包含当前服务实例和用户在此设备成功保存的快照。</span>{localHistory.length ? <Button type="link" size="small" onClick={() => { clearLocalDraftHistory(historyScope, draft.id); setLocalHistory([]) }}>清除</Button> : null}</div>{localHistory.length ? localHistory.map((snapshot) => <div className="rd-config-local-history-row" key={`${snapshot.config.version}:${snapshot.capturedAt}`}><div><strong>V{snapshot.config.version}</strong><span>{dateText(snapshot.capturedAt)}</span></div><Button size="small" onClick={() => restoreLocalDraft(snapshot)}>载入为草稿</Button></div>) : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="此设备还没有保存记录" />}</div> },
-      ]} />
-    </div>,
-  }] : []
+  const conflictActions = useRef({ loadLatestDraft, overwriteLatest })
+  conflictActions.current = { loadLatestDraft, overwriteLatest }
+  useEffect(() => {
+    if (!conflict) return
+    const key = `config-conflict:${draft?.id}`
+    notification.warning({ key, title: '服务器版本已更新，本地草稿仍已保留。', placement: 'bottomRight', duration: 0,
+      actions: <Space wrap><Button size="small" onClick={() => void conflictActions.current.loadLatestDraft()}>加载服务器版本</Button><Button size="small" type="primary" onClick={() => void conflictActions.current.overwriteLatest()}>用本地草稿覆盖</Button></Space>,
+      onClose: () => setConflict(false),
+    })
+    return () => notification.destroy(key)
+  }, [conflict, draft?.id, notification])
+  const editorBody = draft ? <>
+    {!isResource && <div className="rd-config-identity"><Field label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} wide><Input aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} value={draft.name} maxLength={200} onChange={(event) => changeName(event.target.value)} /></Field></div>}
+    {draft.kind === 'menu' && <Field label="启用"><Switch checked={draft.body.enabled === true} onChange={enabled => changeBody({ ...draft.body, enabled })} /></Field>}
+    <EditorBody bulletinPanel={bulletinPanel} onBulletinPanelChange={setBulletinPanel} api={api} draft={draft} items={items} definitions={definitions} previewParams={previewParams} executePreview={executePreview} onChange={changeBody} onSave={() => { if (!saving) void persist(draft.version) }} />
+    {draft.kind === 'screen' ? <ScreenPackageEditor api={api} resource={draft} configDirty={dirty} selectedVersion={screenVersion} onSelect={setScreenVersion} onPreview={version => { setScreenVersion(version); setPreviewOpen(true) }} onPublished={() => onChanged?.(draft)} /> : null}
+  </> : null
 
+  if (draft && isResource) return <section className="rd-config-workspace rd-config-page-editor" aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}编辑`}>
+    <header className="rd-editor-toolbar">
+      <Button aria-label="返回列表" icon={<ArrowLeftOutlined />} onClick={close}>返回列表</Button>
+      <label className="rd-editor-name"><span>{KIND_LABELS[toWorkspaceKind(draft.kind)]}名称</span><Input aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} value={draft.name} maxLength={200} onChange={(event) => changeName(event.target.value)} /></label>
+      <label className="rd-editor-enabled"><span>启用</span><Switch aria-label="启用" checked={draft.body.enabled === true} onChange={enabled => changeBody({ ...draft.body, enabled })} /></label>
+      {draft.kind === 'screen' && <label className="rd-editor-bindings"><span>绑定查询</span><Select aria-label="绑定查询" mode="multiple" maxTagCount="responsive" allowClear showSearch optionFilterProp="label" value={(draft.body.definitionIds as string[]) ?? []} options={definitions.map(item => ({ value: item.id, label: item.name }))} onChange={definitionIds => changeBody({ ...draft.body, definitionIds })} /></label>}
+      {draft.kind === 'h5' && <Space size={8}><Button onClick={() => setBulletinPanel('sources')}>数据源</Button><Button onClick={() => setBulletinPanel('parameters')}>参数</Button><Button onClick={() => setBulletinPanel('settings')}>设置</Button></Space>}
+      <div className="toolbar-spacer" />
+      {dirty && <Tag color="warning">未保存</Tag>}
+      {localHistory.length > 0 && <Dropdown menu={{ items: localHistory.map((snapshot, index) => ({ key: String(index), label: `载入 V${snapshot.config.version} · ${dateText(snapshot.capturedAt)}` })), onClick: ({ key }) => restoreLocalDraft(localHistory[Number(key)]) }}><Button aria-label="保存记录" icon={<HistoryOutlined />}>保存记录</Button></Dropdown>}
+      <Button onClick={() => setPreviewOpen(value => !value)}>{previewOpen ? '返回编辑' : '预览'}</Button>
+      <Button type="primary" loading={saving} onClick={() => void persist(draft.version)}>保存</Button>
+    </header>
+    <div className="rd-editor-content" hidden={previewOpen}>{editorBody}</div>
+    {previewOpen && previewDraft && <div className="rd-config-preview rd-editor-preview"><div className="rd-config-preview-head"><span>{dirty ? '未保存草稿' : '当前配置'}</span>{onOpenResource && <Button size="small" disabled={draft.kind === 'screen' && !screenVersion} onClick={() => onOpenResource(previewDraft, previewParams)}>独立预览</Button>}</div><ResourceRenderer preview resource={previewDraft} params={previewParams} onParamsChange={setPreviewParams} execute={executePreview} /></div>}
+  </section>
   return <section className={`rd-config-workspace${className ? ` ${className}` : ''}`}>
-    <div className="rd-config-toolbar">
+    <div className="toolbar rd-config-toolbar">
       {kind === 'all' ? <Segmented value={activeKind} options={[{ value: 'all', label: '全部' }, ...CONFIG_KINDS.map((value) => ({ value, label: KIND_LABELS[value] }))]} onChange={(value) => setActiveKind(value as WorkspaceKind)} /> : null}
-      <Input.Search className="rd-config-search" allowClear value={keyword} placeholder="搜索名称或标识" onChange={(event) => setKeyword(event.target.value)} />
-      <Space size={8}><Button onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={create}>新增{activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
+      <FilterField label="名称"><Input.Search className="rd-config-search" aria-label="搜索名称或标识" allowClear value={keyword} placeholder="搜索名称或标识" onChange={(event) => setKeyword(event.target.value)} /></FilterField><div className="toolbar-spacer" />
+      <Space size={8}><Button onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={() => create()}>{activeKind === 'menu' ? '新增一级菜单' : '新增'}{activeKind === 'menu' ? '' : activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
     </div>
-    <div className="rd-config-table"><Table rowKey="id" size="small" loading={loading} columns={columns} dataSource={visibleItems} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (total) => `共 ${total} 项` }} scroll={{ x: 820 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无配置">{emptyExtra}</Empty> }} /></div>
-    <Drawer className="rd-config-drawer" open={!!draft} width="min(1180px, 96vw)" title={draft ? <div className="rd-config-drawer-title"><span>{KIND_LABELS[toWorkspaceKind(draft.kind)]}</span>{dirty ? <Tag color="warning">未保存</Tag> : <Tag color="success">V{draft.version}</Tag>}</div> : null} onClose={() => setDraft(undefined)} extra={<Space><Button onClick={() => setDraft(undefined)}>关闭</Button><Button type="primary" loading={saving} onClick={() => void persist(draft?.version ?? 0)}>保存</Button></Space>}>
-      {conflict ? <Alert className="rd-config-conflict" type="warning" showIcon message="服务器版本已更新，本地草稿仍已保留。" action={<Space><Button size="small" onClick={() => void loadLatestDraft()}>加载服务器版本</Button><Button size="small" type="primary" onClick={() => void overwriteLatest()}>用本地草稿覆盖</Button></Space>} /> : null}
-      {draft ? <div className={`rd-config-editor-layout${isResource ? '' : ' rd-config-editor-only'}`}>
-        <Tabs className="rd-config-editor-tabs" items={editorTabs} />
-        {isResource && previewDraft ? <div className="rd-config-preview"><div className="rd-config-preview-head"><strong>预览</strong><Space size={8}><span>{dirty ? '未保存草稿' : '当前配置'}</span>{onOpenResource ? <Button size="small" disabled={draft.kind === 'screen' && !screenVersion} onClick={() => onOpenResource(previewDraft, previewParams)}>独立预览</Button> : null}</Space></div><ResourceRenderer preview resource={previewDraft} params={previewParams} onParamsChange={setPreviewParams} execute={executePreview} /></div> : null}
-      </div> : null}
-    </Drawer>
+    <div className="rd-config-table"><WorkspaceTable rowKey="id" size="small" loading={loading} columns={columns} dataSource={tableItems} expandable={activeKind === 'menu' ? { indentSize: 24, expandedRowKeys: expandedMenuKeys ?? items.filter(item => item.kind === 'menu' && items.some(child => child.kind === 'menu' && child.body.parentId === item.id)).map(item => item.id), onExpandedRowsChange: keys => setExpandedMenuKeys([...keys]) } : undefined} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (total) => `共 ${total} 项` }} scroll={{ x: 980 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无配置">{emptyExtra}</Empty> }} /></div>
+    <Modal className="rd-config-modal" open={!!draft} width={draft?.kind === 'query' ? 900 : 720} title={draft ? `${draft.version ? '编辑' : '新增'}${KIND_LABELS[toWorkspaceKind(draft.kind)]}` : ''} onCancel={close} okText="保存" cancelText="取消" confirmLoading={saving} onOk={() => void persist(draft?.version ?? 0)} styles={{ body: { maxHeight: '70vh', overflowY: 'auto' } }}>
+      {editorBody}
+    </Modal>
   </section>
 }
 
 export default ConfigWorkspace
+
+
+
+
+
+
+
+
+
 

@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Alert, Button, Descriptions, Modal, Space, Spin } from 'antd';
 import { native } from '../lib/api';
-import { Failure, fileSize } from './Feedback';
+import { Failure, Notice, fileSize } from './Feedback';
 
 type UpdateStatus = { available: boolean; currentVersion: string; version?: string; size?: number; source?: 'internal' | 'public' | 'github'; notes?: string; configured: boolean; platform?: 'windows' | 'macos'; arch?: string };
 
@@ -37,9 +37,9 @@ export function UpdateDialog({ open, onClose }: { open: boolean; onClose: () => 
     <Failure error={error} />
     {busy && !status ? <Spin /> : status && <Space orientation="vertical" size={16} style={{ width: '100%' }}>
       <Descriptions column={1} size="small" items={[{ key: 'current', label: '当前版本', children: status.currentVersion }, ...(status.available ? [{ key: 'latest', label: '可用版本', children: status.version }, { key: 'size', label: '安装包', children: status.size ? fileSize(status.size) : '—' }, { key: 'source', label: '来源', children: status.source === 'github' ? 'GitHub Releases' : status.source === 'public' ? '公网发布源' : '内网发布源' }] : [])]} />
-      {!status.available && <span>当前已是最新版本</span>}
+      <Notice type="info" title={!status.available ? '当前已是最新版本' : ''} />
       {status.available && !status.configured && <Alert type="warning" title="发布验证未配置，暂不能安装更新" />}
-      {verified && <Alert type="success" title="安装包签名和完整性校验通过" />}
+      <Notice type="success" title={verified ? '安装包签名和完整性校验通过' : ''} />
       {status.notes && <p style={{ whiteSpace: 'pre-wrap', margin: 0 }}>{status.notes}</p>}
     </Space>}
   </Modal>;

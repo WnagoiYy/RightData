@@ -1,13 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
-import { Button, Empty, Input, InputNumber, message, Select, Space, Table } from 'antd'
+import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { Button, DatePicker, Empty, Input, InputNumber, message, Select, Space, Table } from 'antd'
+import dayjs from 'dayjs'
 import { FullscreenExitOutlined, FullscreenOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import { toJpeg, toPng } from 'html-to-image'
 import { saveLocalFile } from '../../lib/api'
 import { formatError } from './core'
-import type { ConfigApi, QueryResult, ReportColumn, ResourceParameter, SharedConfig } from './types'
+import type { ConfigApi, ExecuteOptions, QueryResult, ReportColumn, ResourceFilter, ResourceParameter, SharedConfig } from './types'
 
-export type Execute = (definitionId: string, params: Record<string, unknown>) => Promise<QueryResult>
+export type Execute = (definitionId: string, params: Record<string, unknown>, options?: ExecuteOptions) => Promise<QueryResult>
 export type ImageFormat = 'png' | 'jpeg'
 export type RendererProps = {
   resource: SharedConfig
@@ -18,7 +19,8 @@ export type RendererProps = {
   api?: ConfigApi
   permissions?: string[]
   preview?: boolean
-  onDrill?: (resourceId: string, params: Record<string, unknown>) => void
+  initialFilters?: ResourceFilter[]
+  onDrill?: (resourceId: string, params: Record<string, unknown>, filters?: ResourceFilter[]) => void
 }
 
 function exportFileName(name: string, format: ImageFormat): string {
@@ -53,12 +55,21 @@ export function ImageExportButtons({ name, capture }: { name: string; capture: (
     }
   }
   return <>
-    <Button size="small" loading={exporting === 'png'} disabled={!!exporting && exporting !== 'png'} onClick={() => void save('png')}>导出 PNG</Button>
-    <Button size="small" loading={exporting === 'jpeg'} disabled={!!exporting && exporting !== 'jpeg'} onClick={() => void save('jpeg')}>导出 JPEG</Button>
+    <Button loading={exporting === 'png'} disabled={!!exporting && exporting !== 'png'} onClick={() => void save('png')}>导出 PNG</Button>
+    <Button loading={exporting === 'jpeg'} disabled={!!exporting && exporting !== 'jpeg'} onClick={() => void save('jpeg')}>导出 JPEG</Button>
   </>
 }
 
-export function ResourceFullscreen({ children }: { children: React.ReactNode }) {
+const ScreenPresentation = createContext(false)
+export function useScreenPresentation() { return useContext(ScreenPresentation) }
+const FullscreenAction = createContext<React.ReactNode>(null)
+
+export function ResourceViewActions({ children }: { children: React.ReactNode }) {
+  const fullscreen = useContext(FullscreenAction)
+  return <div className="rd-resource-toolbar-actions">{children}{fullscreen}</div>
+}
+
+export function ResourceFullscreen({ children, screen = false, actions }: { children: React.ReactNode; screen?: boolean; actions?: React.ReactNode }) {
   const root = useRef<HTMLDivElement>(null)
   const [fullscreen, setFullscreen] = useState(false)
   useEffect(() => {
@@ -85,11 +96,13 @@ export function ResourceFullscreen({ children }: { children: React.ReactNode }) 
       message.error(formatError(cause, '全屏切换失败'))
     }
   }
-  return <div ref={root} className="rd-resource-fullscreen">
-    <div className="rd-resource-fullscreen-actions">
-      <Button size="small" icon={fullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />} onClick={() => void toggle()}>{fullscreen ? '退出全屏' : '进入全屏'}</Button>
-    </div>
-    {children}
+  const fullscreenButton = <Button size={screen ? 'small' : 'middle'} title={fullscreen ? '退出全屏' : '进入全屏'} aria-label={fullscreen ? '退出全屏' : '进入全屏'} icon={fullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />} onClick={() => void toggle()}>{screen ? null : fullscreen ? '退出全屏' : '进入全屏'}</Button>
+  return <div ref={root} className={`rd-resource-fullscreen${screen ? ' rd-screen-presentation' : ''}`}>
+    {screen && <div className="rd-resource-fullscreen-actions">
+      {actions}
+      {fullscreenButton}
+    </div>}
+    <FullscreenAction.Provider value={screen ? null : fullscreenButton}><ScreenPresentation.Provider value={screen}>{children}</ScreenPresentation.Provider></FullscreenAction.Provider>
   </div>
 }
 
@@ -100,7 +113,15 @@ export async function captureElement(element: HTMLElement | null, format: ImageF
 }
 
 export function parameterDefaults(parameters: ResourceParameter[]): Record<string, unknown> {
-  return Object.fromEntries(parameters.map((parameter) => [parameter.key, parameter.defaultValue ?? (parameter.type === 'multiSelect' ? [] : '')]))
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  const part = (type: string) => parts.find(item => item.type === type)?.value ?? ''
+  const today = `${part('year')}-${part('month')}-${part('day')}`
+  return Object.fromEntries(parameters.map(parameter => {
+    let value = parameter.defaultValue ?? (parameter.type === 'multiSelect' || parameter.type === 'dateRange' ? [] : '')
+    if (parameter.defaultMode === 'today') value = parameter.type === 'dateRange' ? [today, today] : parameter.type === 'month' ? today.slice(0, 7) : today
+    if (parameter.defaultMode === 'currentMonth') value = parameter.type === 'dateRange' ? [`${today.slice(0, 7)}-01`, dayjs(today).endOf('month').format('YYYY-MM-DD')] : parameter.type === 'month' ? today.slice(0, 7) : `${today.slice(0, 7)}-01`
+    return [parameter.key, value]
+  }))
 }
 
 export function ResourceParameterBar({
@@ -109,38 +130,43 @@ export function ResourceParameterBar({
   onChange,
   onSubmit,
   loading,
+  actions,
 }: {
   parameters: ResourceParameter[]
   value: Record<string, unknown>
   onChange: (value: Record<string, unknown>) => void
   onSubmit: () => void
   loading?: boolean
+  actions?: React.ReactNode
 }) {
   if (!parameters.length) {
-    return <div className="rd-config-querybar rd-config-querybar-actions"><Button type="primary" loading={loading} onClick={onSubmit}>刷新数据</Button></div>
+    return <div className="rd-config-querybar rd-config-querybar-actions"><Button type="primary" loading={loading} onClick={onSubmit}>刷新数据</Button>{actions}</div>
   }
   return (
     <div className="rd-config-querybar">
       <div className="rd-config-params">
-        {parameters.map((parameter) => {
+        {[...parameters].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map((parameter) => {
           const current = value[parameter.key]
           const set = (next: unknown) => onChange({ ...value, [parameter.key]: next })
           let control
           if (parameter.type === 'number') {
             control = <InputNumber value={typeof current === 'number' ? current : undefined} onChange={set} placeholder="请输入" />
-          } else if (parameter.type === 'date') {
-            control = <Input type="date" value={typeof current === 'string' ? current : ''} onChange={(event) => set(event.target.value)} />
+          } else if (parameter.type === 'date' || parameter.type === 'month') {
+            control = <Input type={parameter.type} value={typeof current === 'string' ? current : ''} onChange={(event) => set(event.target.value)} />
+          } else if (parameter.type === 'dateRange') {
+            control = <DatePicker.RangePicker separator="-" value={Array.isArray(current) && current.length === 2 ? [dayjs(String(current[0])), dayjs(String(current[1]))] : null} onChange={(_, dates) => set(dates)} />
           } else if (parameter.type === 'select' || parameter.type === 'multiSelect') {
             control = <Select allowClear mode={parameter.type === 'multiSelect' ? 'multiple' : undefined} value={current as string | string[] | undefined} options={(parameter.options ?? []).map((option) => ({ label: option, value: option }))} onChange={set} placeholder="请选择" />
           } else {
             control = <Input allowClear value={String(current ?? '')} onChange={(event) => set(event.target.value)} placeholder="请输入" />
           }
-          return <label className="rd-config-param" key={parameter.key}><span>{parameter.label || parameter.key}{parameter.required ? <em>*</em> : null}</span>{control}</label>
+          return <label className={`rd-config-param${parameter.type === 'dateRange' ? ' rd-param-date-range' : ''}`} key={parameter.key}><span>{parameter.label || parameter.key}{parameter.required ? <em>*</em> : null}</span>{control}</label>
         })}
       </div>
       <Space size={8} className="rd-config-query-actions">
         <Button onClick={() => onChange(parameterDefaults(parameters))}>重置</Button>
         <Button type="primary" loading={loading} onClick={onSubmit}>查询</Button>
+        {actions}
       </Space>
     </div>
   )
@@ -190,9 +216,10 @@ export function ResultTable({ result, configuredColumns, pageSize = 20 }: { resu
     rowKey={(_, index) => String(index)}
     columns={columns}
     dataSource={result.rows}
-    pagination={{ pageSize: Math.max(1, pageSize), showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }}
+    pagination={{ pageSize: Math.max(1, pageSize), hideOnSinglePage: true, showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }}
     scroll={{ x: 'max-content' }}
     summary={(currentRows) => columns.length ? <Table.Summary.Row><Table.Summary.Cell index={0} colSpan={columns.length}>当前页 {currentRows.length} 条 · 已加载 {result.rows.length} 条 · 查询总数 {result.total} 条</Table.Summary.Cell></Table.Summary.Row> : null}
   />
 }
+
 

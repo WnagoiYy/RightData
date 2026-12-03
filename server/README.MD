@@ -8,7 +8,9 @@
 
 在 `server/` 目录运行 `go run .`。默认地址为 `http://127.0.0.1:8003`。匿名 `GET /api/probe` 只返回服务标识、稳定实例 ID、API 主版本和就绪状态。
 
-首次启动自动创建 `data/system.duckdb`、启动凭据和管理员。可在首次启动前设置 `RIGHTDATA_ADMIN_USERNAME`、`RIGHTDATA_ADMIN_PASSWORD`，密码至少 12 个字符。未提供密码时生成随机密码，保护后保存在 `data/admin.credential`，不会打印到服务日志。本机管理员可读取初始凭据：
+首次启动自动创建系统库 `data/system.duckdb`、日志库 `data/log.duckdb`、启动凭据、管理员与测试用户。两个数据库各用独立随机密码，保存在受保护的 `startup.credential` 中。旧实例升级时会迁移审计、查询日志及客户端事件，并在校验后移除系统库中的旧日志表。完整实例备份应包含整个数据目录。连接管理中的“系统数据”备份仅包含系统库。
+
+可在首次启动前设置 `RIGHTDATA_ADMIN_USERNAME`、`RIGHTDATA_ADMIN_PASSWORD`，密码至少 12 个字符。未提供管理员密码时生成随机密码，保护后保存在 `data/admin.credential`，不会打印到服务日志。本机管理员可读取初始凭据：
 
 ```powershell
 $env:RIGHTDATA_PRINT_INITIAL_PASSWORD = '1'
@@ -16,7 +18,19 @@ go run .
 Remove-Item Env:RIGHTDATA_PRINT_INITIAL_PASSWORD
 ```
 
+测试用户默认名为 `test`；管理员用户名恰为 `test` 时改用 `test-user`。可用 `RIGHTDATA_TEST_PASSWORD` 指定 12–256 字符的初始密码；未指定时随机生成并保护在 `data/test.credential`。本机读取方式如下：
+
+```powershell
+$env:RIGHTDATA_PRINT_INITIAL_TEST_PASSWORD = '1'
+go run .
+Remove-Item Env:RIGHTDATA_PRINT_INITIAL_TEST_PASSWORD
+```
+
 已有实例不会因环境变量变化重置用户密码。首次登录后可通过客户端调用改密接口；上面的本机命令只用于取得初始密码。
+
+新实例首次初始化还会创建管理员和普通用户两个角色、持久化系统菜单、加密示例库 `example.duckdb`、示例查询，以及已发布的“销售脉搏”和“履约作战板”大屏。示例库归初始管理员所有，并自动登记“示例数据库”连接；`sales_orders` 表含 120 条虚构销售订单，覆盖初始化时的 UTC 日期及之前 119 天，包含订单编号、日期、地区、商品、数量、单价、金额和状态。金额使用精确小数，数据库密码独立随机生成。测试用户通过普通用户角色及其可见页面、菜单访问系统概览、数据大屏、数据查询和示例数据，无需个人数据表授权。
+
+新实例首次初始化生成角色、测试用户、示例数据和示例大屏。早于该功能的旧实例若没有身份及大屏初始化记录、没有占用默认配置 ID，且仍有启用的初始管理员，也会在升级启动时一次性补齐这些默认项。保留管理员密码、已有姓名和业务数据；测试用户名已占用时使用 `test-user` 或后续可用名称。独立升级记录支持中断恢复。正常重启不重复插入、不覆盖修改，也不恢复有完成记录后主动删除的内容；系统表结构和缺失系统菜单仍按原迁移规则处理。
 
 Windows 启动凭据使用运行账户的 DPAPI 保护。Linux/macOS 必须通过秘密注入机制设置 `RIGHTDATA_MASTER_KEY`（32 字节随机密钥的 Base64 编码）；Windows 也可显式使用该机制。完整实例恢复须保留匹配的启动凭据与保护环境；单个数据库文件的外部打开只需要数据库密码。
 
@@ -30,6 +44,9 @@ Windows 启动凭据使用运行账户的 DPAPI 保护。Linux/macOS 必须通�
 | --- | --- | --- |
 | `RIGHTDATA_ADDRESS` | `127.0.0.1:8003` | HTTP 监听地址 |
 | `RIGHTDATA_DATA_DIR` | `data` | 实例数据目录 |
+| `RIGHTDATA_ADMIN_USERNAME` | `admin` | 新实例的初始管理员用户名 |
+| `RIGHTDATA_ADMIN_PASSWORD` | 随机生成 | 新实例的初始管理员密码，至少 12 字符 |
+| `RIGHTDATA_TEST_PASSWORD` | 随机生成 | 新实例的初始测试用户密码，12–256 字符 |
 | `RIGHTDATA_QUERY_SECONDS` | `30` | 同步查询及写操作超时 |
 | `RIGHTDATA_TASK_SECONDS` | `900` | 后台任务总时限 |
 | `RIGHTDATA_MAX_UPLOAD_BYTES` | `52428800` | 单个上传文件大小 |
@@ -50,7 +67,7 @@ Windows 启动凭据使用运行账户的 DPAPI 保护。Linux/macOS 必须通�
 | 能力 | 主要入口 |
 | --- | --- |
 | 认证 | `/api/v1/auth/login`、`refresh`、`logout`、`password`、`me` |
-| 用户和授权 | `/api/v1/users`、`/{id}`、`/{userId}/grants` |
+| 用户资料和角色 | `/api/v1/users`、`/{id}`、`/{id}/roles` |
 | 数据库运维 | `/api/v1/data-files`、`/{id}/password`、`/{id}/backups`、`/{id}/download` |
 | 连接登记和解绑 | `/api/v1/connections`、`/{id}` |
 | 可访问的数据集 | `/api/v1/datasets` |
@@ -59,29 +76,42 @@ Windows 启动凭据使用运行账户的 DPAPI 保护。Linux/macOS 必须通�
 | 查询和记录事务 | `/api/v1/datasets/{datasetId}/tables/{table}/query`、`/records:mutate` |
 | 受控 SQL | `/api/v1/datasets/{datasetId}/sql:query` |
 | 共享配置和查询定义 | `/api/v1/configs`、`/{id}`、`/{id}/execute` |
-| 动态菜单和资源 | `/api/v1/menus`、`/api/v1/resources/{id}`、`/{id}/execute`、`/api/v1/resources/preview` |
-| 数据大屏版本 | `/api/v1/screens/{id}/versions`、`/{id}/publish`、`/{id}/versions/{version}/download` |
+| 菜单、角色和资源 | `/api/v1/menus`、`/permission-menus`、`/roles/{id}/menus`、`/resources/{id}`、`/{id}/execute`、`/resources/preview` |
+| 报表维护、下钻和导出 | `/api/v1/resources/{id}/records:mutate`、`/{id}/drilldown`、`/{id}/export-jobs` |
+| 数据大屏 | `/api/v1/screens`、`/screens/default`、`/screens/{id}/versions`、`/{id}/publish`、`/{id}/versions/{version}/download` |
 | 客户端更新 | `/api/v1/client-updates`、`/latest`、`/{id}/download`、`/{id}/disable` |
 | 普通文件与导入暂存 | `/api/v1/files`、`/api/v1/uploads` |
 | 后台任务 | `/api/v1/import-jobs`、`/api/v1/export-jobs`、`/api/v1/jobs/{id}` |
 | 取消和结果下载 | `/api/v1/jobs/{id}/cancel`、`/{id}/download` |
 | 运行详情和日志 | `/api/v1/health`、`logs`、`query-logs`、`client-events` |
 
+报表可直接绑定数据库和表；看板组件使用独立来源及分析配置；通报使用具名可视化或受控 SQL 来源。请求约定见 [编辑器迁移契约](../test/doc/editor-migration-contract.md)，验证与当前联调状态见 [服务端验证记录](../test/results/server-editor-migration.md)。旧查询定义资源继续兼容。
+
 完整请求字段以自动 OpenAPI 为准：`/api/swagger`、`/api/api.json`。Swagger JS/CSS 随二进制嵌入，页面、规范及静态资源均需 `docs.read`。长期 Token 不放进 URL。已登录客户端可申请 `POST /api/v1/auth/document-ticket`，然后以 `POST /api/docs/session {"ticket":"..."}` 换取仅用于文档的 HttpOnly Cookie。票据 60 秒有效且只能兑换一次，文档会话 10 分钟有效。业务 API 不接受该 Cookie，在线调试另用业务 Bearer Token；注销及撤权阻断后续访问。
 
 Access Token 有效期 15 分钟；默认记住登录的恢复凭据为 30 天，不记住登录为 1 天。恢复时轮换 Access/Refresh Token，注销撤销服务器会话，权限每次请求重新读取。登录密码使用 PBKDF2-SHA256，Token 只存哈希。
 
-`GET /api/v1/auth/me` 保持 `id`、`username`、`permissions`、`disabled` 平铺字段，并返回字符串 `authzRevision`。用户能力或表级行列授权变更都会推进这个实例级版本；客户端定时或窗口聚焦时发现版本变化，应清理旧业务展示并按当前权限重新取数。版本为全局值，其他用户授权变化也可能触发刷新；客户端只比较是否变化，不转为 JavaScript 数字。
+`GET /api/v1/auth/me` 保持 `id`、`username`、`permissions`、`disabled` 平铺字段，并返回用户资料、`directPermissions`、`roleIds`、`menuIds` 和字符串 `authzRevision`。资料以 `displayName` 为主，`nickname` 是同值兼容别名；还包括联系方式、地区、地址、组织、层级、备注，以及只读的 `builtin/createdAt/updatedAt`。本人可通过 `PATCH /api/v1/users/{id}` 更新资料，用户管理员可同时更新授权；省略字段保持不变，显式空字符串清空资料字段。
+
+`permissions` 是附加权限、所有启用角色权限和已授权菜单所需能力合并后，按菜单范围过滤的结果。编辑用户时应将 `directPermissions` 作为 `permissions` 提交，避免把角色继承权限固化到用户。用户能力、角色或菜单变更都会推进这个实例级版本；客户端定时或窗口聚焦时发现版本变化，应清理旧业务展示并按当前权限重新取数。版本为全局值，其他用户授权变化也可能触发刷新；客户端只比较是否变化，不转为 JavaScript 数字。
 
 ## 权限与事务
 
 全局能力包括 `data.read`、`data.write`、`data.export`、`schema.manage`、`sql.execute`、`datasets.manage`、`datasets.password`、`datasets.download`、`files.read`、`files.write`、`jobs.read`、`jobs.cancel`、`config.read`、`config.write`、`resources.read`、`docs.read`、`logs.read`、`users.manage`、`system.manage`。`*` 是实例管理员。
 
-数据访问还需要数据集、表级授权，包含 `operations`（read/write/export/schema）、`columns` 和 `rowFilter`。每份授权的列与行范围保持绑定，不能拼接出更大权限；行筛选在聚合、排序和分页前生效，更新检查原记录与修改后记录。普通文件及数据库文件管理另校验归属，系统库及其备份需系统管理权限。查询权限不会授予完整库文件或密码。
+业务数据不再要求个人数据集、表、行或列授权。读取由当前可见页面或有效资源菜单提供的 `data.read` 能力控制；写入、导出和结构变更分别要求角色能力 `data.write`、`data.export` 和 `schema.manage`，实例管理员的 `*` 仍可覆盖这些能力。接口请求中的筛选、资源绑定和查询定义条件仍作为业务条件执行。既有 `grants` 记录只为旧实例兼容保留存储，不参与查询、写入、导出或结构授权，也不再作为公开授权配置方式。普通文件及数据库文件管理仍校验归属，系统库及其备份需系统管理权限；数据读取能力不会授予完整库文件或密码。
 
 记录写入、结构变更、共享配置保存及后台任务通过 HTTP 请求头 `Idempotency-Key` 传入幂等标识。业务写入与提交凭据同事务提交；同键同请求返回原结果，异体冲突返回 409。配置保存还需 `version`，初次为 0，后续携带读取版本。
 
-共享配置支持 report/dashboard/h5/screen/query/settings/menu/role 类型的 JSON 文档。role 配置不会自动改变服务端授权；实际用户授权由用户管理接口维护。查询定义运行时仍校验调用者数据权限，定义保存不会授予 SQL 工作台权限。
+共享配置支持 report/dashboard/h5/screen/query/settings/menu/role 类型的 JSON 文档。角色查看、创建、修改、删除要求 `users.manage`；只有 `config.write` 的用户不能修改角色或通过变更配置类型覆盖角色。用户管理接口通过 `roleIds` 分配角色：省略该字段保留原分配，空数组清除分配。角色停用或删除后，下一次服务端鉴权即不再继承其权限。
+
+独立授权入口：`PUT /api/v1/users/{id}/roles` 只更新角色关系，接收 `roleIds` 与 `expectedRoleIds`，并发变更返回 409，不修改账号状态或附加权限。`GET /api/v1/permission-menus` 返回内置页面和动态业务菜单目录；`PUT /api/v1/roles/{id}/menus` 接收 `menuIds` 与角色 `version`，保存菜单授权并保留角色其他字段。客户端分别提供“用户角色”和“菜单权限”页面，服务端同步检查相应页面权限。
+
+角色 `menuIds` 使用 `page:<页面标识>` 和 `menu:<配置 ID>`；空数组表示不授予菜单，省略字段的旧角色延续按功能权限开放菜单的行为。已有用户附加权限独立保留；实例管理员始终拥有全部入口。新角色默认菜单为空，多个启用角色的菜单取并集；勾选业务父菜单允许其有效子菜单，但仍受菜单启用状态、原有角色限制、资源权限和所需能力约束。授权每次请求重新计算，撤销无需重新登录。
+
+菜单可通过 `roleIds` 限制允许访问的角色，并继续校验菜单权限及上级菜单。菜单列表、资源直达和资源取数都由服务端验证访问条件；隐藏客户端入口不能代替授权检查。查询定义运行时仍校验调用者的读取能力并执行定义内业务条件，定义保存不会授予 SQL 工作台权限。
+
+内置页面和分组也保存为 `kind=menu` 的共享配置，稳定 ID 分别为 `page:<route key>` 与 `group:<group key>`。系统菜单允许修改名称、排序、启用状态、角色限制及页面所属系统分组；类型、页面 key、所需权限和资源绑定不可改，内置项不可删除。`GET /api/v1/menus` 的 `systemItems` 返回当前用户可见的系统导航，`items` 继续返回动态资源菜单。`page:overview` 参与授权；`page:screen-resources` 保留路由 key，名称为“大屏配置”，位于配置管理分组。完整契约见 [新实例、用户资料、系统菜单与默认大屏](docs/bootstrap-and-access.md)。
 
 受控 SQL 在词法解析阶段限制为 64 KiB、4096 个词法单元和 32 层括号嵌套，超限会在进入 DuckDB 前拒绝。语句过长返回 `413/sql_too_large`，词法单元或嵌套超限返回 `400/sql_too_complex`。
 
@@ -91,15 +121,17 @@ Access Token 有效期 15 分钟；默认记住登录的恢复凭据为 30 天�
 
 报表、看板、H5 和大屏的 JSON 配置包含 `enabled`、`permissions`、`definitionIds`，其余布局字段由客户端定义。`permissions` 为全部必须具备的权限标识，可使用业务自定义权限；未设置 `enabled:true` 的资源视为草稿。查询定义也可指定 `permissions`，运行时再次校验。
 
-每份 menu 配置对应一个菜单项，包含 `enabled`、`permissions`、`parentId`、`order`、`resourceId`、`resourceKind`；无资源绑定的项用作分组。普通用户需具备 `resources.read`，且资源与至少一个菜单绑定同时有效。服务端逐层校验祖先菜单，拒绝循环、缺失或停用的路径。取数只允许资源 `definitionIds` 中的查询，并继续执行查询定义与实际数据权限检查；每次请求重读当前状态。
+每份 menu 配置对应一个菜单项，包含 `enabled`、`permissions`、`parentId`、`order`、`resourceId`、`resourceKind`；无资源绑定的项用作分组。普通用户需具备 `resources.read`，且资源与至少一个菜单绑定同时有效。服务端逐层校验祖先菜单，拒绝循环、缺失或停用的路径。取数只允许资源 `definitionIds` 中的查询，并继续检查定义权限、`data.read` 能力和业务筛选；每次请求重读当前状态。
 
-`config.write` 是全局配置编辑和预览权限，可预览停用、未挂载或尚未保存的资源，但不会扩大数据权限。预览请求的 `body` 只在本次请求使用，不保存；省略 `body` 时按 `id` 预览已保存配置。普通资源查看者使用菜单及资源接口；原始配置列表需要 `config.read`，其中非 query 配置还需 `config.write`，避免通过配置列表绕过菜单访问限制。
+`config.write` 提供配置编辑和预览能力，显式分配菜单的账号还需对应配置页面权限，可预览停用、未挂载或尚未保存的资源，但不会授予 `data.read`。预览请求的 `body` 只在本次请求使用，不保存；省略 `body` 时按 `id` 预览已保存配置。普通资源查看者使用菜单及资源接口；原始配置列表需要 `config.read`，其中非 query 配置还需 `config.write`，避免通过配置列表绕过菜单访问限制。
 
 例如，保存 query 配置时其 `body` 可为 `{"datasetId":"sales-db","sql":"SELECT region,SUM(amount) AS total FROM sales WHERE region=:region GROUP BY region","permissions":["sales.view"]}`。资源配置使用 `{"enabled":true,"permissions":["sales.view"],"definitionIds":["sales-query"],"layout":{}}`，菜单配置使用 `{"enabled":true,"resourceId":"sales-report","resourceKind":"report","order":1}`。运行时只提交绑定的 `definitionId` 和 `params`；客户端不能替换已保存 SQL。
 
 ## 数据大屏静态包
 
-大屏使用 `kind=screen` 配置与相同的菜单、查询绑定及行列权限。以 `config.write` 上传含根清单 `manifest.json` 的成品 ZIP，服务验证完整性后保存不可变版本；上传不自动发布。同 ID、版本和 ZIP 字节的重试返回原版本，不同内容返回 409。发布或回退通过 `expectedRevision` 与 `Idempotency-Key` 在同一事务中提交。
+`GET /api/v1/screens` 返回当前用户可访问的已启用、已发布大屏，以及 `defaultScreenId` 和默认设置的乐观版本；已配置默认项不可用时回退到列表第一项。`PUT /api/v1/screens/default` 需要 `config.write`、“大屏配置”菜单、`version` 和 `Idempotency-Key`，且目标大屏必须启用、发布、绑定在完整启用菜单链上并通过文件校验。保存结果位于 `system:screen-default`，不能通过通用配置接口改写或删除。
+
+大屏使用 `kind=screen` 配置与相同的菜单、查询绑定及读取能力检查。以 `config.write` 上传含根清单 `manifest.json` 的成品 ZIP，服务验证完整性后保存不可变版本；上传不自动发布。同 ID、版本和 ZIP 字节的重试返回原版本，不同内容返回 409。发布或回退通过 `expectedRevision` 与 `Idempotency-Key` 在同一事务中提交。
 
 普通用户只可查看和下载当前已发布且资源、菜单链均授权的版本；未发布资源不出现在普通菜单中。配置人员可下载历史版本进行预览，无需普通文件权限。下载支持 SHA-256 ETag、Range 和 If-Range。服务端只保存和分发 ZIP，不执行或托管其中脚本。
 
@@ -125,6 +157,10 @@ ZIP 最多 50 MiB（实例上传限制更低时取较低值），最多 2048 个
 
 导出在一个快照内逐行读取，分块生成不可变 NDJSON。首记录给出字段与类型，行块带序号，末记录给出完成状态和行数；下载提供 ETag、长度和 HTTP Range。BIGINT/HUGEINT/DECIMAL 为十进制字符串，无时区时间戳保留日期时间语义。普通查询分页上限不限制导出。
 
+任务所有者可凭对应业务能力读取进度和取消自己的任务，无须额外取得 `jobs.read` 或 `jobs.cancel`：通用导出检查 `data.export` 与数据管理页面；报表导出检查 `data.export`、当前报表菜单、启用状态及 `canDownload`；导入检查 `data.write` 与导入/数据管理页面；备份检查 `datasets.manage`、数据库页面及源文件归属。这些检查每次请求重新执行，业务访问被撤销后不再提供该入口。报表内容修改后仍可查看已提交任务的状态，下载继续严格校验原报表版本、授权修订号和结果期限。
+
+独立授予的 `jobs.read`、`jobs.cancel` 保留原有作用；访问他人任务仍同时要求对应任务能力和 `system.manage`。读取或取消任务不会授予下载结果权限，也不会重新执行任务。普通角色无需为了完成业务导出而增加管理权限。
+
 客户端生成或保存导出文件后，以原任务所属用户的业务会话向 `POST /api/v1/client-events` 补报：
 
 ```json
@@ -145,7 +181,7 @@ ZIP 最多 50 MiB（实例上传限制更低时取较低值），最多 2048 个
 
 `GET /api/v1/jobs/{id}` 对导出任务返回 `clientReport`。尚无报告时其 `outcome` 为 `unknown`；收到报告后给出当前事件的 `eventId`、`stage`、`outcome`、`occurredAt`、`receivedAt`。该报告不修改服务端任务 `state`。具有 `logs.read` 的用户可通过 `GET /api/v1/client-events` 检索事件明细，包括 `eventId`、发生时间、接收时间及是否曾应用为最新报告。90 天审计清理只删除通用审计行，事件回执及最新客户端报告继续保留，后续重试仍返回原确认。客户端在收到确认前应把完整事件持久化；补报失败不改变已完成的导出或本地文件。
 
-导入暂存不可替换，任务绑定内容哈希。下载再次检查数据权限和授权版本，任何授权变更都使旧导出保守失效，须重新创建。重启通过业务库提交记录核实任务，不自动重跑未知写入。已提交成功的操作不能再标记为取消。
+导入暂存不可替换，任务绑定内容哈希。下载再次检查当前读取、导出能力和授权版本，任何授权变更都使旧导出保守失效，须重新创建。重启通过业务库提交记录核实任务，不自动重跑未知写入。已提交成功的操作不能再标记为取消。
 
 备份使用 DuckDB 受控连接复制至新的原生加密库，校验后登记并沿用源库密码；在线库下载通过一致快照交付。运行中的系统库不可删除或上传覆盖。
 
@@ -165,4 +201,4 @@ SQL 工作台当前支持单表 SELECT、字段投影、命名参数、布尔筛
 
 已启动实例的本机冒烟检查：在 `server/` 执行 `go run ../test/smoke/main.go`。它读取本机初始凭据完成探测、登录、健康检查和注销，只打印状态。已修改初始密码的实例应通过客户端或自备安全凭据检查。
 
-基线结果及未测试项见 `test/results/server-validation.md`；大屏协议合入后的 38 项全量竞态回归、独立联调实例和边界见 `test/results/server-screen-validation.md`。
+初始化、完整资料、系统菜单、默认大屏和简化数据权限已通过 52 项全量竞态回归（322.560 秒，无竞态告警）、静态检查和服务端构建，见 [本轮验收报告](../test/results/server-bootstrap-validation.md)。客户端构建和相关页面用例通过；18006 隔离实例的现场 HTTP 检查、真实桌面正常流程 9 组及强制重载对照 9 组均通过，已验证新账号仅分配角色即可取数。本轮未推送。基线及大屏早期记录见 `test/results/server-validation.md` 和 `test/results/server-screen-validation.md`，旧个人行列授权语义已被本轮要求取代。

@@ -1,8 +1,10 @@
-import { Button, Input, Select } from 'antd'
+import { Button, Collapse, Modal, Empty, Input, Select, Table, Tag, Tooltip } from 'antd'
+import type { ColumnsType } from 'antd/es/table'
+import { FilterField } from '../../components/FilterField'
 import { ReloadOutlined } from '@ant-design/icons'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { encodePath, errorMessage } from './data-utils'
-import type { DataApi, DataJob } from './types'
+import { encodePath, errorMessage, jobStateText, parseJobProgress, parseJobResult } from './data-utils'
+import type { DataApi, DataJob, DatasetSummary } from './types'
 
 export type JobReference = {
   jobId: string
@@ -100,6 +102,7 @@ export function useRecoverableJob({
   const [references, setReferences] = useState<JobReference[]>([])
   const [activeId, setActiveId] = useState('')
   const [recovering, setRecovering] = useState(false)
+  const [noticeRevision, setNoticeRevision] = useState(0)
   const scopeRef = useRef(taskScope)
   const referencesRef = useRef(references)
   const jobRef = useRef<DataJob | null>(null)
@@ -136,11 +139,11 @@ export function useRecoverableJob({
     replaceReferences(referencesRef.current.filter((item) => item.jobId !== jobId))
   }, [replaceReferences])
 
-  const requestJob = useCallback(async (jobId: string, label: string | undefined, mode: 'select' | 'poll') => {
+  const requestJob = useCallback(async (jobId: string, label: string | undefined, mode: 'select' | 'restore' | 'poll') => {
     const id = jobId.trim()
     if (!id || !canReadJobs) return
     if (id.length > 128) {
-      if (mode === 'select') {
+      if (mode !== 'poll') {
         requestSequenceRef.current += 1
         activeIdRef.current = ''
         setActiveId('')
@@ -153,7 +156,7 @@ export function useRecoverableJob({
     const requestScope = taskScope
     const requestSequence = ++requestSequenceRef.current
     const preserveCurrent = jobRef.current?.id === id
-    if (mode === 'select') {
+    if (mode !== 'poll') {
       activeIdRef.current = id
       setActiveId(id)
       if (!preserveCurrent) setJob(null)
@@ -177,6 +180,9 @@ export function useRecoverableJob({
         label: label || resolveLabelRef.current?.(current, existing) || existing?.label || fallbackLabel,
       })
       setJob(current)
+      if (mode === 'select' || (mode === 'restore' && !['succeeded', 'failed', 'canceled', 'expired'].includes(current.state))) {
+        setNoticeRevision(value => value + 1)
+      }
       recoveredRef.current?.(current, reference)
     } catch (error) {
       if (scopeRef.current !== requestScope || requestSequenceRef.current !== requestSequence || activeIdRef.current !== id) return
@@ -188,7 +194,7 @@ export function useRecoverableJob({
         forgetReference(id)
         onError(status === 404 ? '任务不存在' : '无权读取该任务')
       } else {
-        if (mode === 'select' && !preserveCurrent) {
+        if (mode !== 'poll' && !preserveCurrent) {
           activeIdRef.current = ''
           setActiveId('')
         }
@@ -208,22 +214,23 @@ export function useRecoverableJob({
     setJob(null)
     setActiveId('')
     setRecovering(false)
+    setNoticeRevision(0)
     const next = readJobReferences(taskScope, kind).filter((item) => item.kind === kind)
     referencesRef.current = next
     setReferences(next)
-    if (canReadJobs && next[0]) void recover(next[0].jobId, next[0].label)
+    if (canReadJobs && next[0]) void requestJob(next[0].jobId, next[0].label, 'restore')
     return () => {
       requestSequenceRef.current += 1
       activeIdRef.current = ''
     }
-  }, [canReadJobs, kind, recover, setJob, taskScope])
+  }, [canReadJobs, kind, requestJob, setJob, taskScope])
 
   useEffect(() => {
     if (!job || ['succeeded', 'failed', 'canceled', 'expired'].includes(job.state) || !canReadJobs) return
     const jobId = job.id
     const timer = window.setTimeout(() => {
       if (activeIdRef.current === jobId) void poll(jobId)
-    }, 1400)
+    }, document.hidden ? 5000 : 1400)
     return () => window.clearTimeout(timer)
   }, [canReadJobs, job, poll])
 
@@ -239,6 +246,7 @@ export function useRecoverableJob({
     setJob(submitted)
     setActiveId(submitted.id)
     setRecovering(false)
+    setNoticeRevision(value => value + 1)
     recoveredRef.current?.(submitted, reference)
   }, [kind, rememberReference, setJob])
 
@@ -257,14 +265,114 @@ export function useRecoverableJob({
     activeId,
     activeReference: references.find((item) => item.jobId === activeId),
     recovering,
+    noticeRevision,
     recover,
     rememberSubmitted,
     clearCurrent,
   }
 }
 
+type HistoryStatus = { job?: DataJob; error?: string }
+type DataJobHistoryProps = {
+  kind: 'import' | 'export'
+  api: DataApi
+  references: JobReference[]
+  datasets: DatasetSummary[]
+  taskScope?: string
+}
+
+function JobHistoryTable({ kind, api, references, datasets }: DataJobHistoryProps) {
+  const kindLabel = kind === 'import' ? '导入' : '导出'
+  const [statuses, setStatuses] = useState<Record<string, HistoryStatus>>({})
+  const idsKey = JSON.stringify(references.map(item => item.jobId).sort())
+
+  useEffect(() => {
+    const controller = new AbortController()
+    let timer: number | undefined
+    setStatuses({})
+    const refresh = async (ids: string[]) => {
+      const pending = await Promise.all(ids.map(async (id) => {
+        try {
+          const job = await api.request<DataJob>(`/api/v1/jobs/${encodePath(id)}`, { signal: controller.signal })
+          if (controller.signal.aborted) return undefined
+          if (job.kind !== kind || job.id !== id) {
+            setStatuses(current => ({ ...current, [id]: { error: '任务类型不匹配' } }))
+            return undefined
+          }
+          setStatuses(current => ({ ...current, [id]: { job } }))
+          return job.state === 'queued' || job.state === 'running' ? id : undefined
+        } catch (error) {
+          if (controller.signal.aborted) return undefined
+          const status = accessStatus(error)
+          setStatuses(current => ({ ...current, [id]: { error: status === 404 ? '任务不存在' : status === 403 ? '无权读取' : '读取失败' } }))
+          return status === 404 || status === 403 ? undefined : id
+        }
+      }))
+      const next = pending.filter((id): id is string => Boolean(id))
+      if (!controller.signal.aborted && next.length) timer = window.setTimeout(() => { void refresh(next) }, document.hidden ? 5000 : 2000)
+    }
+    void refresh(JSON.parse(idsKey) as string[])
+    return () => { controller.abort(); window.clearTimeout(timer) }
+  }, [api, idsKey, kind])
+
+  const renderRowCount = (item: JobReference, field: string) => {
+    const job = statuses[item.jobId]?.job
+    const result = parseJobResult(job?.result)
+    const value = result?.[field] ?? (job?.state === 'succeeded' && result ? 0 : undefined)
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value.toLocaleString('zh-CN') : '—'
+  }
+
+  const columns: ColumnsType<JobReference> = [
+      { title: '数据集', key: 'dataset', width: 165, ellipsis: true, render: (_, item) => {
+        const id = statuses[item.jobId]?.job?.datasetId
+        return datasets.find(dataset => dataset.id === id)?.name || id || '—'
+      } },
+      { title: '目标表', dataIndex: 'label', width: 165, ellipsis: true },
+      { title: '提交时间', dataIndex: 'createdAt', width: 190, align: 'center', render: (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false }) },
+      { title: `${kindLabel}状态`, key: 'status', width: 130, align: 'center', render: (_, item) => {
+        const status = statuses[item.jobId]
+        if (!status) return <Tag>读取中</Tag>
+        if (!status.job) return <Tag color="warning">{status.error}</Tag>
+        const { job } = status
+        const percent = parseJobProgress(job.progress).percent
+        const color = job.state === 'succeeded' ? 'success' : job.state === 'failed' ? 'error' : job.state === 'running' || job.state === 'queued' ? 'processing' : 'default'
+        return <Tooltip title={job.error}><Tag color={color}>{jobStateText(job.state)}{job.state === 'running' && typeof percent === 'number' && Number.isFinite(percent) ? ` ${Math.round(Math.max(0, Math.min(100, percent)))}%` : ''}</Tag></Tooltip>
+      } },
+  ]
+  if (kind === 'import') columns.push(
+    { title: '新增行数', key: 'inserted', width: 90, align: 'right', render: (_, item) => renderRowCount(item, 'insertedRows') },
+    { title: '更新行数', key: 'updated', width: 90, align: 'right', render: (_, item) => renderRowCount(item, 'updatedRows') },
+    { title: '跳过行数', key: 'skipped', width: 90, align: 'right', render: (_, item) => renderRowCount(item, 'skippedRows') },
+  )
+  else columns.push({ title: '导出行数', key: 'total', width: 100, align: 'right', render: (_, item) => renderRowCount(item, 'totalRows') })
+
+  return <Table<JobReference>
+    className="rd-job-history-table"
+    data-testid={`${kind}-job-recovery`}
+    rowKey="jobId"
+    size="small"
+    bordered
+    pagination={false}
+    dataSource={[...references].sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt))}
+    locale={{ emptyText: `暂无${kindLabel}记录` }}
+    scroll={{ x: kind === 'import' ? 920 : 750, y: 'min(320px, calc(100dvh - 220px))' }}
+    columns={columns}
+  />
+}
+
+export function DataJobHistory({ kind, api, references, datasets, taskScope }: DataJobHistoryProps) {
+  const [open, setOpen] = useState(false)
+  const kindLabel = kind === 'import' ? '导入' : '导出'
+  return <>
+    <Button data-testid={`${kind}-job-history`} onClick={() => setOpen(true)}>{kindLabel}记录</Button>
+    <Modal title={`${kindLabel}记录`} open={open} onCancel={() => setOpen(false)} width={kind === 'import' ? 1000 : 850} footer={null} destroyOnHidden>
+      {open && <JobHistoryTable key={`${taskScope}:${kind}`} kind={kind} api={api} references={references} datasets={datasets} />}
+    </Modal>
+  </>
+}
+
 type JobRecoveryControlsProps = {
-  kind: 'import' | 'export' | 'backup'
+  kind: 'backup'
   kindLabel: string
   references: JobReference[]
   activeId: string
@@ -274,37 +382,42 @@ type JobRecoveryControlsProps = {
 
 export function JobRecoveryControls({ kind, kindLabel, references, activeId, recovering, onRecover }: JobRecoveryControlsProps) {
   const [manualId, setManualId] = useState('')
+  const [open, setOpen] = useState(false)
   const submitManual = () => {
     const id = manualId.trim()
     if (!id) return
     onRecover(id)
+    setOpen(false)
     setManualId('')
   }
-  return <div className="rd-job-recovery" data-testid={`${kind}-job-recovery`}>
+  return <><Button data-testid={`${kind}-job-history`} onClick={() => setOpen(true)}>{kindLabel}记录</Button><Modal title={`${kindLabel}记录`} open={open} onCancel={() => setOpen(false)} width={600} footer={null}><div className="rd-job-recovery" data-testid={`${kind}-job-recovery`}>
+    {!references.length && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={`暂无${kindLabel}记录`} />}
+    <FilterField label="处理记录">
     <Select
       data-testid={`${kind}-recent-jobs`}
       size="small"
       aria-label={`${kindLabel}最近任务`}
       value={activeId || undefined}
-      placeholder="最近任务"
+      placeholder="选择记录查看进度"
       loading={recovering}
       options={references.map((item) => ({
         value: item.jobId,
         label: `${item.label} · ${new Date(item.createdAt).toLocaleString('zh-CN', { hour12: false })}`,
       }))}
-      onChange={(id) => onRecover(id, references.find((item) => item.jobId === id)?.label)}
+      onSelect={(id) => { onRecover(id, references.find((item) => item.jobId === id)?.label); setOpen(false) }}
     />
-    <Input.Search
+    </FilterField>
+    <Collapse ghost items={[{ key: 'lookup', label: '按任务编号查找', children: <FilterField label="任务编号"><Input.Search
       data-testid={`${kind}-job-id`}
       size="small"
       aria-label={`${kindLabel}任务 ID`}
       value={manualId}
-      placeholder="任务 ID"
-      enterButton={<span data-testid={`${kind}-job-recover`}>恢复</span>}
+      placeholder="输入任务编号"
+      enterButton={<span data-testid={`${kind}-job-recover`}>查看进度</span>}
       loading={recovering}
       onChange={(event) => setManualId(event.target.value)}
       onSearch={submitManual}
-    />
-    <Button data-testid={`${kind}-job-refresh`} size="small" aria-label={`刷新${kindLabel}任务`} icon={<ReloadOutlined />} disabled={!activeId || recovering} onClick={() => onRecover(activeId)} />
-  </div>
+    /></FilterField> }]} />
+    <Button data-testid={`${kind}-job-refresh`} size="small" aria-label={`刷新${kindLabel}任务`} icon={<ReloadOutlined />} disabled={!activeId || recovering} onClick={() => { onRecover(activeId); setOpen(false) }} />
+  </div></Modal></>
 }

@@ -2,8 +2,19 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import App from "./Application";
 
+class StartupBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidMount() { window.dispatchEvent(new Event('rightdata:mounted')); }
+  render() {
+    return this.state.failed
+      ? <div className="boot-shell boot-failed" role="alert">界面加载失败<button onClick={() => window.location.reload()}>重新加载</button></div>
+      : this.props.children;
+  }
+}
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
-    <App />
+    <StartupBoundary><App /></StartupBoundary>
   </React.StrictMode>,
 );

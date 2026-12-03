@@ -1,3 +1,4 @@
+import { bulletinRuntime } from './bulletin-runtime'
 import type {
   BulletinBody,
   DashboardBody,
@@ -23,7 +24,7 @@ export const KIND_LABELS: Record<WorkspaceKind, string> = {
   menu: '菜单',
   bulletin: '通报',
   query: '查询定义',
-  role: '角色配置',
+  role: '角色',
 }
 
 export function toServerKind(kind: Exclude<WorkspaceKind, 'all'>): ServerConfigKind {
@@ -72,34 +73,32 @@ export function policyOf(body: unknown): ResourcePolicy {
   const value = asObject(body)
   return {
     enabled: value.enabled === true,
-    permissions: stringArray(value.permissions),
     definitionIds: stringArray(value.definitionIds),
   }
 }
 
 export function emptyBody(kind: Exclude<WorkspaceKind, 'all'>): ReportBody | DashboardBody | ScreenBody | MenuBody | BulletinBody | QueryDefinitionBody | RoleBody {
-  if (kind === 'query') return { datasetId: '', sql: 'SELECT 1 AS value', permissions: [] }
-  if (kind === 'role') return { description: '', permissions: [] }
+  if (kind === 'query') return { datasetId: '', sql: 'SELECT 1 AS value' }
+  if (kind === 'role') return { description: '', permissions: [], menuIds: [] }
   if (kind === 'menu') {
-    return { enabled: true, permissions: [], parentId: '', order: 0, resourceId: '', resourceKind: '' }
+    return { enabled: true, parentId: '', order: 0, resourceId: '', resourceKind: '' }
   }
   if (kind === 'dashboard') {
-    return { enabled: false, permissions: [], definitionIds: [], description: '', theme: 'light', refreshSeconds: 0, parameters: [], widgets: [] }
+    return { enabled: false, definitionIds: [], description: '', theme: 'light', refreshSeconds: 0, parameters: [], widgets: [] }
   }
   if (kind === 'screen') {
-    return { enabled: false, permissions: [], definitionIds: [], parameters: [] }
+    return { enabled: false, definitionIds: [], parameters: [] }
   }
   if (kind === 'bulletin') {
     return {
       enabled: false,
-      permissions: [],
       definitionIds: [],
       description: '',
       parameters: [],
       html: '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:32px;font-family:system-ui;color:#172033;background:#fff}h1{font-size:28px;margin:0 0 16px}.metric{font-size:40px;font-weight:700;color:#2458d3}</style></head><body><h1>数据通报</h1><div id="value" class="metric">--</div><script>window.addEventListener("rightdata:init",()=>{});</script></body></html>',
     }
   }
-  return { enabled: false, permissions: [], definitionIds: [], description: '', primaryDefinitionId: '', parameters: [], columns: [], pageSize: 20 }
+  return { enabled: false, definitionIds: [], source: { datasetId: '', table: '' }, fields: [], canDownload: true, canSearch: true, canAdd: false, canEdit: false, canDelete: false, useSummary: false, canDrillDown: false, pageSize: 50 }
 }
 
 export function normalizeResourceKind(value: unknown): ResourceKind | '' {
@@ -133,9 +132,12 @@ export function findLatest(items: SharedConfig[], id: string): SharedConfig | un
 
 export function sandboxDocument(html: string, channel: string): string {
   const csp = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; object-src 'none'; frame-src 'none'; child-src 'none'; form-action 'none'; base-uri 'none'"
-  const bridge = `<script>(function(){const channel=${JSON.stringify(channel)};const pending=new Map();let sequence=0;function send(message){parent.postMessage(Object.assign({channel:channel},message),'*')}function capture(requestId,format){const root=document.documentElement;const body=document.body;const width=Math.max(root.scrollWidth,root.clientWidth,body?body.scrollWidth:0,1);const height=Math.max(root.scrollHeight,root.clientHeight,body?body.scrollHeight:0,1);const clone=root.cloneNode(true);clone.setAttribute('xmlns','http://www.w3.org/1999/xhtml');clone.querySelectorAll('script,meta[http-equiv="Content-Security-Policy"]').forEach(function(node){node.remove()});const source=new XMLSerializer().serializeToString(clone);const svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+width+'" height="'+height+'"><foreignObject width="100%" height="100%">'+source+'</foreignObject></svg>';const image=new Image();image.onload=function(){try{const scale=Math.max(.1,Math.min(2,8192/Math.max(width,height)));const canvas=document.createElement('canvas');canvas.width=Math.ceil(width*scale);canvas.height=Math.ceil(height*scale);const context=canvas.getContext('2d');if(!context)throw new Error('无法创建图片画布');let background=getComputedStyle(body||root).backgroundColor;if(!background||background==='transparent'||background==='rgba(0, 0, 0, 0)')background='#fff';context.fillStyle=background;context.fillRect(0,0,canvas.width,canvas.height);context.scale(scale,scale);context.drawImage(image,0,0,width,height);send({type:'rightdata:capture-result',requestId:requestId,dataUrl:canvas.toDataURL(format==='jpeg'?'image/jpeg':'image/png',.92)})}catch(error){send({type:'rightdata:capture-result',requestId:requestId,error:String(error&&error.message||error)})}};image.onerror=function(){send({type:'rightdata:capture-result',requestId:requestId,error:'通报图片生成失败'})};image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg)}window.rightData=Object.freeze({query:function(definitionId,params){return new Promise(function(resolve,reject){const requestId=String(++sequence);pending.set(requestId,{resolve:resolve,reject:reject});send({type:'rightdata:query',requestId:requestId,definitionId:String(definitionId||''),params:params||{}})})}});addEventListener('message',function(event){const message=event.data||{};if(message.channel!==channel)return;if(message.type==='rightdata:result'){const task=pending.get(String(message.requestId||''));if(!task)return;pending.delete(String(message.requestId||''));message.error?task.reject(new Error(String(message.error))):task.resolve(message.data)}if(message.type==='rightdata:params'){window.rightDataParams=message.params||{};window.dispatchEvent(new CustomEvent('rightdata:params',{detail:window.rightDataParams}))}if(message.type==='rightdata:capture')capture(String(message.requestId||''),message.format==='jpeg'?'jpeg':'png')});addEventListener('DOMContentLoaded',function(){send({type:'rightdata:ready'});window.dispatchEvent(new CustomEvent('rightdata:init'))})})();</script>`
-  const head = `<meta http-equiv="Content-Security-Policy" content="${csp}">${bridge}`
+  const bridge = `<script>(function(){const channel=${JSON.stringify(channel)};const pending=new Map();const localCaptures=new Map();let sequence=0;function send(message){if(message.type==='rightdata:capture-result'&&localCaptures.has(message.requestId)){const task=localCaptures.get(message.requestId);localCaptures.delete(message.requestId);message.error?task.reject(new Error(message.error)):task.resolve(message.dataUrl);return}parent.postMessage(Object.assign({channel:channel},message),'*')}function capture(requestId,format){const root=document.documentElement;const body=document.body;const width=Math.max(root.scrollWidth,root.clientWidth,body?body.scrollWidth:0,1);const height=Math.max(root.scrollHeight,root.clientHeight,body?body.scrollHeight:0,1);const clone=root.cloneNode(true);clone.setAttribute('xmlns','http://www.w3.org/1999/xhtml');clone.querySelectorAll('script,meta[http-equiv="Content-Security-Policy"]').forEach(function(node){node.remove()});const source=new XMLSerializer().serializeToString(clone);const svg='<svg xmlns="http://www.w3.org/2000/svg" width="'+width+'" height="'+height+'"><foreignObject width="100%" height="100%">'+source+'</foreignObject></svg>';const image=new Image();image.onload=function(){try{const scale=Math.max(.1,Math.min(2,8192/Math.max(width,height)));const canvas=document.createElement('canvas');canvas.width=Math.ceil(width*scale);canvas.height=Math.ceil(height*scale);const context=canvas.getContext('2d');if(!context)throw new Error('无法创建图片画布');let background=getComputedStyle(body||root).backgroundColor;if(!background||background==='transparent'||background==='rgba(0, 0, 0, 0)')background='#fff';context.fillStyle=background;context.fillRect(0,0,canvas.width,canvas.height);context.scale(scale,scale);context.drawImage(image,0,0,width,height);send({type:'rightdata:capture-result',requestId:requestId,dataUrl:canvas.toDataURL(format==='jpeg'?'image/jpeg':'image/png',.92)})}catch(error){send({type:'rightdata:capture-result',requestId:requestId,error:String(error&&error.message||error)})}};image.onerror=function(){send({type:'rightdata:capture-result',requestId:requestId,error:'通报图片生成失败'})};image.src='data:image/svg+xml;charset=utf-8,'+encodeURIComponent(svg)}window.rightData=Object.freeze({capture:function(options){return new Promise(function(resolve,reject){const id='local-'+String(++sequence);localCaptures.set(id,{resolve:resolve,reject:reject});capture(id,options&&options.type==='jpeg'?'jpeg':'png')})},querySource:function(sourceKey,params){return new Promise(function(resolve,reject){const requestId=String(++sequence);pending.set(requestId,{resolve:resolve,reject:reject});send({type:'rightdata:query',requestId:requestId,sourceKey:String(sourceKey||''),params:params||{}})})},query:function(definitionId,params){return new Promise(function(resolve,reject){const requestId=String(++sequence);pending.set(requestId,{resolve:resolve,reject:reject});send({type:'rightdata:query',requestId:requestId,definitionId:String(definitionId||''),params:params||{}})})}});addEventListener('message',function(event){const message=event.data||{};if(event.source!==parent||message.channel!==channel)return;if(message.type==='rightdata:result'){const task=pending.get(String(message.requestId||''));if(!task)return;pending.delete(String(message.requestId||''));message.error?task.reject(new Error(String(message.error))):task.resolve(message.data)}if(message.type==='rightdata:params'){window.rightDataParams=message.params||{};window.dispatchEvent(new CustomEvent('rightdata:sources',{detail:message.autoSourceKeys||[]}));window.dispatchEvent(new CustomEvent('rightdata:params',{detail:window.rightDataParams}))}if(message.type==='rightdata:capture')capture(String(message.requestId||''),message.format==='jpeg'?'jpeg':'png')});addEventListener('DOMContentLoaded',function(){send({type:'rightdata:ready'});window.dispatchEvent(new CustomEvent('rightdata:init'))})})();</script>`
+  const head = `<meta http-equiv="Content-Security-Policy" content="${csp}">${bridge}<script>(${bulletinRuntime.toString()})();</script>`
   if (/<head(?:\s[^>]*)?>/i.test(html)) return html.replace(/<head(?:\s[^>]*)?>/i, (match) => `${match}${head}`)
   return `<!doctype html><html><head>${head}</head><body>${html}</body></html>`
 }
+
+
+
 

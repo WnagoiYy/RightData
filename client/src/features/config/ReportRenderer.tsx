@@ -1,11 +1,13 @@
+import { Failure } from '../../components/Feedback'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Button, Empty, Input, message, Modal, Popconfirm, Space, Table } from 'antd'
+import { App, Button, Empty, Input, message, Modal, Popconfirm, Space, Table } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
+import { WorkspaceTable } from '../../components/WorkspaceTable'
 import { saveLocalFile } from '../../lib/api'
 import { settleOperation, stableOperation } from '../data/data-utils'
 import { formatError } from './core'
-import { reportCsvBytes, reportExportAvailability, reportExportColumns, reportExportFileName, reportXlsxBytes } from './report-export'
-import { ImageExportButtons, captureElement, compareCellValues, parameterDefaults, ResourceParameterBar, type RendererProps } from './resource-ui'
+import { reportExportAvailability, reportExportColumns, reportExportFileName, reportXlsxBytes } from './report-export'
+import { compareCellValues, parameterDefaults, ResourceParameterBar, type RendererProps } from './resource-ui'
 import type { QueryResult, ReportBody, ReportColumn, ReportDrilldown } from './types'
 
 type ExtendedQueryResult = QueryResult & { truncated?: boolean }
@@ -14,27 +16,29 @@ type MutationResult = { inserted: number; updated: number; deleted: number }
 type EditState = { action: MutationAction; row?: Record<string, unknown>; values: Record<string, unknown> }
 type DecimalValue = { coefficient: bigint; scale: number }
 
-function ReportExportButtons({ name, result, configuredColumns }: { name: string; result?: QueryResult; configuredColumns?: ReportColumn[] }) {
-  const [exporting, setExporting] = useState<'csv' | 'xlsx'>()
+export function ReportExportButtons({ name, result, configuredColumns }: { name: string; result?: QueryResult; configuredColumns?: ReportColumn[] }) {
+  const { notification } = App.useApp()
+  const [exporting, setExporting] = useState(false)
+  const exportingRef = useRef(false)
   const availability = reportExportAvailability(result)
-  const save = async (format: 'csv' | 'xlsx') => {
-    if (!result || !availability.available) return
-    setExporting(format)
+  const save = async () => {
+    if (!result || !availability.available || exportingRef.current) return
+    exportingRef.current = true
+    setExporting(true)
     try {
       const columns = reportExportColumns(result, configuredColumns)
-      const bytes = format === 'csv' ? reportCsvBytes(result, columns) : reportXlsxBytes(result, columns, name)
-      await saveLocalFile(reportExportFileName(name, format), bytes)
-      message.success('报表数据已保存')
+      const bytes = reportXlsxBytes(result, columns, name)
+      await saveLocalFile(reportExportFileName(name, 'xlsx'), bytes)
+      notification.success({ title: 'Excel 已保存' })
     } catch (cause) {
-      message.error(formatError(cause, '报表数据导出失败'))
+      const canceled = typeof cause === 'object' && cause && 'code' in cause && cause.code === 'canceled'
+      notification[canceled ? 'info' : 'error']({ title: canceled ? '已取消保存' : '导出失败', description: canceled ? undefined : formatError(cause) })
     } finally {
-      setExporting(undefined)
+      exportingRef.current = false
+      setExporting(false)
     }
   }
-  return <>
-    <Button size="small" loading={exporting === 'csv'} disabled={!availability.available || (!!exporting && exporting !== 'csv')} onClick={() => void save('csv')}>导出已加载 CSV</Button>
-    <Button size="small" loading={exporting === 'xlsx'} disabled={!availability.available || (!!exporting && exporting !== 'xlsx')} onClick={() => void save('xlsx')}>导出已加载 XLSX</Button>
-  </>
+  return <Button aria-label="导出" loading={exporting} disabled={!availability.available} title={availability.message} onClick={() => void save()}>导出</Button>
 }
 
 function mappedQueryParams(params: Record<string, unknown>, bindings: ReportBody['parameterBindings']): Record<string, unknown> {
@@ -185,7 +189,6 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
   const querySequence = useRef(0)
   const paramsKey = JSON.stringify(params)
   const previousParamsKey = useRef(paramsKey)
-  const exportSurface = useRef<HTMLDivElement>(null)
   const definitionId = body.primaryDefinitionId || body.definitionIds?.[0] || ''
   const bindingsKey = JSON.stringify(body.parameterBindings ?? [])
   const sourceKey = `${definitionId}\u0000${bindingsKey}`
@@ -300,22 +303,15 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
     }
   }
 
-  const exportAvailability = reportExportAvailability(result)
   const fullResult = !!result && result.truncated !== true && result.rows.length === result.total
   const hasSummaries = visibleColumns.some((column) => column.summary)
-  return <div className="rd-config-runtime">
-    <ResourceParameterBar parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} />
-    {error ? <Alert type="error" showIcon message={error} /> : null}
-    {result && exportAvailability.message ? <Alert type="warning" showIcon message={exportAvailability.message} /> : null}
-    <div className="rd-config-export-actions">
-      <ReportExportButtons name={resource.name} result={result} configuredColumns={body.columns} />
-      <ImageExportButtons name={resource.name} capture={(format) => captureElement(exportSurface.current, format, '#ffffff')} />
-      {canWrite && maintenance?.allowInsert ? <Button size="small" onClick={() => setEdit({ action: 'insert', values: {} })}>新增记录</Button> : null}
-    </div>
-    <div ref={exportSurface} className="rd-config-data-surface">
-      {!result ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="执行查询后显示数据" /> : <Table
+  return <div className="rd-config-runtime rd-report-runtime">
+    <ResourceParameterBar parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} actions={<>{canWrite && maintenance?.allowInsert ? <Button onClick={() => setEdit({ action: 'insert', values: {} })}>新增记录</Button> : null}{body.canDownload !== false && <ReportExportButtons name={resource.name} result={result} configuredColumns={body.columns} />}</>} />
+    <Failure error={error} retry={() => void query()} />
+    <div className="rd-config-data-surface">
+      {!result ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="执行查询后显示数据" /> : <WorkspaceTable
         size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result.rows}
-        pagination={{ pageSize: Math.max(1, body.pageSize ?? 20), showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }} scroll={{ x: 'max-content' }}
+        pagination={{ pageSize: Math.max(1, body.pageSize ?? 20), hideOnSinglePage: true, showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }} scroll={{ x: 'max-content' }}
         summary={(currentRows) => <>
           {hasSummaries ? <Table.Summary.Row>{visibleColumns.map((column, index) => <Table.Summary.Cell key={column.key} index={index}>{column.summary ? `${fullResult ? '全量' : '已加载'}${summaryLabel(column.summary)}：${summaryValue(result.rows, column)}` : ''}</Table.Summary.Cell>)}{columns.length > visibleColumns.length ? <Table.Summary.Cell index={visibleColumns.length} /> : null}</Table.Summary.Row> : null}
           <Table.Summary.Row><Table.Summary.Cell index={0} colSpan={columns.length}>当前页 {currentRows.length} 条 · 已加载 {result.rows.length} 条 · 查询总数 {result.total} 条{fullResult ? ' · 全量结果' : ''}</Table.Summary.Cell></Table.Summary.Row>

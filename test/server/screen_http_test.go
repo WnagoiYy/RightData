@@ -36,7 +36,7 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 	admin := screenLogin(t, client, base, "admin", screenAdminPassword)
 	writer, writerSession := screenCreateUser(t, client, base, admin.AccessToken, "screen-writer", "config.read", "config.write")
 	reader, readerSession := screenCreateUser(t, client, base, admin.AccessToken, "screen-reader",
-		"resources.read", "data.read", "resource.view", "definition.use", "menu.parent", "menu.child",
+		"resources.read", "data.read",
 	)
 	filesOnly, filesOnlySession := screenCreateUser(t, client, base, admin.AccessToken, "screen-files-only", "files.read", "files.write")
 	screenAssertNoFilePermissions(t, writer)
@@ -46,7 +46,7 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 	}
 
 	screenPrepareBusinessDataset(t, a, "screen-sales")
-	screenGrantTable(t, a, reader.ID, "screen-sales", "sales", []string{"read"}, []string{"id", "region", "amount"}, app.Filter{
+	screenInsertLegacyGrant(t, a, reader.ID, "screen-sales", "sales", []string{"read"}, []string{"id", "region", "amount"}, app.Filter{
 		Field: "region", Op: "eq", Value: "north",
 	})
 	screenInsertConfig(t, a, "screen-query", "query", "Screen query", map[string]any{
@@ -62,11 +62,16 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 		"layout": map[string]any{"mode": "fixed"},
 	}
 	screenInsertConfig(t, a, "sales-screen", "screen", "Sales screen", screenBody)
+	screenInsertConfig(t, a, "screen-viewer-role", "role", "Screen viewer", map[string]any{
+		"enabled": true, "permissions": []string{},
+	})
+	screenJSON(t, client, http.MethodPatch, base+"/api/v1/users/"+reader.ID, admin.AccessToken, nil,
+		map[string]any{"roleIds": []string{"screen-viewer-role"}}, http.StatusOK)
 	screenInsertConfig(t, a, "screen-parent", "menu", "Screens", map[string]any{
 		"enabled": true, "permissions": []string{"menu.parent"}, "order": 1,
 	})
 	screenInsertConfig(t, a, "screen-entry", "menu", "Sales", map[string]any{
-		"enabled": true, "permissions": []string{"menu.child"}, "parentId": "screen-parent", "order": 2,
+		"enabled": true, "roleIds": []string{"screen-viewer-role"}, "parentId": "screen-parent", "order": 2,
 		"resourceId": "sales-screen", "resourceKind": "screen",
 	})
 
@@ -180,11 +185,13 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 	if err := json.Unmarshal(execute.Data, &query); err != nil {
 		t.Fatal(err)
 	}
-	if query.Total != 1 || len(query.Rows) != 1 || query.Rows[0]["region"] != "north" {
-		t.Fatalf("screen binding did not enforce row policy: %#v", query)
+	if query.Total != 2 || len(query.Rows) != 2 || query.Rows[0]["region"] != "north" || query.Rows[1]["region"] != "south" {
+		t.Fatalf("legacy personal grant restricted screen-bound query execution: %#v", query)
 	}
-	if _, exposed := query.Rows[0]["secret"]; exposed {
-		t.Fatalf("screen binding exposed an unauthorized column: %#v", query.Rows[0])
+	for _, row := range query.Rows {
+		if _, exposed := row["secret"]; exposed {
+			t.Fatalf("screen binding returned a column outside its business projection: %#v", row)
+		}
 	}
 
 	publish1100 := screenJSON(t, client, http.MethodPost, base+"/api/v1/screens/sales-screen/publish", writerSession.AccessToken,
@@ -264,9 +271,10 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 		t.Fatal("re-enabled resource did not restore its unchanged published ZIP")
 	}
 
-	revokedPermissions := []string{"resources.read", "data.read", "resource.view", "definition.use", "menu.parent"}
+	// Keep operation capabilities while revoking the menu's required role.
+	revokedPermissions := []string{"resources.read", "data.read"}
 	revoked := screenJSON(t, client, http.MethodPut, base+"/api/v1/users/"+reader.ID, admin.AccessToken, nil, map[string]any{
-		"permissions": revokedPermissions, "disabled": false,
+		"permissions": revokedPermissions, "roleIds": []string{}, "disabled": false,
 	}, http.StatusOK)
 	if revoked.Code != "ok" {
 		t.Fatalf("permission revoke failed: %#v", revoked)

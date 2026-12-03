@@ -17,7 +17,7 @@ $env:RIGHTDATA_DATA_DIR = Join-Path $runtime 'data'
 $env:RIGHTDATA_ADMIN_USERNAME = $session.username
 $env:RIGHTDATA_ADMIN_PASSWORD = $session.password
 $env:RIGHTDATA_COOKIE_SECURE = 'false'
-$env:RIGHTDATA_DUCKDB_EXTENSION = Join-Path $projectRoot 'server/resource/duckdb/v2.0.0/windows_amd64_mingw/httpfs.duckdb_extension'
+$env:RIGHTDATA_DUCKDB_EXTENSION = Join-Path $projectRoot 'server/resource/duckdb/v2.0.1/windows_amd64_mingw/httpfs.duckdb_extension'
 $newProcess = Start-Process -FilePath $session.executable -WorkingDirectory (Join-Path $projectRoot 'server') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runtime 'server.stdout.log') -RedirectStandardError (Join-Path $runtime 'server.stderr.log')
 $session.pid = $newProcess.Id
 $session | ConvertTo-Json | Set-Content -LiteralPath $sessionPath -Encoding utf8

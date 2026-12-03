@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, Webview, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 use tokio::io::AsyncWriteExt;
 
@@ -24,7 +24,10 @@ const MAX_DOWNLOAD_SIZE: u64 = 8 * 1024 * 1024 * 1024;
 const MAX_DOWNLOAD_READ_SIZE: u64 = 64 * 1024 * 1024;
 
 #[derive(Default)]
-pub struct PreviewStore(std::sync::Mutex<BTreeMap<String, PreviewStateResult>>);
+pub struct PreviewStore {
+    values: std::sync::Mutex<BTreeMap<String, PreviewStateResult>>,
+    opening: tokio::sync::Mutex<()>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -50,7 +53,7 @@ pub struct ExportEventStatus {
 
 impl PreviewStore {
     fn insert(&self, label: String, value: PreviewStateResult) -> Result<()> {
-        self.0
+        self.values
             .lock()
             .map_err(|_| TransportError::storage("无法保存预览状态"))?
             .insert(label, value);
@@ -58,7 +61,7 @@ impl PreviewStore {
     }
 
     fn get(&self, label: &str) -> Result<PreviewStateResult> {
-        self.0
+        self.values
             .lock()
             .map_err(|_| TransportError::storage("无法读取预览状态"))?
             .get(label)
@@ -67,13 +70,13 @@ impl PreviewStore {
     }
 
     fn remove(&self, label: &str) {
-        if let Ok(mut values) = self.0.lock() {
+        if let Ok(mut values) = self.values.lock() {
             values.remove(label);
         }
     }
 
     fn clear(&self) {
-        if let Ok(mut values) = self.0.lock() {
+        if let Ok(mut values) = self.values.lock() {
             values.clear();
         }
     }
@@ -81,7 +84,7 @@ impl PreviewStore {
 
 #[tauri::command]
 pub async fn transport_get_state(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<TransportStateView> {
     require_trusted_window(&window)?;
@@ -90,7 +93,7 @@ pub async fn transport_get_state(
 
 #[tauri::command]
 pub async fn transport_get_logs(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
     request: TransportLogsInput,
 ) -> Result<TransportLogsResult> {
@@ -148,7 +151,7 @@ fn service_log_entry(value: &serde_json::Value) -> Option<TransportLogEntry> {
 
 #[tauri::command]
 pub async fn transport_configure(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
@@ -200,8 +203,17 @@ pub async fn transport_configure(
 }
 
 #[tauri::command]
+pub async fn transport_rebind(
+    window: Webview,
+    state: tauri::State<'_, AppState>,
+) -> Result<TransportStateView> {
+    require_main_window(&window)?;
+    state.rebind_current_instance().await
+}
+
+#[tauri::command]
 pub async fn network_service_get_state(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<NetworkServiceView> {
     require_main_window(&window)?;
@@ -213,7 +225,7 @@ pub async fn network_service_get_state(
 
 #[tauri::command]
 pub async fn network_service_set_enabled(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
     request: ServiceEnabledInput,
 ) -> Result<NetworkServiceView> {
@@ -226,7 +238,7 @@ pub async fn network_service_set_enabled(
 
 #[tauri::command]
 pub async fn network_service_set_autostart(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
     request: ServiceAutoStartInput,
 ) -> Result<NetworkServiceView> {
@@ -239,8 +251,7 @@ pub async fn network_service_set_autostart(
 
 #[tauri::command]
 pub async fn export_event_enqueue(
-    window: WebviewWindow,
-    app: AppHandle,
+    window: Webview,
     state: tauri::State<'_, AppState>,
     queue: tauri::State<'_, ClientEventQueue>,
     request: ExportEventInput,
@@ -248,13 +259,12 @@ pub async fn export_event_enqueue(
     require_main_window(&window)?;
     let (binding, _) = state.client_event_context().await?;
     queue.enqueue_export(&binding, &request.job_id, request.outcome)?;
-    let _ = flush_pending_client_events(&app).await;
     Ok(())
 }
 
 #[tauri::command]
 pub fn export_event_status(
-    window: WebviewWindow,
+    window: Webview,
     queue: tauri::State<'_, ClientEventQueue>,
 ) -> Result<ExportEventStatus> {
     require_main_window(&window)?;
@@ -271,7 +281,7 @@ pub fn export_event_status(
 
 #[tauri::command]
 pub async fn client_update_check(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
     updater: tauri::State<'_, UpdateManager>,
 ) -> Result<UpdateCheckResult> {
@@ -289,7 +299,7 @@ pub async fn client_update_check(
 
 #[tauri::command]
 pub async fn client_update_download(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
     updater: tauri::State<'_, UpdateManager>,
     request: UpdateVersionInput,
@@ -303,7 +313,7 @@ pub async fn client_update_download(
 
 #[tauri::command]
 pub async fn client_update_install(
-    window: WebviewWindow,
+    window: Webview,
     updater: tauri::State<'_, UpdateManager>,
     request: UpdateVersionInput,
 ) -> Result<UpdateInstallResult> {
@@ -311,18 +321,33 @@ pub async fn client_update_install(
     updater.install(&request.version).await
 }
 
-pub async fn flush_pending_client_events(app: &AppHandle) -> Result<()> {
+pub async fn deliver_client_events(app: &AppHandle) {
+    let queue = app.state::<ClientEventQueue>();
+    loop {
+        let delay = match flush_pending_client_events(app).await {
+            Ok(Some(delay)) => delay,
+            Ok(None) => {
+                queue.delivery_changed.notified().await;
+                continue;
+            }
+            Err(_) => std::time::Duration::from_secs(30),
+        };
+        tokio::select! {
+            _ = queue.delivery_changed.notified() => {},
+            _ = tokio::time::sleep(delay) => {},
+        }
+    }
+}
+
+async fn flush_pending_client_events(app: &AppHandle) -> Result<Option<std::time::Duration>> {
     let state = app.state::<AppState>();
     let queue = app.state::<ClientEventQueue>();
     let (binding, _) = match state.client_event_context().await {
         Ok(context) => context,
-        Err(error) if error.status == Some(401) => return Ok(()),
+        Err(error) if error.status == Some(401) => return Ok(None),
         Err(error) => return Err(error),
     };
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let now_ms = crate::client_events::unix_time_ms();
     for event in queue.ready(&binding, now_ms, 20)? {
         let body = serde_json::to_value(&event)
             .map_err(|_| TransportError::storage("无法编码客户端事件"))?;
@@ -368,6 +393,7 @@ pub async fn flush_pending_client_events(app: &AppHandle) -> Result<()> {
                     .is_some_and(|status| (400..500).contains(&status))
                     && error.status != Some(401)
                     && error.status != Some(408)
+                    && error.code != "actor_mismatch"
                     && error.status != Some(429) =>
             {
                 let reason = format!("{}: {}", error.code, error.message);
@@ -389,12 +415,15 @@ pub async fn flush_pending_client_events(app: &AppHandle) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(queue.next_delivery_ms(&binding)?.map(|next| {
+        // Preserve the batch cadence while draining a backlog or retrying offline.
+        std::time::Duration::from_millis(next.saturating_sub(crate::client_events::unix_time_ms()).max(30_000))
+    }))
 }
 
 #[tauri::command]
 pub async fn transport_probe(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
 ) -> Result<ProbeResult> {
     require_main_window(&window)?;
@@ -403,7 +432,7 @@ pub async fn transport_probe(
 
 #[tauri::command]
 pub async fn auth_login(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
@@ -412,6 +441,7 @@ pub async fn auth_login(
 ) -> Result<AuthResult> {
     require_main_window(&window)?;
     let result = state.login(request).await?;
+    app.state::<ClientEventQueue>().delivery_changed.notify_one();
     clear_preview_windows(&app, &previews);
     screens.clear();
     Ok(result)
@@ -419,23 +449,28 @@ pub async fn auth_login(
 
 #[tauri::command]
 pub async fn auth_restore(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
+    queue: tauri::State<'_, ClientEventQueue>,
 ) -> Result<AuthResult> {
     require_main_window(&window)?;
-    state.restore().await
+    let result = state.restore().await?;
+    queue.delivery_changed.notify_one();
+    Ok(result)
 }
 
 #[tauri::command]
 pub async fn auth_logout(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
     screens: tauri::State<'_, ScreenManager>,
 ) -> Result<LogoutResult> {
     require_main_window(&window)?;
+    crate::dacp::close_windows(&app);
     let result = state.logout().await?;
+    app.state::<ClientEventQueue>().delivery_changed.notify_one();
     screens.clear();
     previews.clear();
     for (label, preview) in app.webview_windows() {
@@ -448,7 +483,7 @@ pub async fn auth_logout(
 
 #[tauri::command]
 pub async fn api_request(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
@@ -489,7 +524,7 @@ pub async fn api_request(
 
 #[tauri::command]
 pub async fn api_upload(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
@@ -605,7 +640,7 @@ pub async fn api_upload(
 
 #[tauri::command]
 pub async fn api_download(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
@@ -749,7 +784,7 @@ pub async fn api_download(
 
 #[tauri::command]
 pub async fn api_download_read(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
@@ -823,7 +858,7 @@ pub async fn api_download_read(
 
 #[tauri::command]
 pub async fn desktop_save_file(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     request: SaveFileInput,
 ) -> Result<SaveFileResult> {
@@ -892,7 +927,7 @@ pub async fn desktop_save_file(
 }
 
 #[tauri::command]
-pub fn app_exit(window: WebviewWindow, app: AppHandle) -> Result<()> {
+pub fn app_exit(window: Webview, app: AppHandle) -> Result<()> {
     require_main_window(&window)?;
     app.exit(0);
     Ok(())
@@ -900,13 +935,14 @@ pub fn app_exit(window: WebviewWindow, app: AppHandle) -> Result<()> {
 
 #[tauri::command]
 pub async fn preview_open(
-    window: WebviewWindow,
+    window: Webview,
     app: AppHandle,
     previews: tauri::State<'_, PreviewStore>,
     screens: tauri::State<'_, ScreenManager>,
     request: PreviewInput,
 ) -> Result<PreviewResult> {
     require_main_window(&window)?;
+    let _opening = previews.opening.lock().await;
     let resource_id = request.resource_id.trim();
     if resource_id.is_empty() || resource_id.len() > 256 {
         return Err(TransportError::validation(
@@ -983,7 +1019,7 @@ pub async fn preview_open(
 
 #[tauri::command]
 pub async fn preview_get_state(
-    window: WebviewWindow,
+    window: Webview,
     previews: tauri::State<'_, PreviewStore>,
 ) -> Result<PreviewStateResult> {
     if !window.label().starts_with("preview-") {
@@ -998,7 +1034,7 @@ pub async fn preview_get_state(
 
 #[tauri::command]
 pub async fn screen_prepare(
-    window: WebviewWindow,
+    window: Webview,
     state: tauri::State<'_, AppState>,
     screens: tauri::State<'_, ScreenManager>,
     request: ScreenPrepareInput,
@@ -1016,7 +1052,7 @@ pub async fn screen_prepare(
 
 #[tauri::command]
 pub fn screen_release(
-    window: WebviewWindow,
+    window: Webview,
     screens: tauri::State<'_, ScreenManager>,
     request: ScreenReleaseInput,
 ) -> Result<()> {
@@ -1289,7 +1325,7 @@ fn request_timeout(value: Option<u64>) -> Duration {
     )
 }
 
-fn require_main_window(window: &WebviewWindow) -> Result<()> {
+fn require_main_window(window: &Webview) -> Result<()> {
     if window.label() != "main" {
         return Err(TransportError::new(
             ErrorKind::Auth,
@@ -1300,7 +1336,7 @@ fn require_main_window(window: &WebviewWindow) -> Result<()> {
     Ok(())
 }
 
-fn require_trusted_window(window: &WebviewWindow) -> Result<()> {
+pub(crate) fn require_trusted_window(window: &Webview) -> Result<()> {
     if window.label() != "main" && !window.label().starts_with("preview-") {
         return Err(TransportError::new(
             ErrorKind::Auth,
@@ -1312,6 +1348,7 @@ fn require_trusted_window(window: &WebviewWindow) -> Result<()> {
 }
 
 fn clear_preview_windows(app: &AppHandle, previews: &PreviewStore) {
+    crate::dacp::close_windows(app);
     previews.clear();
     for (label, preview) in app.webview_windows() {
         if label.starts_with("preview-") {

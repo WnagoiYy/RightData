@@ -1,173 +1,94 @@
-import { useEffect, useMemo, useState } from 'react'
-import { Alert, Button, Checkbox, Empty, Input, InputNumber, Select, Space, Switch } from 'antd'
+import { Failure } from '../../components/Feedback'
+import { useEffect, useRef, useState } from 'react'
+import { Checkbox, Empty, Input, InputNumber, Modal, Radio, Select, Space, Switch, Table, Tabs, Tag, Tooltip, type TableColumnsType } from 'antd'
+import { AlignCenterOutlined, AlignLeftOutlined, AlignRightOutlined } from '@ant-design/icons'
+import { defaultReportUnit, isNumericField, normalizedReportSearch, reportExample, reportSearchTypes, reportShowTypes, reportUnitOptions } from './report-format'
+import { LegacyReportEditor, type ReportEditorProps } from './LegacyReportEditor'
+import { SourcePicker, type SourceField } from './SourcePicker'
+import { ResourceFilterEditor } from './ResourceFilterEditor'
 import { formatError } from './core'
-import type { ConfigApi, QueryDefinitionBody, ReportBody, ReportColumn, ReportDrilldown, ReportParameterBinding, ReportSort, ResourceParameter, SharedConfig } from './types'
+import type { ReportBody, ReportField, ResourceSource } from './types'
 
-type SchemaField = { name: string; dataType: string; nullable: boolean; primaryKey?: boolean; unique?: boolean }
-type StructuredTarget = { definitionId: string; datasetId: string; table: string }
-
-export type ReportEditorProps = {
-  api: ConfigApi
-  value: ReportBody
-  definitions: SharedConfig[]
-  resources: SharedConfig[]
-  onChange: (value: ReportBody) => void
+function fieldFromColumn(column: SourceField): ReportField {
+  const type = column.dataType.toUpperCase()
+  const showType = type.includes('TIMESTAMP') ? '日期时间' : type === 'DATE' ? '日期' : type === 'BOOLEAN' ? '复选' : /INT/.test(type) ? '整数' : /DECIMAL|NUMERIC|DOUBLE|FLOAT|REAL/.test(type) ? '小数' : '文本'
+  return { isShow: true, fieldName: column.name, labelName: column.name, width: 140, widthUnit: 'px', align: 'left', dataType: column.dataType, showType, unitFormat: defaultReportUnit(showType), searchType: '无', searchFunc: '精确', editType: '文本', canAdd: false, canEdit: false, canSummary: false }
 }
 
-function structuredTarget(definition?: SharedConfig): StructuredTarget | undefined {
-  if (!definition || definition.kind !== 'query') return undefined
-  const body = definition.body as QueryDefinitionBody
-  if (typeof body.sql === 'string' && body.sql.trim()) return undefined
-  const query = body.query
-  if (!query || typeof query !== 'object' || Array.isArray(query)) return undefined
-  const table = typeof query.table === 'string' ? query.table.trim() : ''
-  const datasetId = typeof query.datasetId === 'string' ? query.datasetId.trim() : (body.datasetId ?? '').trim()
-  const aggregates = Array.isArray(query.aggregates) ? query.aggregates : []
-  const groupBy = Array.isArray(query.groupBy) ? query.groupBy : []
-  if (!datasetId || !table || aggregates.length || groupBy.length) return undefined
-  return { definitionId: definition.id, datasetId, table }
-}
-
-function Section({ title, action, children }: { title: string; action?: React.ReactNode; children: React.ReactNode }) {
-  return <div className="rd-config-field-wide rd-config-array-editor"><div className="rd-config-section-head"><strong>{title}</strong>{action}</div>{children}</div>
-}
-
-function Parameters({ value, bindings, onChange }: {
-  value: ResourceParameter[]
-  bindings: ReportParameterBinding[]
-  onChange: (value: ResourceParameter[], bindings: ReportParameterBinding[]) => void
-}) {
-  const update = (index: number, patch: Partial<ResourceParameter>) => {
-    const previousKey = value[index]?.key ?? ''
-    const nextKey = patch.key ?? previousKey
-    const nextBindings = nextKey === previousKey ? bindings : bindings.map((item) => item.parameterKey === previousKey ? { ...item, parameterKey: nextKey } : item)
-    onChange(value.map((item, current) => current === index ? { ...item, ...patch } : item), nextBindings)
-  }
-  const bindingFor = (key: string) => bindings.find((item) => item.parameterKey === key)?.queryParameterKey ?? ''
-  const setBinding = (key: string, queryParameterKey: string) => onChange(value, [
-    ...bindings.filter((item) => item.parameterKey !== key),
-    ...(queryParameterKey.trim() ? [{ parameterKey: key, queryParameterKey: queryParameterKey.trim() }] : []),
-  ])
-  const defaultControl = (parameter: ResourceParameter, index: number) => {
-    const setDefault = (defaultValue: unknown) => update(index, { defaultValue })
-    if (parameter.type === 'number') return <InputNumber aria-label={`默认值 ${parameter.label || parameter.key}`} value={typeof parameter.defaultValue === 'number' ? parameter.defaultValue : undefined} placeholder="默认值" onChange={setDefault} />
-    if (parameter.type === 'date') return <Input aria-label={`默认值 ${parameter.label || parameter.key}`} type="date" value={typeof parameter.defaultValue === 'string' ? parameter.defaultValue : ''} onChange={(event) => setDefault(event.target.value)} />
-    if (parameter.type === 'select' || parameter.type === 'multiSelect') return <Select aria-label={`默认值 ${parameter.label || parameter.key}`} allowClear mode={parameter.type === 'multiSelect' ? 'multiple' : undefined} value={parameter.defaultValue as string | string[] | undefined} options={(parameter.options ?? []).map((option) => ({ value: option, label: option }))} placeholder="默认值" onChange={setDefault} />
-    return <Input aria-label={`默认值 ${parameter.label || parameter.key}`} value={typeof parameter.defaultValue === 'string' ? parameter.defaultValue : ''} placeholder="默认值" onChange={(event) => setDefault(event.target.value)} />
-  }
-  return <Section title="筛选参数" action={<Button size="small" onClick={() => onChange([...value, { key: `param${value.length + 1}`, label: `参数 ${value.length + 1}`, type: 'text' }], bindings)}>添加参数</Button>}>
-    {!value.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无筛选参数" /> : value.map((parameter, index) => <div key={`parameter-${index}`} className="rd-config-array-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))' }}>
-      <Input aria-label="参数标识" value={parameter.key} placeholder="参数标识" onChange={(event) => update(index, { key: event.target.value.replace(/[^A-Za-z0-9_-]/g, '') })} />
-      <Input aria-label="参数名称" value={parameter.label} placeholder="显示名称" onChange={(event) => update(index, { label: event.target.value })} />
-      <Select aria-label="参数类型" value={parameter.type} options={[{ value: 'text', label: '文本' }, { value: 'number', label: '数字' }, { value: 'date', label: '日期' }, { value: 'select', label: '单选' }, { value: 'multiSelect', label: '多选' }]} onChange={(type) => update(index, { type })} />
-      <Input aria-label={`查询参数 ${parameter.label || parameter.key}`} value={bindingFor(parameter.key)} placeholder="绑定查询参数" onChange={(event) => setBinding(parameter.key, event.target.value)} />
-      {defaultControl(parameter, index)}
-      <Checkbox checked={parameter.required} onChange={(event) => update(index, { required: event.target.checked })}>必填</Checkbox>
-      <Button danger type="text" onClick={() => onChange(value.filter((_, current) => current !== index), bindings.filter((item) => item.parameterKey !== parameter.key))}>删除</Button>
-      {(parameter.type === 'select' || parameter.type === 'multiSelect') ? <Select mode="tags" value={parameter.options ?? []} placeholder="选项" onChange={(options) => update(index, { options })} /> : null}
-    </div>)}
-  </Section>
-}
-
-function encodeMappings(drilldown: ReportDrilldown): string {
-  return drilldown.parameterMappings.map((item) => `${item.sourceField}=${item.targetParameter}`).join(', ')
-}
-
-function decodeMappings(value: string): ReportDrilldown['parameterMappings'] {
-  return value.split(/[,，]/).map((item) => item.trim()).filter(Boolean).map((item) => {
-    const separator = item.indexOf('=')
-    return separator < 0 ? { sourceField: item, targetParameter: item } : { sourceField: item.slice(0, separator).trim(), targetParameter: item.slice(separator + 1).trim() }
-  }).filter((item) => item.sourceField && item.targetParameter)
-}
-
-export function ReportEditor({ api, value, definitions, resources, onChange }: ReportEditorProps) {
-  const [schema, setSchema] = useState<SchemaField[]>([])
-  const [schemaError, setSchemaError] = useState('')
-  const [schemaLoading, setSchemaLoading] = useState(false)
-  const primary = definitions.find((item) => item.id === value.primaryDefinitionId)
-  const target = useMemo(() => structuredTarget(primary), [primary])
-  const columns = value.columns ?? []
-  const parameters = value.parameters ?? []
-  const bindings = value.parameterBindings ?? []
-  const sorts = value.defaultSorts ?? []
-  const drilldowns = value.drilldowns ?? []
-
-  useEffect(() => {
-    setSchema([]); setSchemaError('')
-    if (!target) { setSchemaLoading(false); return }
-    const controller = new AbortController()
-    setSchemaLoading(true)
-    api.request<{ fields: SchemaField[] }>(`/api/v1/datasets/${encodeURIComponent(target.datasetId)}/tables/${encodeURIComponent(target.table)}/schema`, { signal: controller.signal })
-      .then((response) => setSchema(response.fields ?? []))
-      .catch((cause) => { if (!(cause instanceof DOMException && cause.name === 'AbortError')) setSchemaError(formatError(cause, '表结构加载失败')) })
-      .finally(() => { if (!controller.signal.aborted) setSchemaLoading(false) })
-    return () => controller.abort()
-  }, [api, target?.datasetId, target?.table])
-
-  const updateColumn = (index: number, patch: Partial<ReportColumn>) => onChange({ ...value, columns: columns.map((item, current) => current === index ? { ...item, ...patch } : item) })
-  const updateSort = (index: number, patch: Partial<ReportSort>) => onChange({ ...value, defaultSorts: sorts.map((item, current) => current === index ? { ...item, ...patch } : item) })
-  const updateDrill = (index: number, patch: Partial<ReportDrilldown>) => onChange({ ...value, drilldowns: drilldowns.map((item, current) => current === index ? { ...item, ...patch } : item) })
-  const selectableFields = columns.filter((column) => column.key).map((column) => ({ value: column.key, label: column.title || column.key }))
-  const primaryKeys = schema.filter((field) => field.primaryKey).map((field) => field.name)
-  const maintenanceEligible = !!target && !schemaLoading && !schemaError && primaryKeys.length > 0
-  const maintenanceEnabled = !!value.maintenance
-  const setMaintenance = (enabled: boolean) => {
-    if (!enabled) { onChange({ ...value, maintenance: undefined }); return }
-    if (!target || !maintenanceEligible) return
-    onChange({ ...value, maintenance: {
-      definitionId: target.definitionId, datasetId: target.datasetId, table: target.table,
-      keyFields: primaryKeys, writableFields: schema.map((field) => field.name), allowInsert: false, allowUpdate: false, allowDelete: false,
-    } })
+export function ReportEditor(props: ReportEditorProps) {
+  const { api, value, resources, onChange } = props
+  const [activeTab, setActiveTab] = useState('basic')
+  const [sourceLoading, setSourceLoading] = useState(false)
+  const [sourceError, setSourceError] = useState('')
+  const sequence = useRef(0)
+  const currentValue = useRef(value)
+  currentValue.current = value
+  useEffect(() => () => { sequence.current++ }, [])
+  const fields = value.fields ?? []
+  const canAdd = value.canAdd, canEdit = value.canEdit, canSearch = value.canSearch !== false, canDrillDown = value.canDrillDown, useSummary = value.useSummary
+  const drillDownReportId = value.drillDownReportId
+  const drillTarget = resources.find(item => item.id === drillDownReportId)?.body as ReportBody | undefined
+  const drillFields = drillTarget?.canSearch !== false ? (drillTarget?.fields ?? []).filter(field => field.searchType && field.searchType !== '无') : []
+  const patchField = (index: number, patch: Partial<ReportField>) => onChange({ ...value, fields: fields.map((field, i) => i === index ? { ...field, ...patch } : field) })
+  const changeSource = (source: ResourceSource) => {
+    const change = async () => {
+      const current = ++sequence.current
+      setSourceError('')
+      if (!source.table) { onChange({ ...value, source, fields: [], primaryDefinitionId: '', definitionIds: [], maintenance: undefined }); return }
+      setSourceLoading(true)
+      try {
+        const result = await api.request<{ fields: SourceField[] }>(`/api/v1/datasets/${encodeURIComponent(source.datasetId)}/tables/${encodeURIComponent(source.table)}/schema`)
+        if (current === sequence.current) onChange({ ...currentValue.current, source, fields: result.fields.map(fieldFromColumn), primaryDefinitionId: '', definitionIds: [], maintenance: undefined, fixedFilters: [], sortRules: [] })
+      } catch (cause) { if (current === sequence.current) setSourceError(formatError(cause, '读取字段失败')) }
+      finally { if (current === sequence.current) setSourceLoading(false) }
+    }
+    if (fields.length || value.primaryDefinitionId) Modal.confirm({ title: '切换数据来源？', content: '字段显示、查询与编辑设置将重新读取。', okText: '切换', cancelText: '取消', onOk: change })
+    else void change()
   }
 
-  return <div className="rd-config-form-grid">
-    <label className="rd-config-field"><span>默认查询</span><Select allowClear showSearch optionFilterProp="label" value={value.primaryDefinitionId || undefined} options={definitions.map((item) => ({ value: item.id, label: item.name }))} onChange={(primaryDefinitionId) => {
-      const definitionIds = primaryDefinitionId && !(value.definitionIds ?? []).includes(primaryDefinitionId) ? [...(value.definitionIds ?? []), primaryDefinitionId] : (value.definitionIds ?? [])
-      onChange({ ...value, primaryDefinitionId, definitionIds, maintenance: value.maintenance?.definitionId === primaryDefinitionId ? value.maintenance : undefined })
-    }} /></label>
-    <label className="rd-config-field"><span>每页条数</span><InputNumber min={1} max={500} value={value.pageSize ?? 20} onChange={(pageSize) => onChange({ ...value, pageSize: pageSize ?? 20 })} /></label>
+  const displayColumns: TableColumnsType<ReportField> = [
+    { title: '显示', width: 60, align: 'center', render: (_, field, index) => <Checkbox aria-label={`${field.fieldName} 显示`} checked={field.isShow} onChange={e => patchField(index, { isShow: e.target.checked })} /> },
+    { title: '字段名', dataIndex: 'fieldName', width: 160, ellipsis: true },
+    { title: '数据类型', dataIndex: 'dataType', width: 130, ellipsis: true, render: value => <Tag>{value}</Tag> },
+    { title: '显示名称', width: 170, render: (_, field, index) => <Input aria-label={`${field.fieldName} 显示名称`} value={field.labelName} onChange={e => patchField(index, { labelName: e.target.value })} /> },
+    { title: '显示类型', width: 125, render: (_, field, index) => <Select aria-label={`${field.fieldName} 显示类型`} value={field.showType} options={reportShowTypes.map(value => ({ value, label: value }))} onChange={value => patchField(index, { showType: value, unitFormat: defaultReportUnit(value) })} /> },
+    { title: '单位格式', width: 166, render: (_, field, index) => <Select aria-label={`${field.fieldName} 单位格式`} placeholder="—" disabled={!reportUnitOptions(field.showType).length} value={field.unitFormat || undefined} options={reportUnitOptions(field.showType)} onChange={value => patchField(index, { unitFormat: value })} /> },
+    { title: '列宽', width: 170, render: (_, field, index) => <Space.Compact className="report-width-control"><InputNumber aria-label={`${field.fieldName} 列宽`} value={field.width} min={field.widthUnit === '%' ? 1 : 40} max={field.widthUnit === '%' ? 100 : 2000} precision={field.widthUnit === '%' ? 1 : 0} onChange={value => patchField(index, { width: value ?? (field.widthUnit === '%' ? 10 : 140) })} /><Select aria-label={`${field.fieldName} 列宽单位`} value={field.widthUnit || 'px'} options={[{ label: 'px', value: 'px' }, { label: '%', value: '%' }]} onChange={value => patchField(index, { widthUnit: value, width: value === '%' ? 10 : 140 })} /></Space.Compact> },
+    { title: '对齐', width: 136, align: 'center', render: (_, field, index) => <Radio.Group className="report-align-control" aria-label={`${field.fieldName} 对齐`} value={field.align} onChange={e => patchField(index, { align: e.target.value })}>{[{ value: 'left', label: '左对齐', icon: <AlignLeftOutlined /> }, { value: 'center', label: '居中', icon: <AlignCenterOutlined /> }, { value: 'right', label: '右对齐', icon: <AlignRightOutlined /> }].map(option => <Tooltip key={option.value} title={option.label}><Radio.Button value={option.value} aria-label={`${field.fieldName} ${option.label}`}>{option.icon}</Radio.Button></Tooltip>)}</Radio.Group> },
+    { title: '效果示例', width: 145, render: (_, field) => <span className="report-format-example">{reportExample(field)}</span> },
+  ]
+  const queryColumns: TableColumnsType<ReportField> = [
+    { title: '字段', width: 210, render: (_, field) => <div className="report-field-identity"><span>{field.fieldName}</span><small>{field.labelName}</small></div> },
+    { title: '数据类型', dataIndex: 'dataType', width: 140, render: value => <Tag>{value}</Tag> },
+    { title: '查询类型', width: 190, render: (_, field, index) => <Select virtual={false} aria-label={`${field.fieldName} 查询类型`} disabled={!canSearch} value={field.searchType} options={reportSearchTypes.map(value => ({ value, label: value }))} onChange={value => {
+      patchField(index, normalizedReportSearch({ searchType: value, searchFunc: '' }))
+    }} /> },
+    { title: '可新增', width: 90, align: 'center', render: (_, field, index) => <Tooltip title={!canAdd ? '请先开启“允许新增”' : ''}><Checkbox aria-label={`${field.fieldName} 可新增`} disabled={!canAdd} checked={field.canAdd} onChange={e => patchField(index, { canAdd: e.target.checked })} /></Tooltip> },
+    { title: '可编辑', width: 90, align: 'center', render: (_, field, index) => <Tooltip title={!canEdit ? '请先开启“允许编辑”' : ''}><Checkbox aria-label={`${field.fieldName} 可编辑`} disabled={!canEdit} checked={field.canEdit} onChange={e => patchField(index, { canEdit: e.target.checked })} /></Tooltip> },
+    { title: '编辑类型', width: 120, render: (_, field, index) => <Select aria-label={`${field.fieldName} 编辑类型`} disabled={!field.canAdd && !field.canEdit} value={field.editType || '文本'} options={['文本', '数字', '日期', '日期时间', '下拉选项'].map(value => ({ value, label: value }))} onChange={editType => patchField(index, { editType })} /> },
+    { title: '默认值 / 选项', width: 200, render: (_, field, index) => field.searchType === '下拉选项' || field.editType === '下拉选项' ? <Select aria-label={`${field.fieldName} 选项`} mode="tags" value={Array.isArray(field.defaultData) ? field.defaultData as string[] : typeof field.defaultData === 'string' ? field.defaultData.split(/[,，\n]/).filter(Boolean) : []} onChange={defaultData => patchField(index, { defaultData })} /> : <Input aria-label={`${field.fieldName} 默认值`} disabled={!field.canAdd} value={String(field.defaultData ?? '')} onChange={e => patchField(index, { defaultData: e.target.value })} /> },
+    { title: '可汇总', width: 90, align: 'center', render: (_, field, index) => <Tooltip title={!isNumericField(field) ? '只有数值字段可汇总' : !useSummary ? '请先开启“启用汇总”' : ''}><Checkbox aria-label={`${field.fieldName} 可汇总`} disabled={!useSummary || !isNumericField(field)} checked={field.canSummary} onChange={e => patchField(index, { canSummary: e.target.checked })} /></Tooltip> },
+	...(canDrillDown ? [{ title: '关联下钻', width: 230, render: (_: unknown, field: ReportField, index: number) => <Select aria-label={`${field.fieldName} 关联下钻`} allowClear showSearch optionFilterProp="label" placeholder={drillDownReportId ? '选择目标筛选字段' : '请先选择下钻报表'} disabled={!drillDownReportId} value={field.drillDownField || undefined} options={drillFields.map(target => ({ value: target.fieldName, label: `${target.labelName || target.fieldName}（${target.fieldName}）`, disabled: fields.some((other, i) => i !== index && other.drillDownField === target.fieldName) }))} onChange={value => patchField(index, { drillDownField: value || '' })} /> }] : []),
+  ]
 
-    <Parameters value={parameters} bindings={bindings} onChange={(parameters, parameterBindings) => onChange({ ...value, parameters, parameterBindings })} />
-
-    <Section title="显示列" action={<Button size="small" onClick={() => onChange({ ...value, columns: [...columns, { key: '', title: '', visible: true }] })}>添加列</Button>}>
-      {!columns.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="未配置时按查询字段显示" /> : columns.map((column, index) => <div key={`column-${index}`} className="rd-config-array-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(104px, 1fr))' }}>
-        <Input aria-label="字段名" value={column.key} placeholder="字段名" onChange={(event) => updateColumn(index, { key: event.target.value })} />
-        <Input aria-label="列标题" value={column.title} placeholder="列标题" onChange={(event) => updateColumn(index, { title: event.target.value })} />
-        <Checkbox checked={column.visible !== false} onChange={(event) => updateColumn(index, { visible: event.target.checked })}>显示</Checkbox>
-        <Select aria-label="对齐" value={column.align ?? 'left'} options={[{ value: 'left', label: '左对齐' }, { value: 'center', label: '居中' }, { value: 'right', label: '右对齐' }]} onChange={(align) => updateColumn(index, { align })} />
-        <Select aria-label="格式" value={column.format ?? 'text'} options={[{ value: 'text', label: '原样' }, { value: 'number', label: '数字' }, { value: 'percent', label: '百分比' }, { value: 'date', label: '日期' }, { value: 'datetime', label: '日期时间' }]} onChange={(format) => updateColumn(index, { format })} />
-        <InputNumber aria-label="小数位数" min={0} max={12} value={column.decimals} placeholder="小数位" onChange={(decimals) => updateColumn(index, { decimals: decimals ?? undefined })} />
-        <Input aria-label="单位" value={column.unit} placeholder="单位" onChange={(event) => updateColumn(index, { unit: event.target.value })} />
-        <InputNumber aria-label="列宽" min={60} max={800} value={column.width} placeholder="宽度" onChange={(width) => updateColumn(index, { width: width ?? undefined })} />
-        <Select aria-label="汇总" allowClear value={column.summary} placeholder="不汇总" options={[{ value: 'sum', label: '合计' }, { value: 'avg', label: '平均' }, { value: 'min', label: '最小' }, { value: 'max', label: '最大' }, { value: 'count', label: '计数' }]} onChange={(summary) => updateColumn(index, { summary })} />
-        <Button danger type="text" onClick={() => onChange({ ...value, columns: columns.filter((_, current) => current !== index) })}>删除</Button>
-      </div>)}
-    </Section>
-
-    <Section title="默认排序" action={<Button size="small" onClick={() => onChange({ ...value, defaultSorts: [...sorts, { key: columns[0]?.key ?? '', direction: 'ascend' }] })}>添加排序</Button>}>
-      {!sorts.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无默认排序" /> : sorts.map((sort, index) => <div key={`sort-${index}`} className="rd-config-array-row" style={{ gridTemplateColumns: 'minmax(120px, 1fr) 100px 48px' }}>
-        <Select showSearch value={sort.key || undefined} placeholder="字段" options={selectableFields} onChange={(key) => updateSort(index, { key })} />
-        <Select value={sort.direction} options={[{ value: 'ascend', label: '升序' }, { value: 'descend', label: '降序' }]} onChange={(direction) => updateSort(index, { direction })} />
-        <Button danger type="text" onClick={() => onChange({ ...value, defaultSorts: sorts.filter((_, current) => current !== index) })}>删除</Button>
-      </div>)}
-    </Section>
-
-    <Section title="行钻取" action={<Button size="small" onClick={() => onChange({ ...value, drilldowns: [...drilldowns, { triggerField: columns[0]?.key ?? '', targetResourceId: '', parameterMappings: [] }] })}>添加钻取</Button>}>
-      {!drilldowns.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无钻取配置" /> : drilldowns.map((drilldown, index) => <div key={`drill-${index}`} className="rd-config-array-row" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))' }}>
-        <Select aria-label="触发字段" showSearch value={drilldown.triggerField || undefined} placeholder="触发字段" options={selectableFields} onChange={(triggerField) => updateDrill(index, { triggerField })} />
-        <Select aria-label="目标资源" showSearch optionFilterProp="label" value={drilldown.targetResourceId || undefined} placeholder="目标资源" options={resources.filter((item) => ['report', 'dashboard', 'h5'].includes(item.kind)).map((item) => ({ value: item.id, label: item.name }))} onChange={(targetResourceId) => updateDrill(index, { targetResourceId })} />
-        <Input aria-label="参数映射" value={encodeMappings(drilldown)} placeholder="源字段=目标参数，多个用逗号" onChange={(event) => updateDrill(index, { parameterMappings: decodeMappings(event.target.value) })} />
-        <Button danger type="text" onClick={() => onChange({ ...value, drilldowns: drilldowns.filter((_, current) => current !== index) })}>删除</Button>
-      </div>)}
-    </Section>
-
-    <Section title="记录维护" action={<Switch checked={maintenanceEnabled} disabled={!maintenanceEnabled && !maintenanceEligible} onChange={setMaintenance} />}>
-      {!target ? <Alert type="info" showIcon message="仅直接查询单表的结构化查询可启用记录维护" /> : schemaError ? <Alert type="error" showIcon message={schemaError} /> : !schemaLoading && !primaryKeys.length ? <Alert type="warning" showIcon message="目标表没有主键，不能启用记录维护" /> : maintenanceEnabled && value.maintenance ? <Space wrap>
-        <Checkbox checked={value.maintenance.allowInsert} onChange={(event) => onChange({ ...value, maintenance: { ...value.maintenance!, allowInsert: event.target.checked } })}>新增</Checkbox>
-        <Checkbox checked={value.maintenance.allowUpdate} onChange={(event) => onChange({ ...value, maintenance: { ...value.maintenance!, allowUpdate: event.target.checked } })}>编辑</Checkbox>
-        <Checkbox checked={value.maintenance.allowDelete} onChange={(event) => onChange({ ...value, maintenance: { ...value.maintenance!, allowDelete: event.target.checked } })}>删除</Checkbox>
-        <Select mode="multiple" value={value.maintenance.writableFields} options={schema.map((field) => ({ value: field.name, label: field.name }))} onChange={(writableFields) => onChange({ ...value, maintenance: { ...value.maintenance!, writableFields } })} />
-      </Space> : null}
-    </Section>
+  const legacy = !value.source && !!(value.primaryDefinitionId || value.definitionIds?.length)
+  const fieldOptions = fields.map(field => ({ value: field.fieldName, label: field.labelName || field.fieldName }))
+  return <div className="rd-report-editor">
+    <Tabs activeKey={activeTab} onChange={setActiveTab} items={[{ key: 'basic', label: '基础信息' }, { key: 'display', label: '字段显示' }, { key: 'query', label: '查询与编辑' }]} />
+    <Failure error={sourceError} />
+    <div hidden={activeTab !== 'basic'} className="rd-report-basic">
+      <div><SourcePicker api={api} value={value.source} disabled={sourceLoading} onChange={changeSource} />
+        <label className="rd-config-field"><span>每页条数</span><Select value={value.pageSize ?? 50} options={[20, 50, 100, 200].map(size => ({ value: size, label: String(size) }))} onChange={pageSize => onChange({ ...value, pageSize })} /></label>
+      </div>
+      <div className="rd-report-capabilities">{([{ key: 'canDownload', label: '允许下载', fallback: true }, { key: 'canSearch', label: '允许查询', fallback: true }, { key: 'canDrillDown', label: '允许下钻' }, { key: 'canAdd', label: '允许新增' }, { key: 'canEdit', label: '允许编辑' }, { key: 'canDelete', label: '允许删除' }, { key: 'useSummary', label: '启用汇总' }] as const).map(item => <label key={item.key} className="rd-config-field"><span>{item.label}</span><Switch aria-label={item.label} checked={value[item.key] ?? ('fallback' in item ? item.fallback : false)} onChange={checked => onChange({ ...value, [item.key]: checked })} /></label>)}</div>
+      {legacy && <div className="rd-config-field-wide"><LegacyReportEditor {...props} /></div>}
+    </div>
+    <div hidden={activeTab !== 'display'}><Table className="rd-report-fields" rowKey="fieldName" size="small" dataSource={fields} columns={displayColumns} pagination={false} scroll={{ x: 1220 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请在基础信息中选择数据表" /> }} /></div>
+    <div hidden={activeTab !== 'query'}>
+      {canDrillDown && <label className="rd-config-field rd-report-drill-target"><span>下钻报表</span><Select aria-label="下钻报表" allowClear showSearch optionFilterProp="label" value={drillDownReportId || undefined} options={resources.filter(item => item.kind === 'report' && item.body.enabled && (item.body as ReportBody).canSearch !== false && ((item.body as ReportBody).fields ?? []).some(field => field.searchType !== '无')).map(item => ({ value: item.id, label: item.name }))} onChange={id => onChange({ ...value, drillDownReportId: id, fields: fields.map(field => ({ ...field, drillDownField: '' })) })} /></label>}
+      <Table className="rd-report-fields" rowKey="fieldName" size="small" dataSource={fields} columns={queryColumns} pagination={false} scroll={{ x: canDrillDown ? 1280 : 1050 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请在基础信息中选择数据表" /> }} />
+      <div className="rd-report-query-settings"><section><strong>固定过滤</strong><ResourceFilterEditor fields={fieldOptions} value={value.fixedFilters ?? []} onChange={fixedFilters => onChange({ ...value, fixedFilters })} /></section><section><label className="rd-config-field"><span>默认排序</span><Select aria-label="默认排序" mode="multiple" value={value.sortRules ?? []} options={fields.flatMap(field => [{ value: `${field.fieldName} asc`, label: `${field.labelName} ↑` }, { value: `${field.fieldName} desc`, label: `${field.labelName} ↓` }])} onChange={sortRules => onChange({ ...value, sortRules })} /></label></section></div>
+    </div>
   </div>
 }
+
