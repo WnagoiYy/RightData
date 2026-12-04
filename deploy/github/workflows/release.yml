@@ -11,12 +11,36 @@ on:
         type: boolean
         default: false
   push:
+    branches: [main]
     tags: ['v*']
 permissions:
   contents: read
 jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: |
+            client/package-lock.json
+            client/extensions/dacp-workbench/package-lock.json
+      - name: Build app and DACP assets once
+        working-directory: client
+        run: npm ci && npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frontend
+          path: |
+            client/dist/
+            client/extensions/dacp-workbench/.output/edge-mv3/
+          include-hidden-files: true
+          if-no-files-found: error
   server-linux:
-    if: ${{ !inputs.windows_only }}
+    if: ${{ !inputs.windows_only && (github.event_name != 'push' || github.ref_type == 'tag') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -57,7 +81,7 @@ jobs:
           path: test/artifacts/release/*
           if-no-files-found: error
   server-linux-arm64:
-    if: ${{ !inputs.windows_only }}
+    if: ${{ !inputs.windows_only && (github.event_name != 'push' || github.ref_type == 'tag') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -85,7 +109,7 @@ jobs:
           path: test/artifacts/release/*
           if-no-files-found: error
   server:
-    if: ${{ !inputs.windows_only }}
+    if: ${{ !inputs.windows_only && (github.event_name != 'push' || github.ref_type == 'tag') }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -119,6 +143,7 @@ jobs:
           path: test/artifacts/release/*
           if-no-files-found: error
   build:
+    needs: frontend
     strategy:
       fail-fast: false
       matrix:
@@ -154,6 +179,7 @@ jobs:
             client/src-tauri -> ../target
           key: ${{ matrix.target }}
           cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install frontend dependencies
         working-directory: client
         run: npm ci
@@ -168,9 +194,10 @@ jobs:
           if ($LASTEXITCODE) { throw '32-bit installer regression failed' }
           node --test test/client/service-install-contract.test.mjs
           if ($LASTEXITCODE) { throw 'Installer contracts failed' }
-      - name: Frontend build
-        working-directory: client
-        run: npm run build
+      - uses: actions/download-artifact@v4
+        with:
+          name: frontend
+          path: client
       - name: Login styles under production CSP
         if: runner.os == 'Windows'
         run: node test/client/release-style-check.mjs
@@ -197,11 +224,15 @@ jobs:
         if: runner.os == 'macOS'
         run: sh test/client/macos-update-handoff.sh
       - name: Build and sign packages
+        if: github.event_name != 'push' || github.ref_type == 'tag'
         env:
           RIGHTDATA_UPDATE_SIGNING_KEY: ${{ secrets.RIGHTDATA_UPDATE_SIGNING_KEY }}
         run: node deploy/github/build-release.mjs ${{ matrix.target }}
+      - name: Warm Rust release cache on main
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: node deploy/github/build-release.mjs ${{ matrix.target }} --warm-cache
       - name: Real Windows installer lifecycle
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && (github.event_name != 'push' || github.ref_type == 'tag')
         # Exercise the inherited PowerShell 7 environment as well as the
         # installer's actual Windows PowerShell 5.1 child process.
         shell: pwsh
@@ -210,7 +241,7 @@ jobs:
           if ($packages.Count -ne 1) { throw 'Expected exactly one installer' }
           ./test/client/installer-integration.ps1 -Package $packages[0].FullName
       - name: Real macOS package startup
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && (github.event_name != 'push' || github.ref_type == 'tag')
         shell: bash
         run: |
           version=$(node -p 'require("./client/package.json").version')
@@ -226,6 +257,7 @@ jobs:
             --update-package "test/artifacts/release/RightData-$version-macos-$package_arch.app.tar.gz" \
             --expected-version "$version" --expected-arch "$binary_arch"
       - uses: actions/upload-artifact@v4
+        if: github.event_name != 'push' || github.ref_type == 'tag'
         with:
           name: ${{ matrix.name }}
           path: test/artifacts/release/*
@@ -241,8 +273,30 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: test/artifacts/release
+          pattern: '{server-*,windows-x64,macos-*}'
           merge-multiple: true
       - name: Publish client and server packages together
         env:
           GH_TOKEN: ${{ github.token }}
         run: node deploy/github/publish-release.mjs
+  mirror:
+    needs: publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    concurrency:
+      group: rightdata-production-mirror
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - uses: actions/download-artifact@v4
+        with:
+          path: test/artifacts/release
+          pattern: '{server-*,windows-x64,macos-*}'
+          merge-multiple: true
+      - name: Upload signed CI packages to the production mirror
+        env:
+          RIGHTDATA_MIRROR_UPLOAD_TOKEN: ${{ secrets.RIGHTDATA_MIRROR_UPLOAD_TOKEN }}
+        run: node deploy/github/push-mirror.mjs

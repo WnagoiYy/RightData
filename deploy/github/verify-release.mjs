@@ -7,13 +7,19 @@ const repository = 'WnagoiYy/RightData';
 const requestedVersion = process.env.RIGHTDATA_VERIFY_VERSION || '';
 if (requestedVersion && !/^\d+\.\d+\.\d+$/.test(requestedVersion)) throw new Error('Invalid requested version');
 const apiUrl = `https://api.github.com/repos/${repository}/releases/${requestedVersion ? `tags/v${requestedVersion}` : 'latest'}`;
+const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
 let release;
 if (process.env.RIGHTDATA_VERIFY_CURL === '1') {
-  const result = spawnSync('curl', ['--fail', '--silent', '--show-error', '--retry', '3', '--retry-all-errors', '--max-time', '30', apiUrl], { encoding: 'utf8', windowsHide: true, maxBuffer: 1048576 });
+  const auth = token ? ['--config', '-'] : [];
+  const result = spawnSync('curl', ['--fail', '--silent', '--show-error', '--retry', '3', '--retry-all-errors', '--max-time', '30', ...auth, apiUrl], {
+    encoding: 'utf8',
+    windowsHide: true,
+    maxBuffer: 1048576,
+    input: token ? `header = ${JSON.stringify(`Authorization: Bearer ${token}`)}\n` : undefined,
+  });
   if (result.status !== 0) throw new Error('Unable to read public release metadata');
   release = JSON.parse(result.stdout);
 } else {
-  const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   const response = await fetch(apiUrl, { redirect: 'error', signal: AbortSignal.timeout(30000),
     headers: token ? { Authorization: `Bearer ${token}` } : {} });
   if (!response.ok) throw new Error(`Release metadata HTTP ${response.status}`);

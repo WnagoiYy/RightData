@@ -1,10 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, copyFileSync, readdirSync } from 'node:fs';
+import { mkdirSync, copyFileSync, readdirSync, existsSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(fileURLToPath(new URL('../..', import.meta.url)));
-const [target] = process.argv.slice(2);
+const [target, mode] = process.argv.slice(2);
+const warmCache = mode === '--warm-cache';
 const targets = { 'x86_64-pc-windows-msvc': ['windows', 'x64'], 'aarch64-apple-darwin': ['macos', 'arm64'], 'x86_64-apple-darwin': ['macos', 'x64'] };
 if (!targets[target]) throw new Error('Unsupported release target');
 const [platform, arch] = targets[target];
@@ -28,7 +29,14 @@ if (platform === 'macos') {
   copyFileSync(serviceBinary, helper);
   run('/usr/bin/codesign', ['--force', '--sign', '-', helper]);
 }
-run(process.execPath, ['scripts/tauri.mjs', 'build', '--ci', '--target', target, '--bundles', platform === 'windows' ? 'nsis' : 'app,dmg'], join(root, 'client'));
+if (!existsSync(join(root, 'client/dist/index.html')) ||
+    !existsSync(join(root, 'client/extensions/dacp-workbench/.output/edge-mv3/manifest.json'))) {
+  throw new Error('The frontend job must provide the app and DACP extension assets');
+}
+const frontendConfig = JSON.stringify({ build: { beforeBuildCommand: null } });
+const bundleArgs = warmCache ? ['--no-bundle'] : ['--bundles', platform === 'windows' ? 'nsis' : 'app,dmg'];
+run(process.execPath, ['scripts/tauri.mjs', 'build', '--ci', '--target', target, '--config', frontendConfig, ...bundleArgs], join(root, 'client'));
+if (warmCache) process.exit(0);
 const folder = join(root, `client/target/${target}/release/bundle/${platform === 'windows' ? 'nsis' : 'dmg'}`);
 const extension = platform === 'windows' ? '.exe' : '.dmg';
 const packages = readdirSync(folder).filter(name => name.endsWith(extension));
