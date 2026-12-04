@@ -184,6 +184,9 @@ pub struct TransportLogEntry {
     pub duration_ms: u64,
     pub request_id: Option<String>,
     pub mode: String,
+    pub peer_id: String,
+    pub bytes_sent: Option<u64>,
+    pub bytes_received: Option<u64>,
     pub status: Option<u16>,
 }
 

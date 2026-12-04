@@ -11,7 +11,24 @@ test('报表全部搜索控件遵守尺寸规范，范围分隔和精确数值�
     fields: types.map((searchType, index) => ({ fieldName: `field${index}`, labelName: searchType, dataType: 'VARCHAR', isShow: true, width: 160, searchType, defaultData: searchType === '下拉选项' ? Array.from({ length: 30 }, (_, i) => `选项 ${i}`) : undefined })),
   });
   await page.goto('/#resource:daily-menu');
-  const params = page.locator('.rd-report-runtime .rd-config-param');
+  const toolbar = page.locator('.rd-report-querybar');
+  const more = toolbar.getByRole('button', { name: '更多筛选条件' });
+  const panel = page.getByRole('group', { name: '更多筛选条件' });
+  const query = toolbar.getByRole('button', { name: '查询', exact: true });
+  const results = page.locator('.rd-report-runtime .rd-config-data-surface');
+  await expect(query).not.toHaveClass(/loading/);
+  await expect(more).toHaveAttribute('aria-expanded', 'false');
+  const before = await results.boundingBox();
+  const toolbarBefore = await toolbar.boundingBox();
+  await more.press('Enter');
+  await expect(panel).toBeVisible();
+  await expect(panel).toBeFocused();
+  await expect(more).toHaveAttribute('aria-expanded', 'true');
+  expect(await results.boundingBox()).toEqual(before);
+  expect(await toolbar.boundingBox()).toEqual(toolbarBefore);
+  expect((await panel.boundingBox()).y).toBeGreaterThan((await more.boundingBox()).y);
+
+  const params = page.locator('.rd-report-querybar label.rd-config-param, .rd-report-filter-panel label.rd-config-param');
   await expect(params).toHaveCount(types.length);
   const expectedWidths = [180, 180, 180, 300, 180, 280, 200, 380, 180];
   for (let index = 0; index < types.length; index++) {
@@ -25,20 +42,34 @@ test('报表全部搜索控件遵守尺寸规范，范围分隔和精确数值�
   for (const separator of await page.locator('.rd-config-param .ant-picker-range-separator').all()) await expect(separator).toHaveText('-');
   await page.getByRole('spinbutton', { name: '数字范围 起始值' }).fill('9007199254740993');
   await page.getByRole('spinbutton', { name: '数字范围 结束值' }).fill('9007199254740999');
-  await page.getByRole('button', { name: '查询', exact: true }).click();
+  await query.click();
   await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/daily-report/execute').at(-1)?.body.filters).toEqual([{ logic: 'and', rules: [{ field: 'field3', op: 'gte', value: '9007199254740993' }, { field: 'field3', op: 'lte', value: '9007199254740999' }] }]);
+  await expect(panel).toBeHidden();
   await page.screenshot({ path: testInfo.outputPath('search-desktop.png') });
+  await more.click();
   await page.getByRole('combobox', { name: '下拉选项', exact: true }).click();
   const thumb = page.locator('.ant-select-dropdown [class*="-scrollbar-thumb"]');
   await expect(thumb).toHaveCSS('background-color', 'rgb(184, 193, 206)');
+  await page.locator('.ant-select-dropdown .ant-select-item-option').getByText('选项 0', { exact: true }).click();
+  await expect(panel).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(panel).toBeHidden();
+  await expect(more).toBeFocused();
   await page.getByRole('button', { name: '重置', exact: true }).click();
-  await expect(page.getByRole('spinbutton', { name: '数字范围 起始值' })).toHaveValue('');
   await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/daily-report/execute').at(-1)?.body.filters).toEqual([]);
   await page.setViewportSize({ width: 620, height: 900 });
-  await expect.poll(() => page.locator('.rd-config-querybar').evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  await expect.poll(() => toolbar.evaluate(el => el.scrollWidth - el.clientWidth)).toBe(0);
+  await more.click();
+  await expect(panel).toBeFocused();
+  await expect(page.getByRole('spinbutton', { name: '数字范围 起始值' })).toHaveValue('');
+  expect((await panel.boundingBox()).x).toBeGreaterThanOrEqual(0);
+  await expect(params).toHaveCount(types.length);
   for (const param of await params.all()) expect((await param.locator(':scope > :last-child').boundingBox()).height).toBe(34);
   await page.screenshot({ path: testInfo.outputPath('search-narrow.png') });
+  await page.setViewportSize({ width: 3600, height: 900 });
+  await expect(more).toHaveCount(0);
+  await expect(panel).toBeHidden();
+  await expect(toolbar.locator('label.rd-config-param')).toHaveCount(types.length);
 });
 
 test('非虚拟下拉和表格采用侧栏同款滚动条', async ({ page }, testInfo) => {

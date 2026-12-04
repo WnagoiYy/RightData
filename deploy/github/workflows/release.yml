@@ -171,6 +171,9 @@ jobs:
       - name: Frontend build
         working-directory: client
         run: npm run build
+      - name: Login styles under production CSP
+        if: runner.os == 'Windows'
+        run: node test/client/release-style-check.mjs
       - name: Discovery protocol tests
         run: node --test test/client/discovery-service.test.mjs
       - name: Verify development and production defaults
@@ -190,6 +193,9 @@ jobs:
       - name: Unix service integration
         if: runner.os == 'macOS'
         run: python3 test/client/network-service-unix.py
+      - name: Mac updater handoff and rollback
+        if: runner.os == 'macOS'
+        run: sh test/client/macos-update-handoff.sh
       - name: Build and sign packages
         env:
           RIGHTDATA_UPDATE_SIGNING_KEY: ${{ secrets.RIGHTDATA_UPDATE_SIGNING_KEY }}
@@ -217,6 +223,7 @@ jobs:
           fi
           python3 test/client/installer-macos.py \
             --package "test/artifacts/release/RightData-$version-macos-$package_arch.dmg" \
+            --update-package "test/artifacts/release/RightData-$version-macos-$package_arch.app.tar.gz" \
             --expected-version "$version" --expected-arch "$binary_arch"
       - uses: actions/upload-artifact@v4
         with:

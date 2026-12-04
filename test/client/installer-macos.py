@@ -55,6 +55,7 @@ def parse_args(project: Path) -> argparse.Namespace:
         help="Release target; derives the final artifact path, version, and architecture",
     )
     parser.add_argument("--package", type=Path, help="Final DMG path")
+    parser.add_argument("--update-package", type=Path, help="Final automatic-update archive")
     parser.add_argument("--expected-version")
     parser.add_argument(
         "--expected-arch",
@@ -141,6 +142,24 @@ def verify_signature(app: Path, helper: Path) -> None:
     run(["/usr/bin/codesign", "--verify", "--strict", "--verbose=2", helper])
 
 
+def verify_update_archive(archive: Path, root: Path, version: str, arch: str) -> Path:
+    root.mkdir()
+    run(["/usr/bin/tar", "-xzf", archive, "-C", root], timeout=60)
+    apps = list(root.iterdir())
+    if len(apps) != 1 or apps[0].suffix != ".app" or apps[0].is_symlink():
+        raise RuntimeError("Update archive must contain a single app bundle")
+    app = apps[0]
+    info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
+    if info.get("CFBundleIdentifier") != BUNDLE_ID or info.get("CFBundleShortVersionString") != version:
+        raise RuntimeError("Unexpected update archive bundle identifier or version")
+    executable = app / "Contents/MacOS" / info["CFBundleExecutable"]
+    helper = app / "Contents/Resources/rightdata-network-service"
+    if architecture(executable) != {arch} or architecture(helper) != {arch}:
+        raise RuntimeError("Update archive architecture does not match the release target")
+    verify_signature(app, helper)
+    return executable
+
+
 def read_exact(connection: socket.socket, size: int) -> bytes:
     result = bytearray()
     while len(result) < size:
@@ -186,10 +205,10 @@ def job_state() -> tuple[bool, int | None]:
     return True, int(match.group(1)) if match else None
 
 
-def start_app(executable: Path, log_path: Path) -> tuple[subprocess.Popen[bytes], object]:
+def start_app(executable: Path, log_path: Path, *args: str) -> tuple[subprocess.Popen[bytes], object]:
     log = log_path.open("ab", buffering=0)
     process = subprocess.Popen(
-        [str(executable)],
+        [str(executable), *args],
         stdin=subprocess.DEVNULL,
         stdout=log,
         stderr=subprocess.STDOUT,
@@ -305,8 +324,15 @@ def main() -> None:
     app_process: subprocess.Popen[bytes] | None = None
     app_log: object | None = None
     app_copy: Path | None = None
+    staged_executable: Path | None = None
+    restart_marker: Path | None = None
     summary: dict[str, object] = {}
     try:
+        if args.update_package:
+            staged_executable = verify_update_archive(
+                args.update_package.resolve(), run_root / "update-archive",
+                args.expected_version, args.expected_arch
+            )
         loaded, _ = job_state()
         if loaded or plist_path.exists() or data_root.exists():
             raise RuntimeError(
@@ -387,7 +413,21 @@ def main() -> None:
         if restarted.get("deviceId") != first_device_id:
             raise RuntimeError("Service identity changed after process restart")
 
-        app_process, app_log = start_app(app_executable, run_root / "app-restart.log")
+        if staged_executable:
+            restart_id = uuid.uuid4().hex
+            restart_marker = home / "Library/Application Support" / BUNDLE_ID / "updates" / f"{restart_id}.ready"
+            app_process, app_log = start_app(
+                staged_executable, run_root / "app-restart.log", "--rightdata-update-id", restart_id
+            )
+            deadline = time.monotonic() + STARTUP_TIMEOUT_SECONDS
+            while not restart_marker.is_file() and time.monotonic() < deadline:
+                if app_process.poll() is not None:
+                    raise RuntimeError("App from the update archive exited before completing startup")
+                time.sleep(0.25)
+            if not restart_marker.is_file() or restart_marker.read_text(encoding="utf-8") != args.expected_version:
+                raise RuntimeError("App from the update archive did not confirm the installed version")
+        else:
+            app_process, app_log = start_app(app_executable, run_root / "app-restart.log")
         final, _ = wait_for_service(app_process, socket_path)
         time.sleep(1)
         if app_process.poll() is not None:
@@ -400,6 +440,8 @@ def main() -> None:
             "architecture": args.expected_arch,
             "bundleIdentifier": BUNDLE_ID,
             "signatureVerified": True,
+            "updateArchiveVerified": args.update_package is not None,
+            "updateArchiveStartupConfirmed": restart_marker is not None,
             "helperInstalled": True,
             "launchAgentInstalled": True,
             "socketStatusReadable": True,
@@ -415,6 +457,8 @@ def main() -> None:
         stop_app(app_process)
         if app_log is not None:
             app_log.close()
+        if restart_marker is not None:
+            restart_marker.unlink(missing_ok=True)
         # Only clean shared user paths after preflight proved they were absent.
         if preflight_complete:
             if job_state()[0]:

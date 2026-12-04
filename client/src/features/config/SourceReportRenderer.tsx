@@ -8,6 +8,7 @@ import { stableOperation, settleOperation } from '../data/data-utils'
 import { formatError } from './core'
 import { formatReportValue } from './report-format'
 import { ReportExportButtons } from './ReportRenderer'
+import { ReportFilterBar } from './ReportFilterBar'
 import type { RendererProps } from './resource-ui'
 import { WorkspaceTable } from '../../components/WorkspaceTable'
 import type { ExecuteOptions, QueryResult, ReportBody, ReportField, ResourceFilter } from './types'
@@ -33,6 +34,13 @@ function SearchControl({ field, value, onChange }: { field: ReportField; value: 
   if (field.searchType === '数字') return <InputNumber stringMode aria-label={field.labelName} value={value as string | undefined} onChange={onChange} />
   if (field.searchType === '下拉选项') return <Select aria-label={field.labelName} allowClear showSearch value={value as string | undefined} options={(Array.isArray(field.defaultData) ? field.defaultData : typeof field.defaultData === 'string' ? field.defaultData.split(/[,，\n]/).filter(Boolean) : []).map(option => ({ value: String(option), label: String(option) }))} onChange={onChange} />
   return <Input aria-label={field.labelName} allowClear value={String(value ?? '')} onChange={event => onChange(event.target.value)} />
+}
+
+const searchSizeClasses: Record<string, string> = {
+  数字范围: 'rd-param-number-range',
+  日期时间范围: 'rd-param-datetime-range',
+  日期范围: 'rd-param-date-range',
+  日期时间: 'rd-param-datetime',
 }
 
 export function SourceReportRenderer({ resource, body, params, initialFilters, onParamsChange, execute, api, permissions, preview, onDrill }: RendererProps & { body: ReportBody }) {
@@ -97,7 +105,17 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, o
     {body.canDelete && <Popconfirm title="删除这条记录？" okText="删除" cancelText="取消" onConfirm={() => mutate('delete', result?.rowTokens?.[index])}><Button size="small" type="link" danger disabled={!result?.rowTokens?.[index] || mutating}>删除</Button></Popconfirm>}
   </Space> })
   return <div className="rd-config-runtime rd-report-runtime">
-    <div className="rd-config-querybar">{searchFields.length > 0 && <div className="rd-config-params">{searchFields.map(field => <label className={`rd-config-param${field.searchType === '数字范围' ? ' rd-param-number-range' : field.searchType === '日期时间范围' ? ' rd-param-datetime-range' : field.searchType === '日期范围' ? ' rd-param-date-range' : field.searchType === '日期时间' ? ' rd-param-datetime' : ''}`} key={field.fieldName}><span>{field.labelName}</span><SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} /></label>)}</div>}<Space wrap>{searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); setFilters([]); setPage(1); setRevision(current => current + 1) }}>重置</Button>}<Button type="primary" loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>{canWrite && body.canAdd && fields.some(field => field.canAdd) && <Button onClick={() => setEdit({ action: 'insert', values: Object.fromEntries(fields.filter(field => field.canAdd && field.defaultData !== undefined && field.searchType !== '下拉选项' && field.editType !== '下拉选项').map(field => [field.fieldName, field.defaultData])) })}>新增记录</Button>}{canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}</Space></div>
+    <ReportFilterBar fields={searchFields.map(field => ({
+      key: field.fieldName,
+      label: field.labelName,
+      sizeClass: searchSizeClasses[field.searchType],
+      control: <SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
+    }))} actions={<>
+      {searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); setFilters([]); setPage(1); setRevision(current => current + 1) }}>重置</Button>}
+      <Button type="primary" loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>
+      {canWrite && body.canAdd && fields.some(field => field.canAdd) && <Button onClick={() => setEdit({ action: 'insert', values: Object.fromEntries(fields.filter(field => field.canAdd && field.defaultData !== undefined && field.searchType !== '下拉选项' && field.editType !== '下拉选项').map(field => [field.fieldName, field.defaultData])) })}>新增记录</Button>}
+      {canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}
+    </>} />
     <Failure error={error} retry={() => setRevision(current => current + 1)} />
     <div className="rd-config-data-surface"><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} scroll={{ x: 'max-content' }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
       if (extra.action === 'paginate') { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50) }

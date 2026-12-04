@@ -1,11 +1,50 @@
 package server_test
 
 import (
+	"database/sql"
 	"net/http"
 	"testing"
 
 	"server/app"
 )
+
+func TestSystemStorePoolUsesEncryptedCatalogs(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	if size := a.DB.Stats().MaxOpenConnections; size != 4 {
+		t.Fatalf("system pool size = %d, want 4", size)
+	}
+	ctx := testContext(t)
+	checkConnections := func() {
+		t.Helper()
+		for i := 0; i < 4; i++ {
+			conn, err := a.DB.Conn(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			checkSystemConnection(t, conn)
+		}
+	}
+	checkConnections()
+	a.DB.SetMaxIdleConns(0)
+	a.DB.SetMaxIdleConns(4)
+	checkConnections()
+}
+
+func checkSystemConnection(t *testing.T, conn *sql.Conn) {
+	t.Helper()
+	ctx := testContext(t)
+	var catalog string
+	var external bool
+	if err := conn.QueryRowContext(ctx, "SELECT current_database(), current_setting('enable_external_access')").Scan(&catalog, &external); err != nil || catalog != "vault" || external {
+		t.Fatalf("catalog=%q external access=%v err=%v", catalog, external, err)
+	}
+	var users, audits int
+	err := conn.QueryRowContext(ctx, "SELECT (SELECT count(*) FROM users), (SELECT count(*) FROM rdlog.main.audit)").Scan(&users, &audits)
+	if err != nil || users == 0 {
+		t.Fatalf("encrypted catalogs unavailable: users=%d audits=%d err=%v", users, audits, err)
+	}
+}
 
 func TestAccessAuditRefreshAndSensitiveReads(t *testing.T) {
 	a, base, client := startClientEventServer(t)

@@ -3,21 +3,24 @@ import { installNativeMock } from './mock-native.mjs'
 
 test('single-page lists and reports omit pagination; filtering a multi-page list releases its footer', async ({ page }) => {
   const control = await installNativeMock(page)
+  const activePage = page.locator('.app-content .keep-alive-page:not([hidden])')
   for (const route of ['users', 'databases', 'reports', 'resource:daily-menu', 'resource:board-menu']) {
     await page.goto(`/#${route}`)
-    await expect(page.locator('.app-content .ant-table-row').first()).toBeVisible()
-    await expect(page.locator('.app-content .ant-pagination')).toHaveCount(0)
+    await expect(activePage.locator('.ant-table-row').first()).toBeVisible()
+    await expect(activePage.locator('.ant-pagination')).toHaveCount(0)
   }
   control.users = Array.from({ length: 16 }, (_, index) => ({ id: `user-${index}`, username: `account-${index}`, disabled: false, permissions: [] }))
   await page.goto('/#users')
-  const pager = page.locator('.ant-table-pagination')
+  await page.reload()
+  const pager = activePage.locator('.ant-table-pagination')
   await expect(pager).toBeVisible()
+  await expect(pager).toHaveCSS('padding-inline-end', '10px')
   await pager.getByTitle('2', { exact: true }).click()
   await expect(page.getByRole('cell', { name: 'account-15', exact: true })).toBeVisible()
   await page.getByLabel('查找用户').fill('account-15')
   await expect(pager).toHaveCount(0)
   await expect(page.getByRole('cell', { name: 'account-15', exact: true })).toBeVisible()
-  await expect.poll(() => page.locator('.workspace-table').evaluate(region => {
+  await expect.poll(() => activePage.locator('.workspace-table').evaluate(region => {
     const body = region.querySelector('.ant-table-body')
     return Math.abs(region.getBoundingClientRect().bottom - body.getBoundingClientRect().bottom)
   })).toBeLessThanOrEqual(4)
@@ -32,6 +35,7 @@ test('query footer appears only above one page and requests the selected page', 
     await expect(page.locator('.rd-result-summary')).toContainText(`共 ${total} 条`)
     await expect(page.locator('.rd-result-footer')).toHaveCount(total > 50 ? 1 : 0)
   }
+  await expect(page.locator('.rd-result-footer')).toHaveCSS('padding-inline-end', '10px')
   await page.locator('.rd-result-footer').getByTitle('2', { exact: true }).click()
   await expect.poll(() => control.requests.filter(item => item.path?.endsWith('/query')).at(-1)?.body.offset).toBe(50)
   await expect(page.locator('.rd-result-footer')).toContainText('第 2 页')

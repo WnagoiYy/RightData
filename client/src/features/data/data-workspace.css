@@ -231,7 +231,7 @@
 .rd-column-heading small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--rd-link); font-size: 10px; line-height: 12px; font-weight: 500; }
 .rd-null { color: var(--rd-ink-muted); font-style: italic; }
 .rd-query-empty { height: 100%; margin: 0; padding: 16px; display: flex; flex-direction: column; align-items: center; justify-content: center; }
-.rd-result-footer { min-height: 48px; justify-content: space-between; border-top: 1px solid var(--rd-line); }
+.rd-result-footer { min-height: 48px; justify-content: space-between; padding-inline-end: var(--rd-pagination-end-inset); border-top: 1px solid var(--rd-line); }
 .rd-result-footer > span { color: var(--rd-ink-muted); font-size: 12px; }
 
 .rd-record-form {

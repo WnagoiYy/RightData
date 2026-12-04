@@ -6,6 +6,7 @@ import type { ColumnsType } from 'antd/es/table'
 import { toJpeg, toPng } from 'html-to-image'
 import { saveLocalFile } from '../../lib/api'
 import { formatError } from './core'
+import { ReportFilterBar } from './ReportFilterBar'
 import type { ConfigApi, ExecuteOptions, QueryResult, ReportColumn, ResourceFilter, ResourceParameter, SharedConfig } from './types'
 
 export type Execute = (definitionId: string, params: Record<string, unknown>, options?: ExecuteOptions) => Promise<QueryResult>
@@ -131,6 +132,7 @@ export function ResourceParameterBar({
   onSubmit,
   loading,
   actions,
+  report = false,
 }: {
   parameters: ResourceParameter[]
   value: Record<string, unknown>
@@ -138,38 +140,44 @@ export function ResourceParameterBar({
   onSubmit: () => void
   loading?: boolean
   actions?: React.ReactNode
+  report?: boolean
 }) {
-  if (!parameters.length) {
-    return <div className="rd-config-querybar rd-config-querybar-actions"><Button type="primary" loading={loading} onClick={onSubmit}>刷新数据</Button>{actions}</div>
-  }
-  return (
-    <div className="rd-config-querybar">
-      <div className="rd-config-params">
-        {[...parameters].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map((parameter) => {
-          const current = value[parameter.key]
-          const set = (next: unknown) => onChange({ ...value, [parameter.key]: next })
-          let control
-          if (parameter.type === 'number') {
-            control = <InputNumber value={typeof current === 'number' ? current : undefined} onChange={set} placeholder="请输入" />
-          } else if (parameter.type === 'date' || parameter.type === 'month') {
-            control = <Input type={parameter.type} value={typeof current === 'string' ? current : ''} onChange={(event) => set(event.target.value)} />
-          } else if (parameter.type === 'dateRange') {
-            control = <DatePicker.RangePicker separator="-" value={Array.isArray(current) && current.length === 2 ? [dayjs(String(current[0])), dayjs(String(current[1]))] : null} onChange={(_, dates) => set(dates)} />
-          } else if (parameter.type === 'select' || parameter.type === 'multiSelect') {
-            control = <Select allowClear mode={parameter.type === 'multiSelect' ? 'multiple' : undefined} value={current as string | string[] | undefined} options={(parameter.options ?? []).map((option) => ({ label: option, value: option }))} onChange={set} placeholder="请选择" />
-          } else {
-            control = <Input allowClear value={String(current ?? '')} onChange={(event) => set(event.target.value)} placeholder="请输入" />
-          }
-          return <label className={`rd-config-param${parameter.type === 'dateRange' ? ' rd-param-date-range' : ''}`} key={parameter.key}><span>{parameter.label || parameter.key}{parameter.required ? <em>*</em> : null}</span>{control}</label>
-        })}
-      </div>
-      <Space size={8} className="rd-config-query-actions">
-        <Button onClick={() => onChange(parameterDefaults(parameters))}>重置</Button>
-        <Button type="primary" loading={loading} onClick={onSubmit}>查询</Button>
-        {actions}
-      </Space>
+  const fields = [...parameters].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map((parameter) => {
+    const current = value[parameter.key]
+    const set = (next: unknown) => onChange({ ...value, [parameter.key]: next })
+    let control
+    if (parameter.type === 'number') {
+      control = <InputNumber value={typeof current === 'number' ? current : undefined} onChange={set} placeholder="请输入" />
+    } else if (parameter.type === 'date' || parameter.type === 'month') {
+      control = <Input type={parameter.type} value={typeof current === 'string' ? current : ''} onChange={(event) => set(event.target.value)} />
+    } else if (parameter.type === 'dateRange') {
+      control = <DatePicker.RangePicker separator="-" value={Array.isArray(current) && current.length === 2 ? [dayjs(String(current[0])), dayjs(String(current[1]))] : null} onChange={(_, dates) => set(dates)} />
+    } else if (parameter.type === 'select' || parameter.type === 'multiSelect') {
+      control = <Select allowClear mode={parameter.type === 'multiSelect' ? 'multiple' : undefined} value={current as string | string[] | undefined} options={(parameter.options ?? []).map((option) => ({ label: option, value: option }))} onChange={set} placeholder="请选择" />
+    } else {
+      control = <Input allowClear value={String(current ?? '')} onChange={(event) => set(event.target.value)} placeholder="请输入" />
+    }
+    return {
+      key: parameter.key,
+      label: <>{parameter.label || parameter.key}{parameter.required && <em>*</em>}</>,
+      sizeClass: parameter.type === 'dateRange' ? 'rd-param-date-range' : undefined,
+      control,
+    }
+  })
+  const buttons = <>
+    {fields.length > 0 && <Button onClick={() => onChange(parameterDefaults(parameters))}>重置</Button>}
+    <Button type="primary" loading={loading} onClick={onSubmit}>{fields.length ? '查询' : '刷新数据'}</Button>
+    {actions}
+  </>
+
+  if (report) return <ReportFilterBar fields={fields} actions={buttons} />
+  if (!fields.length) return <div className="rd-config-querybar rd-config-querybar-actions">{buttons}</div>
+  return <div className="rd-config-querybar">
+    <div className="rd-config-params">
+      {fields.map(field => <label className={`rd-config-param ${field.sizeClass ?? ''}`} key={field.key}><span>{field.label}</span>{field.control}</label>)}
     </div>
-  )
+    <Space size={8} className="rd-config-query-actions">{buttons}</Space>
+  </div>
 }
 
 export function formatCell(value: unknown, column?: ReportColumn): string {

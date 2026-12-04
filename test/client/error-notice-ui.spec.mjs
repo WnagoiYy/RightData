@@ -50,7 +50,7 @@ test('role assignment save failures do not also produce a Message', async ({ pag
   control.configs.set('reader-role', { id: 'reader-role', name: '业务查看员', kind: 'role', version: 1, body: { permissions: [], menuIds: [] } });
   control.users = [control.user, { id: 'reader', username: '业务用户', permissions: [], roleIds: [], disabled: false }];
   await page.goto('/#user-roles');
-  await page.getByRole('checkbox', { name: '业务查看员' }).check();
+  await page.getByRole('checkbox', { name: '业务用户：业务查看员', exact: true }).check();
   control.pathErrors = new Map([['/api/v1/users/reader/roles', { message: '角色保存失败' }]]);
   await page.getByRole('button', { name: '保存分配' }).click();
   await expect(page.locator('.ant-notification-notice')).toHaveCount(1);

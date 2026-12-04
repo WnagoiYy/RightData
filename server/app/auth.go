@@ -278,10 +278,8 @@ func (c *AuthController) Users(ctx context.Context, r *UsersReq) (*UsersRes, err
 		return nil, err
 	}
 	rows.Close()
-	for _, user := range res.Items {
-		if err = c.App.resolveUserRoles(ctx, user); err != nil {
-			return nil, err
-		}
+	if err = resolveRoles(ctx, c.App.DB, res.Items, ""); err != nil {
+		return nil, err
 	}
 	return res, nil
 }

@@ -1,0 +1,9 @@
+:root { --rd-font-family: "MiSans", "Microsoft YaHei", "PingFang SC", sans-serif; }
+html, body, #root { width: 100%; height: 100%; margin: 0; }
+body { background: #f4f8ff; }
+.boot-shell { height: 100%; display: flex; align-items: center; justify-content: center; gap: 12px; color: #7c8db1; font: 14px "Microsoft YaHei", "PingFang SC", sans-serif; }
+.boot-shell button { padding: 6px 12px; border: 1px solid #c8d8f3; border-radius: 6px; background: white; color: #0066ff; cursor: pointer; font: inherit; }
+.boot-shell::before { width: 22px; height: 22px; content: ""; border: 2px solid #c8d8f3; border-top-color: #0066ff; border-radius: 50%; animation: boot-spin .8s linear infinite; }
+.boot-failed::before { display: none; }
+@keyframes boot-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .boot-shell::before { animation: none; } }

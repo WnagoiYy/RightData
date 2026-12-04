@@ -125,6 +125,8 @@ try {
   const localNode = await startNode('internal', internalUrl);
   const internal = await until(async () => { const status = await pipeCall(localNode.pipe, 'status'); if (!status.ready && status.lastError) throw new Error(status.lastError); return status.ready && status.boundInstanceId ? status : false; });
   const instance = internal.boundInstanceId;
+  assert.equal((await request(internal, internalUrl, '/api/probe')).status, 200);
+  assert.deepEqual((await pipeCall(localNode.pipe, 'logs')).items, []);
   await until(async () => { const nodes = await fetch(`${discoveryUrl}/v1/instances/${instance}/nodes`).then(response => response.json()); return nodes.nodes?.some(node => node.endpointId === internal.deviceId); });
   checks.push('internal node automatically registers without business login');
   const externalUrl = `https://localhost:${closedPort}`;
@@ -154,10 +156,15 @@ try {
   const resumed = await pipeCall(externalNode.pipe, 'start');
   assert.equal(resumed.deviceId, status.deviceId);
   assert.equal((await request(resumed, externalUrl, '/api/probe')).status, 200);
-  const logs = await pipeCall(externalNode.pipe, 'logs');
-  assert.ok(logs.items.length > 0);
+  assert.deepEqual((await pipeCall(externalNode.pipe, 'logs')).items, []);
+  const logs = await until(async () => {
+    const received = await pipeCall(localNode.pipe, 'logs');
+    return received.items.some(item => item.outcome === 'success') ? received : false;
+  });
+  assert.ok(logs.items.every(item => item.action === 'forward' && item.mode === 'peer' && item.peerId === status.deviceId && item.bytesSent + item.bytesReceived > 0));
+  assert.ok(logs.items.some(item => item.outcome === 'success' && item.bytesSent > 0 && item.bytesReceived > 0));
   assert.ok(!JSON.stringify(logs).includes(token)); assert.ok(!JSON.stringify(logs).includes(backend.password));
-  checks.push('restart retains device identity and transport logs omit business credentials');
+  checks.push('direct and outgoing traffic leave no relay logs; only the forwarding node records incoming transfers and byte counts');
 
   const backupNode = await startNode('internal-backup', internalUrl);
   await until(async () => {

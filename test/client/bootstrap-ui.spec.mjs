@@ -13,6 +13,10 @@ test('完整用户资料创建、回读和局部清空不覆盖其他授权', as
   control.users=[control.user];
   control.configs.set('role:viewer',{id:'role:viewer',kind:'role',name:'查看员',version:1,body:{enabled:true,permissions:[]}});
   await page.goto('/#users');
+  await expect(page.getByRole('columnheader', { name: '账号', exact: true })).toBeVisible();
+  await expect(page.getByRole('columnheader', { name: '角色', exact: true })).toHaveCount(0);
+  const userListReads = () => control.requests.filter(item => item.path === '/api/v1/users' && item.method === 'GET');
+  expect(userListReads()).toHaveLength(1);
   await page.getByRole('button',{name:/新建用户/}).click();
   const drawer = page.getByRole('dialog',{name:'新建用户'});
   await expect(drawer.getByLabel('岗位',{exact:true})).toHaveValue('员工');
@@ -23,19 +27,20 @@ test('完整用户资料创建、回读和局部清空不覆盖其他授权', as
   await drawer.getByLabel('初始密码',{exact:true}).fill('Test-User-Password-2026');
   
   for (const [label,value] of Object.values(fields)) await drawer.getByLabel(label,{exact:true}).fill(value);
-  await drawer.getByLabel('角色',{exact:true}).click();
-  await page.locator('.ant-select-dropdown').getByText('查看员',{exact:true}).click();
-  await drawer.getByLabel('姓名',{exact:true}).click();
+  await expect(drawer.getByLabel('角色',{exact:true})).toHaveCount(0);
   await drawer.getByRole('button',{name:'保存',exact:true}).click();
   await expect(drawer).not.toBeVisible();
   const created = control.users.find(user=>user.id==='created-user');
-  expect(created).toMatchObject({...profile,roleIds:['role:viewer']});
+  expect(created).toMatchObject(profile);
+  expect(control.requests.find(item => item.path === '/api/v1/users' && item.method === 'POST').body).not.toHaveProperty('roleIds');
+  expect(userListReads()).toHaveLength(2);
   const row=page.getByRole('row').filter({has:page.getByRole('cell',{name:'zhangxiao',exact:true})});
   await expect(row).toContainText('张晓');
   for (const value of [profile.department,profile.section,profile.phone,profile.email,profile.position]) await expect(row.getByRole('cell',{name:value,exact:true})).toBeVisible();
   await row.getByRole('button',{name:'编辑',exact:true}).click();
   const edit=page.getByRole('dialog',{name:'编辑用户'});
   await expect(edit.getByLabel('手机号',{exact:true})).toHaveValue(profile.phone);
+  await expect(edit.getByLabel('角色',{exact:true})).toHaveCount(0);
   
   for (const [label,value] of Object.values(fields)) await expect(edit.getByLabel(label,{exact:true})).toHaveValue(value);
   created.roleIds=['role:concurrently-assigned'];
@@ -51,6 +56,8 @@ test('完整用户资料创建、回读和局部清空不覆盖其他授权', as
   expect(patch.body).toEqual({phone:'',position:'经理'});
   expect(created.roleIds).toEqual(['role:concurrently-assigned']);
   expect(created.company).toBe(profile.company);
+  expect(userListReads()).toHaveLength(3);
+  expect(control.requests.some(item => item.path === '/api/v1/configs?kind=role')).toBe(false);
   const editButton = row.getByRole('button',{name:'编辑',exact:true});
   await expect(editButton).toBeInViewport();
   expect(pageErrors).toEqual([]);

@@ -1,5 +1,5 @@
 use crate::error::{Result, TransportError};
-use crate::models::{ConnectionSettings, TransportLogEntry};
+use crate::models::ConnectionSettings;
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use rand::RngCore;
@@ -218,21 +218,6 @@ impl Storage {
             fs::remove_file(path).map_err(|_| TransportError::storage("无法清除登录恢复信息"))?;
         }
         Ok(())
-    }
-
-    pub fn load_transport_logs(&self) -> Result<Vec<TransportLogEntry>> {
-        let path = self.root.join("transport-logs.json");
-        if !path.exists() {
-            return Ok(Vec::new());
-        }
-        let bytes = fs::read(path).map_err(|_| TransportError::storage("无法读取本地中转日志"))?;
-        serde_json::from_slice(&bytes).map_err(|_| TransportError::storage("本地中转日志已损坏"))
-    }
-
-    pub fn save_transport_logs(&self, entries: &[TransportLogEntry]) -> Result<()> {
-        let bytes = serde_json::to_vec(entries)
-            .map_err(|_| TransportError::storage("无法编码本地中转日志"))?;
-        self.atomic_write(&self.root.join("transport-logs.json"), &bytes)
     }
 
     fn read_or_create_key(&self, create: bool) -> Result<Zeroizing<Vec<u8>>> {

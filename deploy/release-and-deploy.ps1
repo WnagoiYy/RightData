@@ -2,6 +2,8 @@
 param(
     [switch]$LocalOnly,
     [switch]$UseArtifacts,
+    [switch]$MirrorOnly,
+    [ValidateRange(1, 360)][int]$CiWaitMinutes = 120,
     [string]$SshConfig = (Join-Path $env:USERPROFILE '.ssh/rightdata_u5x_config')
 )
 
@@ -12,6 +14,11 @@ if (Test-Path -LiteralPath (Join-Path $project '.git')) { $repo = $project }
 $version = (Get-Content "$project/client/package.json" -Raw | ConvertFrom-Json).version
 if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid release version.' }
 $tag = "v$version"
+if ($MirrorOnly) {
+    if ($LocalOnly -or $UseArtifacts) { throw '-MirrorOnly does not use local artifacts or local deployment.' }
+    & "$PSScriptRoot/github/mirror-release.ps1" -Version $version -WaitMinutes $CiWaitMinutes
+    return
+}
 $output = Join-Path $project "test/artifacts/release-$version"
 New-Item -ItemType Directory -Force $output | Out-Null
 
@@ -58,5 +65,6 @@ if (!$LocalOnly) {
     }
     Invoke-Checked git @('-C', $repo, 'push', '--atomic', 'origin', "${head}:refs/heads/main", "refs/tags/$tag")
     Write-Output "Pushed $tag. The tag starts the GitHub Actions release."
+    & "$PSScriptRoot/github/mirror-release.ps1" -Version $version -Commit $head -WaitMinutes $CiWaitMinutes
 }
 Write-Output "Local release: $output"

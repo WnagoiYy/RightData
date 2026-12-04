@@ -21,7 +21,7 @@ if (process.env.RIGHTDATA_VERIFY_CURL === '1') {
 }
 const version = release.tag_name.replace(/^v/, '');
 if (!/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid release version');
-const output = resolve(`test/artifacts/release-${version}`);
+const output = resolve(process.env.RIGHTDATA_VERIFY_OUTPUT || `test/artifacts/release-${version}`);
 await mkdir(output, { recursive: true });
 const trusted = Buffer.from((await readFile('client/update-public-key.pub', 'utf8')).trim(), 'base64');
 if (trusted.length !== 42 || trusted.subarray(0, 2).toString() !== 'Ed') throw new Error('Invalid trusted public key');
@@ -69,14 +69,19 @@ async function download(address, limit) {
 }
 
 const results = [];
-for (const target of ['windows-x64', 'macos-arm64', 'macos-x64', 'server-windows-x64', 'server-linux-x64', 'server-linux-arm64']) {
+const targets = ['windows-x64', 'macos-arm64', 'macos-x64', 'server-windows-x64', 'server-linux-x64', 'server-linux-arm64'];
+if (process.env.RIGHTDATA_VERIFY_REQUIRE_MAC_AUTO === '1' || release.assets.some(asset => asset.name.startsWith('latest-auto-macos-'))) {
+  targets.push('auto-macos-arm64', 'auto-macos-x64');
+}
+for (const target of targets) {
   const isServer = target.startsWith('server-');
-  const [platform, arch] = (isServer ? target.slice(7) : target).split('-');
+  const isMacUpdater = target.startsWith('auto-');
+  const [platform, arch] = target.replace(/^(server|auto)-/, '').split('-');
   const manifestName = `latest-${target}.json`;
   // Exercise the exact latest URL used by the client, including GitHub redirects.
   const manifestPath = requestedVersion ? `download/v${version}` : 'latest/download';
   const manifest = JSON.parse(await download(`https://github.com/${repository}/releases/${manifestPath}/${manifestName}`, 262144));
-  const name = isServer ? `RightDataServer-${version}-${platform}-${arch}.${platform === 'windows' ? 'zip' : 'tar.gz'}` : `RightData-${version}-${target}.${platform === 'windows' ? 'exe' : 'dmg'}`;
+  const name = isServer ? `RightDataServer-${version}-${platform}-${arch}.${platform === 'windows' ? 'zip' : 'tar.gz'}` : `RightData-${version}-${platform}-${arch}.${platform === 'windows' ? 'exe' : isMacUpdater ? 'app.tar.gz' : 'dmg'}`;
   const asset = release.assets.find(item => item.name === name);
   if (!asset || manifest.fileName !== name || manifest.version !== version || manifest.platform !== platform || manifest.arch !== arch || manifest.downloadUrl !== asset.browser_download_url || manifest.size !== asset.size || `sha256:${manifest.sha256}` !== asset.digest) throw new Error(`Release metadata mismatch: ${target}`);
   const bytes = await download(manifest.downloadUrl, asset.size);

@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -15,10 +16,13 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
-	_ "github.com/duckdb/duckdb-go/v2"
+	"github.com/duckdb/duckdb-go/v2"
 )
+
+const systemStoreConnections = 4
 
 func NewID() string {
 	b := make([]byte, 24)
@@ -43,19 +47,35 @@ func openVault(ctx context.Context, path, password, backupDirectory, logPassword
 	if len(password) < 12 {
 		return nil, Error(400, "invalid_password", "数据库密码至少需要12个字符")
 	}
-	db, err := sql.Open("duckdb", ":memory:?threads=2&memory_limit=512MB&autoinstall_known_extensions=false&autoload_known_extensions=false")
+	var initialized atomic.Bool
+	connector, err := duckdb.NewConnector(":memory:?threads=2&memory_limit=512MB&autoinstall_known_extensions=false&autoload_known_extensions=false", func(conn driver.ExecerContext) error {
+		if !initialized.Load() {
+			return nil
+		}
+		// Attachments are shared by the engine, while USE applies to each connection.
+		_, err := conn.ExecContext(context.Background(), "USE vault", nil)
+		return err
+	})
 	if err != nil {
 		return nil, errors.New("数据库引擎初始化失败")
 	}
+	db := sql.OpenDB(connector)
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
-	fail := func() (*sql.DB, error) {
-		db.Close()
-		return nil, errors.New("加密数据库打开失败，请核对数据库文件、启动凭据与运行权限")
+	defer func() {
+		if !initialized.Load() {
+			db.Close()
+		}
+	}()
+	openError := errors.New("加密数据库打开失败，请核对数据库文件、启动凭据与运行权限")
+	setup, err := db.Conn(ctx)
+	if err != nil {
+		return nil, openError
 	}
+	defer setup.Close()
 	var platform, engine string
-	if db.QueryRowContext(ctx, "PRAGMA platform").Scan(&platform) != nil || db.QueryRowContext(ctx, "SELECT version()").Scan(&engine) != nil {
-		return fail()
+	if setup.QueryRowContext(ctx, "PRAGMA platform").Scan(&platform) != nil || setup.QueryRowContext(ctx, "SELECT version()").Scan(&engine) != nil {
+		return nil, openError
 	}
 	extension := os.Getenv("RIGHTDATA_DUCKDB_EXTENSION")
 	if extension == "" {
@@ -69,16 +89,14 @@ func openVault(ctx context.Context, path, password, backupDirectory, logPassword
 		}
 	}
 	if extension == "" {
-		db.Close()
 		return nil, errors.New("缺少匹配引擎平台的离线 httpfs 扩展；请运行 deploy/scripts/prepare-duckdb.ps1 或设置 RIGHTDATA_DUCKDB_EXTENSION")
 	}
-	if _, err = db.ExecContext(ctx, "LOAD "+sqlLiteral(filepath.ToSlash(extension))); err != nil {
-		db.Close()
+	if _, err = setup.ExecContext(ctx, "LOAD "+sqlLiteral(filepath.ToSlash(extension))); err != nil {
 		return nil, fmt.Errorf("离线 httpfs 扩展无法加载（%s / %s）: %w", engine, platform, err)
 	}
 	temp := filepath.Join(filepath.Dir(path), "tmp")
 	if err = os.MkdirAll(temp, 0700); err != nil {
-		return fail()
+		return nil, openError
 	}
 	settings := []string{"SET temp_directory = " + sqlLiteral(filepath.ToSlash(temp)), "SET max_temp_directory_size = '1GB'", "ATTACH " + sqlLiteral(filepath.ToSlash(path)) + " AS vault (TYPE DUCKDB, ENCRYPTION_KEY " + sqlLiteral(password) + ", STORAGE_VERSION 'latest')", "USE vault"}
 	if logPassword != "" {
@@ -88,21 +106,20 @@ func openVault(ctx context.Context, path, password, backupDirectory, logPassword
 	if backupDirectory != "" {
 		backupAbs, e := filepath.Abs(backupDirectory)
 		if e != nil {
-			return fail()
+			return nil, openError
 		}
 		settings = append(settings, "SET allowed_directories=["+sqlLiteral(filepath.ToSlash(backupAbs))+"]")
 	}
 	settings = append(settings, "SET enable_external_access=false")
 	for _, q := range settings {
-		if _, err = db.ExecContext(ctx, q); err != nil {
-			return fail()
+		if _, err = setup.ExecContext(ctx, q); err != nil {
+			return nil, openError
 		}
 	}
-	var version string
-	if err = db.QueryRowContext(ctx, "SELECT version()").Scan(&version); err != nil || !strings.HasPrefix(version, "v2.") {
-		db.Close()
+	if !strings.HasPrefix(engine, "v2.") {
 		return nil, errors.New("需要 DuckDB 2.x 引擎")
 	}
+	initialized.Store(true)
 	return db, nil
 }
 
@@ -307,6 +324,8 @@ func Open(ctx context.Context, c Config) (*App, error) {
 		cancel()
 		return nil, err
 	}
+	db.SetMaxOpenConns(systemStoreConnections)
+	db.SetMaxIdleConns(systemStoreConnections)
 	a.StartCleanup()
 	ok = true
 	return a, nil

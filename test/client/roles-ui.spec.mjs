@@ -8,11 +8,13 @@ test('role assignments stay separate from inherited permissions and menu restric
   control.users = [control.user, { id: 'analyst', username: '数据分析员', permissions: ['data.read', 'resources.read', 'docs.read'], directPermissions: ['data.read'], roleIds: [role.id], disabled: false }];
   await page.goto('/#users');
   const row = page.getByRole('row').filter({ hasText: '数据分析员' });
-  await expect(row).toContainText('分析员');
+  await expect(row).toContainText('数据分析员');
+  await expect(page.getByRole('columnheader', { name: '角色', exact: true })).toHaveCount(0);
   expect(control.requests.filter(request => request.path === '/api/v1/users' && request.method === 'GET')).toHaveLength(1);
-  expect(control.requests.filter(request => request.path === '/api/v1/configs?kind=role' && request.method === 'GET')).toHaveLength(1);
+  expect(control.requests.filter(request => request.path === '/api/v1/configs?kind=role' && request.method === 'GET')).toHaveLength(0);
   await row.getByRole('button', { name: '编辑', exact: true }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(page.getByRole('dialog').getByLabel('角色', { exact: true })).toHaveCount(0);
   await expect(page.getByRole('dialog').getByText('附加功能权限', { exact: true })).toHaveCount(0);
   await page.getByRole('dialog').getByLabel('姓名', { exact: true }).fill('分析员甲');
   await page.getByRole('dialog').getByRole('button', { name: '保存', exact: true }).click();

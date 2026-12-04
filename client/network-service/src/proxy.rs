@@ -2,7 +2,7 @@ use crate::network::Network;
 use anyhow::{Context, Result, ensure};
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -98,7 +98,6 @@ fn parse_header(header: &[u8], expected: &Url, authorization: &str) -> Result<Pr
 }
 
 async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
-    let started = Instant::now();
     let mut bytes = Vec::new();
     let header_end = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -130,7 +129,7 @@ async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
             return Err(error);
         }
     };
-    let (mut tunnel, _, peer_id) = match service.connect_backend(&config).await {
+    let (mut tunnel, _, _) = match service.connect_backend(&config).await {
         Ok(value) => value,
         Err(error) => {
             let body = serde_json::json!({"code":"backend_unavailable", "message":"暂时无法连接服务，请稍后重试", "data":null}).to_string();
@@ -140,17 +139,6 @@ async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
                 body
             );
             let _ = client.write_all(response.as_bytes()).await;
-            service
-                .log(
-                    "connect",
-                    &error.to_string(),
-                    "failed",
-                    started.elapsed(),
-                    None,
-                    0,
-                    0,
-                )
-                .await;
             return Err(error);
         }
     };
@@ -164,20 +152,7 @@ async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
     if bytes.len() > header_end {
         tunnel.write_all(&bytes[header_end..]).await?;
     }
-    let result = tokio::io::copy_bidirectional(&mut client, &mut tunnel).await;
-    let (sent, received) = result.as_ref().copied().unwrap_or_default();
-    service
-        .log(
-            "tunnel",
-            "backend",
-            if result.is_ok() { "success" } else { "failed" },
-            started.elapsed(),
-            peer_id.as_deref(),
-            sent,
-            received,
-        )
-        .await;
-    result?;
+    tokio::io::copy_bidirectional(&mut client, &mut tunnel).await?;
     Ok(())
 }
 

@@ -3,6 +3,7 @@ package server_test
 import (
 	"encoding/json"
 	"server/app"
+	"slices"
 	"testing"
 )
 
@@ -32,6 +33,30 @@ func TestRolesEnforceMenuAccessAndLiveRevocation(t *testing.T) {
 		t.Fatalf("assigned menu unavailable: %#v %v", menus, err)
 	}
 	outsider := persistedUser(t, a, "role-outsider", "resources.read")
+	checkListedRoles := func() {
+		t.Helper()
+		list, err := auth.Users(ctx, &app.UsersReq{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{user.ID, outsider.ID} {
+			single, err := a.UserByID(ctx, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			index := slices.IndexFunc(list.Items, func(item *app.User) bool { return item.ID == id })
+			if index < 0 {
+				t.Fatalf("user %s missing from list", id)
+			}
+			item := list.Items[index]
+			if !slices.Equal(item.RoleIDs, single.RoleIDs) ||
+				!slices.Equal(item.Permissions, single.Permissions) ||
+				!slices.Equal(item.MenuIDs, single.MenuIDs) {
+				t.Fatalf("incorrect batched authorization for user %s", id)
+			}
+		}
+	}
+	checkListedRoles()
 	menus, err = resources.Menus(userContext(t, outsider), &app.MenuListReq{})
 	if err != nil || len(menus.Items) != 0 {
 		t.Fatalf("role menu leaked: %#v %v", menus, err)
@@ -56,6 +81,7 @@ func TestRolesEnforceMenuAccessAndLiveRevocation(t *testing.T) {
 	if app.HasPermission(current, "docs.read") || !app.HasPermission(current, "data.read") {
 		t.Fatalf("disabled role still effective: %#v", current)
 	}
+	checkListedRoles()
 	nextRevision, _ := a.AuthorizationRevision(ctx)
 	if revision == nextRevision {
 		t.Fatal("role revocation did not invalidate authorization")

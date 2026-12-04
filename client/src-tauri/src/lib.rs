@@ -15,6 +15,8 @@ mod screen;
 mod storage;
 mod transport;
 mod updater;
+#[cfg(target_os = "macos")]
+mod macos_update;
 
 use collector::*;
 use commands::*;
@@ -146,18 +148,34 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let root = app_data_root(app)?;
+            let updater = updater::UpdateManager::from_build(root.join("updates"));
             #[cfg(target_os = "macos")]
-            network_service::initialize_macos(&app.path().resource_dir()?)?;
+            let relaunch = macos_update::relaunch_id();
+            #[cfg(target_os = "macos")]
+            if let Some(id) = &relaunch {
+                updater.record("restart_started", format_args!("version={} id={id}", env!("CARGO_PKG_VERSION")));
+            }
+            #[cfg(target_os = "macos")]
+            if let Err(error) = network_service::initialize_macos(&app.path().resource_dir()?) {
+                if relaunch.is_some() {
+                    updater.record("restart_failed", format_args!("stage=network_service code={}", error.code));
+                }
+                return Err(error.into());
+            }
             let state = AppState::new(root.clone())?;
             app.manage(state);
             let event_queue = client_events::ClientEventQueue::open(root.clone())?;
             let event_queue_error = event_queue.initialization_error();
             app.manage(event_queue);
-            app.manage(updater::UpdateManager::from_build(root.join("updates")));
+            app.manage(updater);
             app.manage(ScreenManager::new(root.join("screens")));
             app.manage(dacp::DacpManager::new(root.join("dacp")));
             app.manage(PreviewStore::default());
             install_tray(app)?;
+            #[cfg(target_os = "macos")]
+            if let Some(id) = &relaunch {
+                macos_update::mark_restarted(&root.join("updates"), id);
+            }
             let initialization_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let state = initialization_handle.state::<AppState>();
@@ -165,24 +183,12 @@ pub fn run() {
                     state.mark_disconnected(&error).await;
                 }
             });
-            let handle = app.handle().clone();
-            tauri::async_runtime::spawn(async move {
-                if let Some(error) = event_queue_error {
-                    handle
-                        .state::<AppState>()
-                        .record_transport(
-                            "CLIENT_EVENT_QUEUE",
-                            &error.code,
-                            None,
-                            None,
-                            false,
-                            std::time::Duration::ZERO,
-                        )
-                        .await;
-                    return;
-                }
-                deliver_client_events(&handle).await;
-            });
+            if event_queue_error.is_none() {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    deliver_client_events(&handle).await;
+                });
+            }
             let scheduler_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_secs(15));

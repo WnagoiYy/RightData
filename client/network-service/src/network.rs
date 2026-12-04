@@ -27,6 +27,7 @@ use url::Url;
 
 pub const ALPN: &[u8] = b"rightdata/relay/1";
 const LOG_LIMIT: usize = 2000;
+const FORWARD_ACTION: &str = "forward";
 const LOCAL_TUNNEL_LIMIT: usize = 64;
 const PEER_CONNECTION_LIMIT: usize = 24;
 const PEER_CONNECTIONS_PER_DEVICE: usize = 2;
@@ -253,19 +254,26 @@ async fn limiter_for(
 async fn copy_with_activity(
     reader: &mut (impl AsyncRead + Unpin),
     writer: &mut (impl AsyncWrite + Unpin),
-    activity: watch::Sender<u64>,
-) -> std::io::Result<u64> {
-    let mut total = 0u64;
+    activity: watch::Sender<[u64; 2]>,
+    direction: usize,
+) -> std::io::Result<()> {
     let mut buffer = [0u8; 16 * 1024];
     loop {
         let count = reader.read(&mut buffer).await?;
         if count == 0 {
-            writer.shutdown().await?;
-            return Ok(total);
+            return writer.shutdown().await;
         }
-        writer.write_all(&buffer[..count]).await?;
-        total = total.saturating_add(count as u64);
-        activity.send_modify(|value| *value = value.wrapping_add(1));
+        let mut remaining = &buffer[..count];
+        while !remaining.is_empty() {
+            let written = writer.write(remaining).await?;
+            if written == 0 {
+                return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            activity.send_modify(|bytes| {
+                bytes[direction] = bytes[direction].saturating_add(written as u64);
+            });
+            remaining = &remaining[written..];
+        }
     }
 }
 
@@ -275,28 +283,29 @@ async fn relay_with_idle_timeout(
     downstream_reader: &mut (impl AsyncRead + Unpin),
     downstream_writer: &mut (impl AsyncWrite + Unpin),
     idle_timeout: Duration,
-) -> Result<(u64, u64)> {
-    let (activity, mut observed) = watch::channel(0u64);
-    let upstream = copy_with_activity(upstream_reader, upstream_writer, activity.clone());
-    let downstream = copy_with_activity(downstream_reader, downstream_writer, activity);
-    tokio::pin!(upstream, downstream);
+) -> (Result<()>, [u64; 2]) {
+    let (activity, mut observed) = watch::channel([0, 0]);
+    let transfer = async {
+        tokio::try_join!(
+            copy_with_activity(upstream_reader, upstream_writer, activity.clone(), 0),
+            copy_with_activity(downstream_reader, downstream_writer, activity.clone(), 1),
+        )?;
+        Ok(())
+    };
+    tokio::pin!(transfer);
     let timer = tokio::time::sleep(idle_timeout);
     tokio::pin!(timer);
-    let mut up_result = None;
-    let mut down_result = None;
-    loop {
+    let result = loop {
         tokio::select! {
-            result = &mut upstream, if up_result.is_none() => up_result = Some(result),
-            result = &mut downstream, if down_result.is_none() => down_result = Some(result),
-            changed = observed.changed(), if up_result.is_none() || down_result.is_none() => {
-                if changed.is_ok() { timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout); }
+            result = &mut transfer => break result,
+            _ = observed.changed() => {
+                timer.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
             },
-            _ = &mut timer => bail!("节点隧道空闲超时"),
+            _ = &mut timer => break Err(anyhow::anyhow!("节点隧道空闲超时")),
         }
-        if let (Some(up), Some(down)) = (up_result.take(), down_result.take()) {
-            return Ok((up?, down?));
-        }
-    }
+    };
+    let bytes = *observed.borrow();
+    (result, bytes)
 }
 
 struct ActiveStream(Arc<AtomicUsize>);
@@ -806,18 +815,6 @@ impl Network {
                 }
             }
         }
-        if let Err(error) = &checked {
-            self.log(
-                "probe",
-                &error.to_string(),
-                "failed",
-                started.elapsed(),
-                None,
-                0,
-                0,
-            )
-            .await;
-        }
         checked
     }
     pub async fn connect_backend(
@@ -860,21 +857,6 @@ impl Network {
                 }
                 .into(),
             );
-            drop(current);
-            self.log(
-                "connect",
-                if connected.is_err() {
-                    "直连连接超时"
-                } else {
-                    "直连连接失败"
-                },
-                "failed",
-                Duration::from_secs(0),
-                None,
-                0,
-                0,
-            )
-            .await;
         } else if health.reachable && !health.ready {
             bail!(
                 "{}",
@@ -960,17 +942,6 @@ impl Network {
                     current.mode = "peer".into();
                     current.peer_id = Some(peer_id.clone());
                     current.error = None;
-                    drop(current);
-                    self.log(
-                        "connect",
-                        "backend",
-                        "success",
-                        started.elapsed(),
-                        Some(&peer_id),
-                        0,
-                        0,
-                    )
-                    .await;
                     return Ok((Box::new(tunnel), "peer".into(), Some(peer_id)));
                 }
                 Ok(Err(error)) => {
@@ -1096,7 +1067,7 @@ impl Network {
                             return;
                         }
                         let (mut tcp_read, mut tcp_write) = socket.split();
-                        let result = relay_with_idle_timeout(
+                        let (result, bytes) = relay_with_idle_timeout(
                             &mut receive,
                             &mut tcp_write,
                             &mut tcp_read,
@@ -1104,35 +1075,30 @@ impl Network {
                             PEER_IDLE_TIMEOUT,
                         )
                         .await;
-                        let (sent, received) = result.as_ref().copied().unwrap_or_default();
                         service
-                            .log(
-                                "forward",
-                                "backend",
-                                if result.is_ok() { "success" } else { "failed" },
-                                started.elapsed(),
-                                Some(&peer_id),
-                                sent,
-                                received,
-                            )
+                            .record_forward(&peer_id, result.is_ok(), started.elapsed(), bytes)
                             .await;
                     });
                 }
             });
         }
     }
-    pub async fn log(
-        &self,
-        action: &str,
-        target: &str,
-        outcome: &str,
-        elapsed: Duration,
-        peer_id: Option<&str>,
-        sent: u64,
-        received: u64,
-    ) {
-        let health = self.health.read().await.clone();
-        let record = json!({"id":uuid::Uuid::new_v4().to_string(),"createdAt":chrono::Utc::now().to_rfc3339(),"action":action,"target":target,"outcome":outcome,"durationMs":elapsed.as_millis(),"mode":health.mode,"peerId":peer_id,"bytesSent":sent,"bytesReceived":received});
+    async fn record_forward(&self, peer_id: &str, succeeded: bool, elapsed: Duration, bytes: [u64; 2]) {
+        if bytes == [0, 0] {
+            return;
+        }
+        let record = json!({
+            "id": uuid::Uuid::new_v4().to_string(),
+            "createdAt": chrono::Utc::now().to_rfc3339(),
+            "action": FORWARD_ACTION,
+            "target": "backend",
+            "outcome": if succeeded { "success" } else { "failed" },
+            "durationMs": elapsed.as_millis(),
+            "mode": "peer",
+            "peerId": peer_id,
+            "bytesSent": bytes[0],
+            "bytesReceived": bytes[1],
+        });
         let mut logs = self.logs.lock().await;
         logs.push_back(record);
         while logs.len() > LOG_LIMIT {
@@ -1167,7 +1133,15 @@ impl Network {
         }
     }
     pub async fn logs(&self, limit: usize, offset: usize) -> Value {
-        json!({"items":self.logs.lock().await.iter().rev().skip(offset).take(limit.min(100)).cloned().collect::<Vec<_>>()})
+        let logs = self.logs.lock().await;
+        let items: Vec<_> = logs
+            .iter()
+            .rev()
+            .filter(|item| item.get("action").and_then(Value::as_str) == Some(FORWARD_ACTION))
+            .skip(offset)
+            .take(limit.min(100))
+            .collect();
+        json!({"items": items})
     }
     async fn unregister(&self) {
         let config = self.config.read().await.clone();
@@ -1367,14 +1341,19 @@ mod tests {
         let path = root.join("network.jsonl");
         // Block the atomic replacement for the first batch.
         tokio::fs::create_dir(&path).await.unwrap();
-        service.log("test", "first", "ok", Duration::ZERO, None, 0, 0).await;
-        service.log("test", "second", "ok", Duration::ZERO, None, 0, 0).await;
+        service.record_forward("first", true, Duration::ZERO, [4, 8]).await;
+        service.logs.lock().await.push_back(json!({"action": "tunnel"}));
+        service.record_forward("second", false, Duration::ZERO, [6, 0]).await;
+        service.record_forward("empty", true, Duration::ZERO, [0, 0]).await;
+        assert_eq!(service.logs(1, 0).await["items"][0]["peerId"], "second");
+        assert_eq!(service.logs(1, 1).await["items"][0]["peerId"], "first");
+        assert_eq!(service.logs(1, 2).await["items"], json!([]));
         tokio::time::sleep(Duration::from_secs(3)).await;
         tokio::fs::remove_dir(&path).await.unwrap();
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if let Ok(batch) = tokio::fs::read_to_string(&path).await {
-                    assert_eq!(batch.lines().count(), 2);
+                    assert_eq!(batch.lines().count(), 3);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1458,6 +1437,8 @@ mod tests {
         assert!(response.starts_with("HTTP/1.1 200"));
         server.await.unwrap();
         assert_eq!(writes.load(Ordering::Relaxed), 1);
+        assert_eq!(service.logs(10, 0).await["items"], json!([]));
+        assert!(service.logs.lock().await.is_empty());
         service.shutdown().await;
         drop(service);
         tokio::fs::remove_dir_all(root).await.unwrap();
@@ -1664,10 +1645,10 @@ mod tests {
     #[tokio::test]
     async fn idle_peer_relay_is_terminated() {
         let (mut upstream, _upstream_peer) = tokio::io::duplex(16);
-        let (mut downstream, _downstream_peer) = tokio::io::duplex(16);
+        let mut downstream = &b"reply"[..];
         let mut upstream_sink = tokio::io::sink();
         let mut downstream_sink = tokio::io::sink();
-        let result = relay_with_idle_timeout(
+        let (result, bytes) = relay_with_idle_timeout(
             &mut upstream,
             &mut upstream_sink,
             &mut downstream,
@@ -1676,5 +1657,6 @@ mod tests {
         )
         .await;
         assert!(result.unwrap_err().to_string().contains("空闲超时"));
+        assert_eq!(bytes, [0, 5]);
     }
 }

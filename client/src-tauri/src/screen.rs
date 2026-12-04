@@ -2306,7 +2306,7 @@ mod tests {
             .unwrap();
         assert!(prepared.cache_hit);
         assert_eq!(prepared.version, version.version);
-        assert!(state.transport_logs().await.is_empty());
+        assert!(!root.join("state").join("transport-logs.json").exists());
         let asset = restarted.protocol_response(
             "main",
             http::Request::builder()

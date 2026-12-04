@@ -11,10 +11,10 @@ export const profileGroups: { key: string; label: string; fields: { key: keyof U
 ];
 export const profileKeys = profileGroups.flatMap(group => group.fields.map(field => field.key));
 export function profileValues(user: User): Record<string, unknown> {
-  return { ...Object.fromEntries(profileKeys.map(key => [key, user[key] ?? ''])), username: user.username, roleIds: user.roleIds ?? [], disabled: user.disabled };
+  return { ...Object.fromEntries(profileKeys.map(key => [key, user[key] ?? ''])), username: user.username, disabled: user.disabled };
 }
-export function userPatch(original: User, values: Record<string, unknown>, allowAuthorization: boolean) {
+export function userPatch(original: User, values: Record<string, unknown>, includeDisabled: boolean) {
   const before = profileValues(original);
-  const keys: string[] = [...profileKeys, ...(allowAuthorization ? ['roleIds', 'disabled'] : [])];
+  const keys: string[] = [...profileKeys, ...(includeDisabled ? ['disabled'] : [])];
   return Object.fromEntries(keys.filter(key => values[key] !== undefined && JSON.stringify(before[key]) !== JSON.stringify(values[key])).map(key => [key, values[key]]));
 }

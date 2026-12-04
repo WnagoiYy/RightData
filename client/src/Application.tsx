@@ -1,5 +1,5 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import { App as AntApp, Avatar, Badge, Breadcrumb, Button, ConfigProvider, Drawer, Dropdown, Form, Input, Layout, Menu, Modal, Result, Space, Spin } from 'antd';
+import { App as AntApp, Avatar, Badge, Breadcrumb, Button, ConfigProvider, Drawer, Dropdown, Form, Input, Layout, Menu, Modal, Progress, Result, Space, Spin } from 'antd';
 import type { MenuProps, ThemeConfig } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import { DatabaseOutlined, DesktopOutlined, FileTextOutlined, FolderOutlined, HomeOutlined, LockOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined, ReloadOutlined, SettingOutlined, TeamOutlined, UserOutlined } from '@ant-design/icons';
@@ -64,7 +64,9 @@ class PageBoundary extends Component<{ children: ReactNode }, { failed: boolean 
 const readRoute = () => { try { return decodeURIComponent(window.location.hash.slice(1)) || 'overview'; } catch { return 'overview'; } };
 function Application() {
   useDacpFeedback();
-  const { message } = AntApp.useApp();
+  const { message, notification } = AntApp.useApp();
+  const previewId = new URLSearchParams(window.location.search).get('preview');
+  const startupUpdate = import.meta.env.PROD && isTauri() && !previewId;
   const [user, setUser] = useState<User>();
   const [state, setState] = useState<TransportState>();
   const [booting, setBooting] = useState(true);
@@ -72,6 +74,7 @@ function Application() {
   const [bootError, setBootError] = useState<unknown>();
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [updatesOpen, setUpdatesOpen] = useState(false);
+  const [updating, setUpdating] = useState(startupUpdate);
   const [menus, setMenus] = useState<DynamicMenu[]>([]);
   const [systemMenus, setSystemMenus] = useState<SystemMenu[]>();
   const [refreshingContext, setRefreshingContext] = useState(false);
@@ -270,7 +273,43 @@ function Application() {
       if (children.length) menuItems.push({ type: 'group', key: group.key, label: group.label, children });
     }
   }
-  const previewId = new URLSearchParams(window.location.search).get('preview');
+  useEffect(() => {
+    if (!startupUpdate) return;
+    let active = true;
+    const key = 'client-startup-update';
+    const start = window.setTimeout(async () => {
+      let version: string | undefined;
+      let unlisten: (() => void) | undefined;
+      let launched = false;
+      try {
+        const status = await native<{ available: boolean; configured: boolean; version?: string }>('client_update_check', { startup: true });
+        if (!active || !status.available || !status.configured || !status.version) return;
+        version = status.version;
+        const showDownload = (percent: number) => notification.info({
+          key, title: `正在下载更新 ${version}`, description: <Progress percent={percent} size="small" />, duration: 0,
+        });
+        showDownload(0);
+        unlisten = await listen<number>('rightdata:client-update-progress', ({ payload }) => {
+          if (active) showDownload(payload);
+        }).catch(() => undefined);
+        const request = { version };
+        const result = await native<{ verified: boolean }>('client_update_download', { request });
+        if (!active) return;
+        if (!result.verified) throw new Error('安装包未通过验证');
+        unlisten?.();
+        unlisten = undefined;
+        notification.info({ key, title: `正在安装更新 ${version}`, duration: 0 });
+        await native('client_update_install', { request, automatic: true });
+        launched = true;
+      } catch (cause) {
+        if (active && version) notification.error({ key, title: '客户端更新失败', description: errorMessage(cause), duration: 6 });
+      } finally {
+        unlisten?.();
+        if (active && !launched) setUpdating(false);
+      }
+    }, 0);
+    return () => { active = false; window.clearTimeout(start); };
+  }, [startupUpdate, notification]);
   const contextBlocked = contextError instanceof ApiError && contextError.status === 403;
   const renderRoute = (pageRoute: string): ReactNode => {
     if (!user) return null;
@@ -322,7 +361,7 @@ function Application() {
   };
   const menu = <Menu mode="inline" items={menuItems} selectedKeys={[route]} openKeys={openMenus} onOpenChange={changeOpenMenus} onClick={({ key }) => navigate(key)} className="side-menu" />;
   return <>
-    {booting ? <div className="app-loading" role="status"><Spin size="large" /><span>{slowBoot ? '连接耗时较长，正在恢复登录…' : '正在恢复登录…'}</span>{slowBoot && <Button onClick={openConnectionSettings}>连接设置</Button>}</div> : !user ? <Login onLogin={current => void loggedIn(current).catch(cause => message.error(errorMessage(cause)))} onSettings={openConnectionSettings} initialError={bootError} beforeLogin={beforeLogin} /> : previewId ? <main className="preview-main"><Suspense fallback={<Spin />}><PageBoundary key={`preview:${revision}`}>{contextBlocked ? <Failure error={contextError} retry={() => void refreshContext()} /> : content}</PageBoundary></Suspense></main> : <Layout className="app-shell">
+    {updating ? <div className="app-loading" role="status"><Spin size="large" /><span>正在处理客户端更新…</span></div> : booting ? <div className="app-loading" role="status"><Spin size="large" /><span>{slowBoot ? '连接耗时较长，正在恢复登录…' : '正在恢复登录…'}</span>{slowBoot && <Button onClick={openConnectionSettings}>连接设置</Button>}</div> : !user ? <Login onLogin={current => void loggedIn(current).catch(cause => message.error(errorMessage(cause)))} onSettings={openConnectionSettings} initialError={bootError} beforeLogin={beforeLogin} /> : previewId ? <main className="preview-main"><Suspense fallback={<Spin />}><PageBoundary key={`preview:${revision}`}>{contextBlocked ? <Failure error={contextError} retry={() => void refreshContext()} /> : content}</PageBoundary></Suspense></main> : <Layout className="app-shell">
       {!mobile && <Layout.Sider theme="light" width={212} collapsedWidth={64} collapsed={collapsed} className="app-sider"><div className="brand"><img src={logo} alt="贵州权益数据平台" />{!collapsed && <span>贵州权益数据平台</span>}</div>{menu}</Layout.Sider>}
       <Drawer className="mobile-menu-drawer" title="贵州权益数据平台" placement="left" size={260} open={drawer} onClose={() => setDrawer(false)} styles={{ body: { padding: 0 } }}>{menu}</Drawer>
       <Layout className="main-layout"><Layout.Header className="app-header"><Space size={12}><Button className="header-menu-toggle" aria-label={mobile ? '打开菜单' : collapsed ? '展开菜单' : '收起菜单'} title={mobile ? '打开菜单' : collapsed ? '展开菜单' : '收起菜单'} aria-expanded={mobile ? drawer : !collapsed} type="text" icon={mobile || collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} onClick={() => mobile ? setDrawer(true) : setCollapsed(value => !value)} /><Breadcrumb items={[{ title: '工作台' }, { title: pageTitle }]} /></Space><Space size={14}>

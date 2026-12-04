@@ -306,7 +306,7 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
   const fullResult = !!result && result.truncated !== true && result.rows.length === result.total
   const hasSummaries = visibleColumns.some((column) => column.summary)
   return <div className="rd-config-runtime rd-report-runtime">
-    <ResourceParameterBar parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} actions={<>{canWrite && maintenance?.allowInsert ? <Button onClick={() => setEdit({ action: 'insert', values: {} })}>新增记录</Button> : null}{body.canDownload !== false && <ReportExportButtons name={resource.name} result={result} configuredColumns={body.columns} />}</>} />
+    <ResourceParameterBar report parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} actions={<>{canWrite && maintenance?.allowInsert ? <Button onClick={() => setEdit({ action: 'insert', values: {} })}>新增记录</Button> : null}{body.canDownload !== false && <ReportExportButtons name={resource.name} result={result} configuredColumns={body.columns} />}</>} />
     <Failure error={error} retry={() => void query()} />
     <div className="rd-config-data-surface">
       {!result ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="执行查询后显示数据" /> : <WorkspaceTable

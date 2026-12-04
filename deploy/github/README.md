@@ -31,7 +31,7 @@ Linux ARM64 包沿用手机部署目录结构。构建任务解包检查 `SHA256
 
 CI 固定使用已验证的 Rust 1.99.1。网络服务缓存放在 `client/network-service/target/`，客户端缓存放在 `client/target/`；两个独立依赖图不能共用同一个被 rust-cache 分别清理的目录。构建失败时仍保存已编译的依赖。首次使用新缓存键需要完整构建，后续同工具链和依赖的构建复用缓存；本项目代码变化后的优化与链接仍会执行。
 
-`RIGHTDATA_UPDATE_SIGNING_KEY` 是 Actions Secret，只用于最终包签名；`client/update-public-key.pub` 是随客户端编译的验证公钥。私钥不得进入 Git 历史。自建公网更新源使用可选仓库变量 `RIGHTDATA_PUBLIC_UPDATE_URL`，不设置时会跳过该来源。更新策略见 [客户端更新](../../client/updates.md)。
+`RIGHTDATA_UPDATE_SIGNING_KEY` 是 Actions Secret，只用于最终包签名。`client/update-public-key.pub` 随客户端编译。客户端默认从 `39.106.128.14` 检查更新，仓库变量 `RIGHTDATA_PUBLIC_UPDATE_URL` 可覆盖该地址。更新策略见 [客户端更新](../../client/updates.md)。
 
 `sign-release.mjs` 使用标准 Ed25519/BLAKE2b 生成 Minisign 预哈希签名；测试夹具由原生 `minisign-verify` 验证，避免仅由签名脚本自身验证。
 
@@ -40,6 +40,8 @@ CI 固定使用已验证的 Rust 1.99.1。网络服务缓存放在 `client/netwo
 ## 本机构建
 
 在 Windows 项目根目录执行 `./deploy/release-and-deploy.ps1` 可构建 x64 安装包和 Linux ARM64 服务端包，部署到手机并通过 EasyTier 核对运行版本，然后推送已审查的发布提交及版本标签。执行前需在发布检出目录提交同版本源码。只打包及部署本地端时使用 `-LocalOnly`。
+
+推送后脚本等待对应标签的 GitHub Actions 成功，再从 GitHub Release 下载三个客户端安装包、两个 Mac 自动更新包和三个服务端包，按发布公钥校验全部包和签名。通过本机已配置的 SSH 上传到 `39.106.128.14`，OpenResty 在 `/rightdata-updates/releases/v<version>/` 提供版本化文件，`/rightdata-updates/current/` 提供该版本的更新清单。所有产物均通过校验后才切换当前版本。镜像步骤中断时，可用 `./deploy/release-and-deploy.ps1 -MirrorOnly` 仅重试 GitHub 产物镜像。
 
 在对应目标系统安装 Node.js、Rust 与系统开发工具，执行 `npm ci --prefix client`。设置发布签名 Secret 环境变量后，在项目根目录运行：
 

@@ -5,6 +5,7 @@ use minisign_verify::{PublicKey, Signature, StreamVerifier};
 use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -19,13 +20,21 @@ const ARCH: &str = "arm64";
 #[cfg(not(target_arch = "aarch64"))]
 const ARCH: &str = "x64";
 #[cfg(target_os = "macos")]
-const INSTALLER_EXTENSION: &str = "dmg";
+const INSTALLER_EXTENSION: &str = "app.tar.gz";
 #[cfg(not(target_os = "macos"))]
 const INSTALLER_EXTENSION: &str = "exe";
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const STARTUP_UPDATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const DEFAULT_PUBLIC_UPDATE_ROOT: &str = "https://39.106.128.14/rightdata-updates/current";
+const MANIFEST_VARIANT: &str = if cfg!(target_os = "macos") {
+    "auto-"
+} else {
+    ""
+};
+type InternalUpdateContext = (Client, crate::models::ConnectionSettings, Option<String>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -138,13 +147,17 @@ pub struct UpdateManager {
 
 impl UpdateManager {
     pub fn from_build(staging_dir: PathBuf) -> Self {
+        let default_url =
+            format!("{DEFAULT_PUBLIC_UPDATE_ROOT}/latest-{MANIFEST_VARIANT}{PLATFORM}-{ARCH}.json");
         Self::new_with_github(
             staging_dir,
             Some(
                 option_env!("RIGHTDATA_UPDATE_PUBLIC_KEY")
                     .unwrap_or(include_str!("../../update-public-key.pub")),
             ),
-            option_env!("RIGHTDATA_PUBLIC_UPDATE_URL"),
+            option_env!("RIGHTDATA_PUBLIC_UPDATE_URL")
+                .filter(|value| !value.trim().is_empty())
+                .or(Some(&default_url)),
             Some(option_env!("RIGHTDATA_GITHUB_REPOSITORY").unwrap_or("WnagoiYy/RightData")),
         )
     }
@@ -214,33 +227,71 @@ impl UpdateManager {
         self.trusted_key.is_some()
     }
 
-    /// The supplied client is the transport client's current client, so direct
-    /// and peer access use exactly the same internal URL and request path.
+    pub(crate) fn record(&self, event: &str, detail: impl std::fmt::Display) {
+        use std::io::Write;
+        let path = self.staging_dir.join("update.log");
+        let _ = std::fs::create_dir_all(&self.staging_dir);
+        if std::fs::metadata(&path).is_ok_and(|info| info.len() > 1024 * 1024) {
+            let _ = std::fs::rename(&path, self.staging_dir.join("update.previous.log"));
+        }
+        if let Ok(mut log) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let time = time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default();
+            let _ = writeln!(log, "{time} {event} {detail}");
+        }
+    }
+
     pub async fn check(
         &self,
-        client: &Client,
-        internal_server_url: &str,
-        business_token: Option<&str>,
+        internal_context: impl Future<Output = Result<InternalUpdateContext>>,
         current_version: &str,
+        startup: bool,
     ) -> Result<UpdateCheckResult> {
         let _operation = self.operation.lock().await;
-        let current = parse_stable_version(current_version)?;
-        let internal_url = internal_manifest_url(internal_server_url, current_version)?;
-        let internal = fetch_manifest(
-            client,
-            internal_url,
-            business_token,
-            UpdateSource::Internal,
-            current,
-            current_version,
-        )
-        .await;
-
-        let pending = match internal {
+        let timeout = if startup {
+            STARTUP_UPDATE_TIMEOUT
+        } else {
+            REQUEST_TIMEOUT
+        };
+        let pending = match self.check_public(current_version, timeout).await {
             Ok(value) => value,
-            Err(CheckFailure::Unavailable(_error)) => {
-                self.external_after(UpdateSource::Internal, current_version)
-                    .await?
+            Err(CheckFailure::Unavailable(error)) => {
+                self.record(
+                    "source_unavailable",
+                    format_args!("source=public code={}", error.code),
+                );
+                match internal_context.await {
+                    Ok((client, settings, token)) => {
+                        self.record("check_source", "source=internal");
+                        match fetch_manifest(
+                            &client,
+                            internal_manifest_url(&settings.server_url, current_version)?,
+                            token.as_deref(),
+                            UpdateSource::Internal,
+                            parse_stable_version(current_version)?,
+                            current_version,
+                            timeout,
+                        )
+                        .await
+                        {
+                            Ok(value) => value,
+                            Err(CheckFailure::Unavailable(error)) => {
+                                self.record(
+                                    "source_unavailable",
+                                    format_args!("source=internal code={}", error.code),
+                                );
+                                self.check_github(current_version, error, timeout).await?
+                            }
+                            Err(error) => return Err(error.into_transport()),
+                        }
+                    }
+                    Err(error) => self.check_github(current_version, error, timeout).await?,
+                }
             }
             Err(error) => return Err(error.into_transport()),
         };
@@ -259,9 +310,9 @@ impl UpdateManager {
 
     pub async fn download(
         &self,
-        client: &Client,
-        business_token: Option<&str>,
+        internal_context: impl Future<Output = Result<InternalUpdateContext>>,
         version: &str,
+        on_progress: impl Fn(u8),
     ) -> Result<UpdateDownloadResult> {
         let _operation = self.operation.lock().await;
         let pending = {
@@ -278,15 +329,14 @@ impl UpdateManager {
                 "未配置可信更新发布公钥，不能下载或安装更新",
             )
         })?;
-        let token = match pending.source {
-            UpdateSource::Internal => Some(
-                business_token
-                    .filter(|value| !value.is_empty())
-                    .ok_or_else(|| {
-                        update_validation("update_auth_required", "下载内网更新需要有效登录会话")
-                    })?,
-            ),
-            UpdateSource::Public | UpdateSource::Github => None,
+        let internal = if pending.source == UpdateSource::Internal {
+            let (client, _, token) = internal_context.await?;
+            let token = token.filter(|value| !value.is_empty()).ok_or_else(|| {
+                update_validation("update_auth_required", "下载内网更新需要有效登录会话")
+            })?;
+            Some((client, token))
+        } else {
+            None
         };
         tokio::fs::create_dir_all(&self.staging_dir)
             .await
@@ -301,11 +351,17 @@ impl UpdateManager {
         ));
         let mut verified_pending = pending.clone();
         loop {
-            let download_client = self.client_for_source(client, verified_pending.source)?;
-            let download_token = if verified_pending.source == UpdateSource::Internal {
-                token
-            } else {
-                None
+            self.record(
+                "download_source",
+                format_args!("version={version} source={:?}", verified_pending.source),
+            );
+            let (download_client, download_token) = match verified_pending.source {
+                UpdateSource::Internal => {
+                    let (client, token) = internal.as_ref().expect("internal update context");
+                    (client, Some(token.as_str()))
+                }
+                UpdateSource::Public => (self.public_client()?, None),
+                UpdateSource::Github => (self.github_client()?, None),
             };
             match self
                 .download_and_verify(
@@ -314,17 +370,22 @@ impl UpdateManager {
                     download_token,
                     trusted_key,
                     &temporary,
+                    &on_progress,
                 )
                 .await
             {
                 Ok(()) => break,
                 Err(DownloadFailure::Unavailable(error)) => {
+                    self.record(
+                        "download_source_unavailable",
+                        format_args!("source={:?} code={}", verified_pending.source, error.code),
+                    );
                     let _ = tokio::fs::remove_file(&temporary).await;
                     if verified_pending.source == UpdateSource::Github {
                         return Err(error);
                     }
                     let next = self
-                        .external_after(verified_pending.source, &pending.current_version)
+                        .check_github(&pending.current_version, error, REQUEST_TIMEOUT)
                         .await?
                         .ok_or_else(|| {
                             update_validation(
@@ -368,9 +429,12 @@ impl UpdateManager {
         })
     }
 
-    /// This is deliberately a separate operation. UI code must obtain explicit
-    /// user confirmation before invoking it; no check or download path calls it.
-    pub async fn install(&self, version: &str) -> Result<UpdateInstallResult> {
+    pub async fn install(
+        &self,
+        version: &str,
+        automatic: bool,
+        bundle_id: &str,
+    ) -> Result<UpdateInstallResult> {
         let _operation = self.operation.lock().await;
         let trusted_key = self.trusted_key.as_ref().ok_or_else(|| {
             update_validation(
@@ -395,7 +459,24 @@ impl UpdateManager {
             ));
         }
         verify_file(trusted_key, &verified.pending.manifest, &verified.path).await?;
-        let process_id = launch_installer(&verified.path)?;
+        #[cfg(target_os = "macos")]
+        let process_id = {
+            let _ = automatic;
+            let path = verified.path.clone();
+            let version = version.to_owned();
+            let log = self.staging_dir.join("update.log");
+            let bundle_id = bundle_id.to_owned();
+            tokio::task::spawn_blocking(move || {
+                crate::macos_update::prepare_and_launch(&path, &version, &log, &bundle_id)
+            })
+            .await
+            .map_err(|_| update_install_error("update_helper_failed", "无法准备 Mac 应用更新"))??
+        };
+        #[cfg(not(target_os = "macos"))]
+        let process_id = {
+            let _ = bundle_id;
+            launch_installer(&verified.path, automatic)?
+        };
         Ok(UpdateInstallResult {
             started: true,
             version: verified.pending.manifest.version,
@@ -429,64 +510,55 @@ impl UpdateManager {
         })
     }
 
-    fn client_for_source<'a>(
-        &'a self,
-        internal: &'a Client,
-        source: UpdateSource,
-    ) -> Result<&'a Client> {
-        match source {
-            UpdateSource::Internal => Ok(internal),
-            UpdateSource::Public => self.public_client(),
-            UpdateSource::Github => self.github_client.as_ref().ok_or_else(|| {
-                update_network("github_update_unavailable", "无法初始化 GitHub 更新客户端")
-            }),
-        }
+    fn github_client(&self) -> Result<&Client> {
+        self.github_client.as_ref().ok_or_else(|| {
+            update_network("github_update_unavailable", "无法初始化 GitHub 更新客户端")
+        })
     }
 
-    async fn external_after(
+    async fn check_public(
         &self,
-        source: UpdateSource,
         version: &str,
+        timeout: Duration,
+    ) -> std::result::Result<Option<PendingUpdate>, CheckFailure> {
+        self.record("check_source", "source=public");
+        if self.public_manifest_url.is_none() && !self.public_url_invalid {
+            return Err(CheckFailure::Unavailable(update_network(
+                "public_update_unavailable",
+                "未配置公网更新源",
+            )));
+        }
+        fetch_manifest(
+            self.public_client()?,
+            self.public_check_url(version)?,
+            None,
+            UpdateSource::Public,
+            parse_stable_version(version)?,
+            version,
+            timeout,
+        )
+        .await
+    }
+
+    async fn check_github(
+        &self,
+        version: &str,
+        unavailable: TransportError,
+        timeout: Duration,
     ) -> Result<Option<PendingUpdate>> {
-        let current = parse_stable_version(version)?;
-        let mut last_error = update_network("update_sources_unavailable", "没有可用的备用更新源");
-        if source == UpdateSource::Internal
-            && (self.public_manifest_url.is_some() || self.public_url_invalid)
-        {
-            let url = self.public_check_url(version)?;
-            match fetch_manifest(
-                self.public_client()?,
-                url,
-                None,
-                UpdateSource::Public,
-                current,
-                version,
-            )
-            .await
-            {
-                Ok(value) => return Ok(value),
-                Err(CheckFailure::Unavailable(error)) => last_error = error,
-                Err(error) => return Err(error.into_transport()),
-            }
-        }
-        if source != UpdateSource::Github {
-            if let Some(url) = &self.github_manifest_url {
-                let client = self.github_client.as_ref().ok_or_else(|| {
-                    update_network("github_update_unavailable", "无法初始化 GitHub 更新客户端")
-                })?;
-                return fetch_manifest(
-                    client,
-                    url.clone(),
-                    None,
-                    UpdateSource::Github,
-                    current,
-                    version,
-                )
-                .await
-                .map_err(CheckFailure::into_transport);
-            }
-        }
-        Err(last_error)
+        self.record("check_source", "source=github");
+        let url = self.github_manifest_url.clone().ok_or(unavailable)?;
+        fetch_manifest(
+            self.github_client()?,
+            url,
+            None,
+            UpdateSource::Github,
+            parse_stable_version(version)?,
+            version,
+            timeout,
+        )
+        .await
+        .map_err(CheckFailure::into_transport)
     }
 
     async fn download_and_verify(
@@ -496,6 +568,7 @@ impl UpdateManager {
         token: Option<&str>,
         trusted_key: &PublicKey,
         temporary: &Path,
+        on_progress: &impl Fn(u8),
     ) -> std::result::Result<(), DownloadFailure> {
         let mut request = client
             .get(pending.download_url.clone())
@@ -537,6 +610,9 @@ impl UpdateManager {
             PackageVerifier::new(trusted_key, &signature, expected_sha, pending.manifest.size)
                 .map_err(DownloadFailure::Fatal)?;
         let mut stream = response.bytes_stream();
+        let mut downloaded = 0_u64;
+        let mut reported = 0;
+        on_progress(0);
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(download_reqwest_error)?;
             verifier.update(&chunk).map_err(DownloadFailure::Fatal)?;
@@ -544,6 +620,12 @@ impl UpdateManager {
                 .write_all(&chunk)
                 .await
                 .map_err(|_| DownloadFailure::Fatal(update_storage("写入更新暂存文件失败")))?;
+            downloaded += chunk.len() as u64;
+            let percent = (downloaded * 100 / pending.manifest.size).min(100) as u8;
+            if percent != reported {
+                on_progress(percent);
+                reported = percent;
+            }
         }
         verifier.finish().map_err(DownloadFailure::Fatal)?;
         output
@@ -556,7 +638,7 @@ impl UpdateManager {
 }
 
 #[cfg(windows)]
-fn launch_installer(path: &Path) -> Result<u32> {
+fn launch_installer(path: &Path, automatic: bool) -> Result<u32> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
@@ -580,6 +662,10 @@ fn launch_installer(path: &Path) -> Result<u32> {
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
+    let options: Vec<_> = "/P /R /UPDATE".encode_utf16().chain([0]).collect();
+    if automatic {
+        info.lpParameters = options.as_ptr();
+    }
     info.nShow = SW_SHOWNORMAL;
 
     if unsafe { ShellExecuteExW(&mut info) } == 0 {
@@ -612,20 +698,11 @@ fn launch_installer(path: &Path) -> Result<u32> {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-fn launch_installer(_path: &Path) -> Result<u32> {
+fn launch_installer(_path: &Path, _automatic: bool) -> Result<u32> {
     Err(update_validation(
         "update_install_unsupported",
         "当前平台不支持安装 Windows 客户端更新",
     ))
-}
-
-#[cfg(target_os = "macos")]
-fn launch_installer(path: &Path) -> Result<u32> {
-    let child = std::process::Command::new("/usr/bin/open")
-        .arg(path)
-        .spawn()
-        .map_err(|_| update_install_error("update_install_failed", "无法打开更新磁盘映像"))?;
-    Ok(child.id())
 }
 
 fn github_manifest_url(repository: &str) -> Option<Url> {
@@ -643,7 +720,7 @@ fn github_manifest_url(repository: &str) -> Option<Url> {
         return None;
     }
     Url::parse(&format!(
-        "https://github.com/{repository}/releases/latest/download/latest-{PLATFORM}-{ARCH}.json"
+        "https://github.com/{repository}/releases/latest/download/latest-{MANIFEST_VARIANT}{PLATFORM}-{ARCH}.json"
     ))
     .ok()
 }
@@ -771,11 +848,12 @@ async fn fetch_manifest(
     source: UpdateSource,
     current_version: (u64, u64, u64),
     current_version_text: &str,
+    timeout: Duration,
 ) -> std::result::Result<Option<PendingUpdate>, CheckFailure> {
     let mut request = client
         .get(url.clone())
         .header("Accept", "application/json")
-        .timeout(REQUEST_TIMEOUT);
+        .timeout(timeout);
     if let Some(token) = token.filter(|value| !value.is_empty()) {
         request = request.bearer_auth(token);
     }
@@ -815,6 +893,19 @@ async fn fetch_manifest(
         } else {
             CheckFailure::Other(error)
         });
+    }
+    if source == UpdateSource::Public
+        && url.as_str().starts_with(DEFAULT_PUBLIC_UPDATE_ROOT)
+        && response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.split(';').next() == Some("text/html"))
+    {
+        return Err(CheckFailure::Unavailable(update_network(
+            "public_update_unavailable",
+            "公网更新清单尚未上线",
+        )));
     }
     let bytes = bounded_response(response, MAX_MANIFEST_BYTES)
         .await
@@ -1405,7 +1496,43 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn internal_204_is_success_and_never_uses_public_fallback() {
+    async fn mirror_response_is_used_without_initializing_internal_transport() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = [0u8; 2048];
+            let size = stream.read(&mut buffer).await.unwrap();
+            let request = String::from_utf8_lossy(&buffer[..size]);
+            assert!(request.starts_with(&format!(
+                "GET /latest.json?platform={PLATFORM}&arch={ARCH}&currentVersion=0.1.0 "
+            )));
+            assert!(!request.to_ascii_lowercase().contains("authorization:"));
+            stream
+                .write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+        });
+        let staging = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test/runtime/rust-tests")
+            .join(format!("updater-{}", uuid::Uuid::new_v4()));
+        let mut manager = UpdateManager::new(staging, None, None);
+        manager.public_manifest_url =
+            Some(Url::parse(&format!("http://{address}/latest.json")).unwrap());
+        let result = manager
+            .check(
+                async { panic!("unexpected internal update request") },
+                "0.1.0",
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(!result.available);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unavailable_mirror_falls_back_to_internal_204() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -1431,7 +1558,20 @@ mod tests {
             .build()
             .unwrap();
         let result = manager
-            .check(&client, &format!("http://{address}"), None, "0.1.0")
+            .check(
+                async {
+                    Ok((
+                        client,
+                        crate::models::ConnectionSettings {
+                            server_url: format!("http://{address}"),
+                            ..Default::default()
+                        },
+                        None,
+                    ))
+                },
+                "0.1.0",
+                false,
+            )
             .await
             .unwrap();
         assert!(!result.available);

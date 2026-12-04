@@ -24,7 +24,10 @@ async function main() {
   if (!input || !output || !['windows-x64', 'macos-arm64', 'macos-x64'].includes(`${platform}-${arch}`)) throw new Error('Usage: sign-release.mjs package platform arch output-dir');
   const version = JSON.parse(await readFile(new URL('../../client/package.json', import.meta.url))).version;
   const repository = process.env.GITHUB_REPOSITORY || 'WnagoiYy/RightData';
-  const fileName = `RightData-${version}-${platform}-${arch}.${platform === 'windows' ? 'exe' : 'dmg'}`;
+  const macUpdater = platform === 'macos' && input.endsWith('.app.tar.gz');
+  const extension = platform === 'windows' ? 'exe' : macUpdater ? 'app.tar.gz' : 'dmg';
+  const variant = macUpdater ? 'auto-' : '';
+  const fileName = `RightData-${version}-${platform}-${arch}.${extension}`;
   const bytes = await readFile(input);
   const signed = signPackage(bytes, fileName, version, JSON.parse(process.env.RIGHTDATA_UPDATE_SIGNING_KEY || 'null'));
   const expected = (await readFile(new URL('../../client/update-public-key.pub', import.meta.url), 'utf8')).trim();
@@ -32,10 +35,10 @@ async function main() {
   await mkdir(output, { recursive: true });
   await writeFile(resolve(output, fileName), bytes);
   await writeFile(resolve(output, `${fileName}.minisig`), signed.signature);
-  const manifest = { id: `github-${version.replaceAll('.', '-')}-${platform}-${arch}`, version, platform, arch, ...signed, fileName,
+  const manifest = { id: `github-${version.replaceAll('.', '-')}-${variant}${platform}-${arch}`, version, platform, arch, ...signed, fileName,
     downloadUrl: `https://github.com/${repository}/releases/download/v${version}/${fileName}`, notes: `RightData ${version}` };
   delete manifest.trustedKey;
-  await writeFile(resolve(output, `latest-${platform}-${arch}.json`), JSON.stringify(manifest, null, 2) + '\n');
+  await writeFile(resolve(output, `latest-${variant}${platform}-${arch}.json`), JSON.stringify(manifest, null, 2) + '\n');
   console.log(JSON.stringify({ file: basename(fileName), size: signed.size, sha256: signed.sha256 }));
 }
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();

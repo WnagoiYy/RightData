@@ -35,6 +35,52 @@ type roleQueryer interface {
 }
 
 func resolveUserRolesWith(ctx context.Context, queryer roleQueryer, user *User) error {
+	return resolveRoles(ctx, queryer, []*User{user}, user.ID)
+}
+
+type assignedRole struct {
+	id   string
+	body string
+}
+
+// An empty userID selects assignments for the complete user list.
+func resolveRoles(ctx context.Context, queryer roleQueryer, users []*User, userID string) error {
+	if len(users) == 0 {
+		return nil
+	}
+	rows, err := queryer.QueryContext(ctx, `SELECT ur.user_id,c.id,c.body
+		FROM user_roles ur JOIN configs c ON c.id=ur.role_id AND c.kind='role'
+		WHERE (?='' OR ur.user_id=?) ORDER BY ur.user_id,c.id`, userID, userID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	assignments := make(map[string][]assignedRole)
+	for rows.Next() {
+		var id string
+		var role assignedRole
+		if err = rows.Scan(&id, &role.id, &role.body); err != nil {
+			return err
+		}
+		assignments[id] = append(assignments[id], role)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	records, err := menuRecordsWith(ctx, queryer)
+	if err != nil {
+		return err
+	}
+	for _, user := range users {
+		applyUserRoles(user, assignments[user.ID], records)
+	}
+	return nil
+}
+
+func applyUserRoles(user *User, roles []assignedRole, records map[string]menuRecord) {
 	user.DirectPermissions = append([]string{}, user.Permissions...)
 	user.RoleIDs = []string{}
 	user.activeRoles = nil
@@ -43,22 +89,13 @@ func resolveUserRolesWith(ctx context.Context, queryer roleQueryer, user *User) 
 	for _, permission := range user.DirectPermissions {
 		effective[permission] = true
 	}
-	rows, err := queryer.QueryContext(ctx, `SELECT c.id,c.body FROM user_roles ur JOIN configs c ON c.id=ur.role_id AND c.kind='role' WHERE ur.user_id=? ORDER BY c.id`, user.ID)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, body string
-		if err = rows.Scan(&id, &body); err != nil {
-			return err
-		}
-		user.RoleIDs = append(user.RoleIDs, id)
+	for _, assignment := range roles {
+		user.RoleIDs = append(user.RoleIDs, assignment.id)
 		var role rolePolicy
-		if json.Unmarshal([]byte(body), &role) != nil || validatePermissions(role.Permissions) != nil || (role.Enabled != nil && !*role.Enabled) {
+		if json.Unmarshal([]byte(assignment.body), &role) != nil || validatePermissions(role.Permissions) != nil || (role.Enabled != nil && !*role.Enabled) {
 			continue
 		}
-		user.activeRoles = append(user.activeRoles, id)
+		user.activeRoles = append(user.activeRoles, assignment.id)
 		for _, permission := range role.Permissions {
 			effective[permission] = true
 		}
@@ -75,10 +112,6 @@ func resolveUserRolesWith(ctx context.Context, queryer roleQueryer, user *User) 
 			}
 		}
 	}
-	if err = rows.Err(); err != nil {
-		return err
-	}
-	rows.Close()
 	user.Permissions = []string{}
 	for permission := range effective {
 		user.Permissions = append(user.Permissions, permission)
@@ -89,9 +122,7 @@ func resolveUserRolesWith(ctx context.Context, queryer roleQueryer, user *User) 
 		user.MenuIDs = append(user.MenuIDs, id)
 	}
 	sort.Strings(user.MenuIDs)
-	if err = filterSystemMenuGrants(ctx, queryer, user); err != nil {
-		return err
-	}
+	filterSystemMenuGrants(user, records)
 	for _, id := range user.MenuIDs {
 		if menuProvidesDataRead(id) {
 			if !effective["data.read"] {
@@ -108,7 +139,6 @@ func resolveUserRolesWith(ctx context.Context, queryer roleQueryer, user *User) 
 	}
 	user.Permissions = filtered
 	sort.Strings(user.Permissions)
-	return nil
 }
 
 // A missing roleIds field preserves assignments for older clients.

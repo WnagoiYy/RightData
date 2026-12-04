@@ -127,10 +127,20 @@ export async function installNativeMock(page, options = {}) {
       }
       if (command === 'online_link_resize' || command === 'online_link_set_visible' || command === 'online_link_close') return { ok: true, value: {} };
       if (command === 'transport_get_logs') return { ok: true, value: { items: control.logs || [] } };
-      if (command === 'client_update_check') return { ok: true, value: control.update };
+      if (command === 'client_update_check') {
+        control.requests.at(-1).startup = args?.startup;
+        return { ok: true, value: control.update };
+      }
       if (command === 'export_event_status') return { ok: true, value: { pending: 0, rejected: 0 } };
-      if (command === 'client_update_download') return { ok: true, value: { verified: true, version: input.version } };
-      if (command === 'client_update_install') return { ok: true, value: { started: true } };
+      if (command === 'client_update_download') {
+        if (control.updateDownloadGate) await control.updateDownloadGate;
+        if (control.updateDownloadError) throw control.updateDownloadError;
+        return { ok: true, value: { verified: true, version: input.version } };
+      }
+      if (command === 'client_update_install') {
+        control.requests.at(-1).automatic = args?.automatic;
+        return { ok: true, value: { started: true } };
+      }
       if (command === 'network_service_get_state') return { ok: true, value: { running: true, enabled: true, autoStart: false, deviceId: 'test-device', mode: 'direct', ready: true } };
       if (command === 'network_service_set_enabled') return { ok: true, value: { running: true, enabled: input.enabled, autoStart: false, deviceId: 'test-device', mode: input.enabled ? 'direct' : 'disconnected', ready: input.enabled } };
       if (command === 'network_service_set_autostart') return { ok: true, value: { running: true, enabled: true, autoStart: input.autoStart, deviceId: 'test-device', mode: 'direct', ready: true } };

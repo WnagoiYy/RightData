@@ -94,42 +94,46 @@ pub async fn transport_get_state(
 #[tauri::command]
 pub async fn transport_get_logs(
     window: Webview,
-    state: tauri::State<'_, AppState>,
     request: TransportLogsInput,
 ) -> Result<TransportLogsResult> {
     require_main_window(&window)?;
+    const SERVICE_LOG_LIMIT: usize = 2_000;
     let limit = request.limit.unwrap_or(50).clamp(1, 200);
-    let offset = request.offset.unwrap_or_default().min(10_000);
-    let mut all = state.transport_logs().await;
-    let service_fetch = (offset + limit + all.len()).min(2_000);
+    let offset = request.offset.unwrap_or_default().min(SERVICE_LOG_LIMIT);
+    let mut entries = Vec::new();
     let mut service_offset = 0;
-    while service_offset < service_fetch {
-        let page_size = (service_fetch - service_offset).min(100);
+    // Older service builds return their mixed network history, so count only
+    // incoming forwards toward the requested page.
+    while offset < SERVICE_LOG_LIMIT
+        && service_offset < SERVICE_LOG_LIMIT
+        && entries.len() < offset + limit
+    {
+        let page_size = (SERVICE_LOG_LIMIT - service_offset).min(100);
         let Ok(page) = network_service::logs(page_size, service_offset).await else {
             break;
         };
-        let values = page
-            .get("items")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let count = values.len();
-        all.extend(values.iter().filter_map(service_log_entry));
-        if count < page_size {
+        let Some(values) = page.get("items").and_then(serde_json::Value::as_array) else {
+            break;
+        };
+        entries.extend(values.iter().filter_map(service_log_entry));
+        if values.len() < page_size {
             break;
         }
-        service_offset += count;
+        service_offset += values.len();
     }
-    all.sort_by(|left, right| right.created_at.cmp(&left.created_at));
-    let items = all.into_iter().skip(offset).take(limit).collect();
+    let items = entries.into_iter().skip(offset).take(limit).collect();
     Ok(TransportLogsResult { items })
 }
 
 fn service_log_entry(value: &serde_json::Value) -> Option<TransportLogEntry> {
+    let action = value.get("action")?.as_str()?;
+    if action != "forward" {
+        return None;
+    }
     Some(TransportLogEntry {
         id: value.get("id")?.as_str()?.to_string(),
         created_at: value.get("createdAt")?.as_str()?.to_string(),
-        action: value.get("action")?.as_str()?.to_string(),
+        action: action.to_string(),
         target: value.get("target")?.as_str()?.to_string(),
         outcome: value.get("outcome")?.as_str()?.to_string(),
         duration_ms: value.get("durationMs")?.as_u64()?,
@@ -137,11 +141,10 @@ fn service_log_entry(value: &serde_json::Value) -> Option<TransportLogEntry> {
             .get("requestId")
             .and_then(serde_json::Value::as_str)
             .map(ToOwned::to_owned),
-        mode: value
-            .get("mode")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("disconnected")
-            .to_string(),
+        mode: "peer".into(),
+        peer_id: value.get("peerId")?.as_str()?.to_string(),
+        bytes_sent: value.get("bytesSent").and_then(serde_json::Value::as_u64),
+        bytes_received: value.get("bytesReceived").and_then(serde_json::Value::as_u64),
         status: value
             .get("status")
             .and_then(serde_json::Value::as_u64)
@@ -284,17 +287,29 @@ pub async fn client_update_check(
     window: Webview,
     state: tauri::State<'_, AppState>,
     updater: tauri::State<'_, UpdateManager>,
+    startup: Option<bool>,
 ) -> Result<UpdateCheckResult> {
     require_main_window(&window)?;
-    let (client, settings, token) = state.update_context().await?;
-    updater
+    let startup = startup.unwrap_or(false);
+    updater.record("check_started", format_args!("version={} startup={startup}", env!("CARGO_PKG_VERSION")));
+    let result = updater
         .check(
-            &client,
-            &settings.server_url,
-            token.as_deref(),
+            async {
+                if startup {
+                    return Err(TransportError::validation("update_auth_required", "内网更新需要登录"));
+                }
+                state.update_context().await
+            },
             env!("CARGO_PKG_VERSION"),
+            startup,
         )
-        .await
+        .await;
+    match &result {
+        Ok(status) => updater.record("check_finished", format_args!("available={} version={} source={:?}",
+            status.available, status.version.as_deref().unwrap_or("-"), status.source)),
+        Err(error) => updater.record("check_failed", format_args!("code={}", error.code)),
+    }
+    result
 }
 
 #[tauri::command]
@@ -305,10 +320,16 @@ pub async fn client_update_download(
     request: UpdateVersionInput,
 ) -> Result<UpdateDownloadResult> {
     require_main_window(&window)?;
-    let (client, _, token) = state.update_context().await?;
-    updater
-        .download(&client, token.as_deref(), &request.version)
-        .await
+    let result = updater
+        .download(state.update_context(), &request.version, |percent| {
+            let _ = window.emit("rightdata:client-update-progress", percent);
+        })
+        .await;
+    match &result {
+        Ok(download) => updater.record("download_verified", format_args!("version={}", download.version)),
+        Err(error) => updater.record("download_failed", format_args!("code={}", error.code)),
+    }
+    result
 }
 
 #[tauri::command]
@@ -316,9 +337,26 @@ pub async fn client_update_install(
     window: Webview,
     updater: tauri::State<'_, UpdateManager>,
     request: UpdateVersionInput,
+    automatic: Option<bool>,
 ) -> Result<UpdateInstallResult> {
     require_main_window(&window)?;
-    updater.install(&request.version).await
+    let app = window.app_handle();
+    let result = updater.install(&request.version, automatic.unwrap_or(false), &app.config().identifier).await;
+    match &result {
+        Ok(update) => {
+            updater.record("install_handoff", format_args!("version={} helper_pid={}", update.version, update.process_id));
+            #[cfg(target_os = "macos")]
+            {
+                let app = app.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    app.exit(0);
+                });
+            }
+        }
+        Err(error) => updater.record("install_failed", format_args!("code={}", error.code)),
+    }
+    result
 }
 
 pub async fn deliver_client_events(app: &AppHandle) {
@@ -351,7 +389,6 @@ async fn flush_pending_client_events(app: &AppHandle) -> Result<Option<std::time
     for event in queue.ready(&binding, now_ms, 20)? {
         let body = serde_json::to_value(&event)
             .map_err(|_| TransportError::storage("无法编码客户端事件"))?;
-        let started = std::time::Instant::now();
         let result = state
             .api_request(ApiRequestInput {
                 method: "POST".into(),
@@ -372,16 +409,7 @@ async fn flush_pending_client_events(app: &AppHandle) -> Result<Option<std::time
                     == Some(event.event_id.as_str()) =>
             {
                 queue.acknowledge(&event.event_id)?;
-                state
-                    .record_transport(
-                        "CLIENT_EVENT",
-                        "/api/v1/client-events",
-                        Some(response.status),
-                        response.request_id,
-                        true,
-                        started.elapsed(),
-                    )
-                    .await;
+                state.refresh_service_status().await;
             }
             Ok(_) => {
                 queue.mark_retry(&event.event_id, now_ms)?;
@@ -398,16 +426,7 @@ async fn flush_pending_client_events(app: &AppHandle) -> Result<Option<std::time
             {
                 let reason = format!("{}: {}", error.code, error.message);
                 queue.reject_permanent(&event.event_id, &reason, now_ms)?;
-                state
-                    .record_transport(
-                        "CLIENT_EVENT_REJECTED",
-                        &error.code,
-                        error.status,
-                        error.request_id,
-                        false,
-                        started.elapsed(),
-                    )
-                    .await;
+                state.refresh_service_status().await;
             }
             Err(_) => {
                 queue.mark_retry(&event.event_id, now_ms)?;
@@ -491,28 +510,8 @@ pub async fn api_request(
     request: ApiRequestInput,
 ) -> Result<ApiResponse> {
     require_trusted_window(&window)?;
-    let method = request.method.clone();
-    let path = request.path.clone();
-    let started = std::time::Instant::now();
     let result = state.api_request(request).await;
-    let status = result
-        .as_ref()
-        .map(|value| value.status)
-        .unwrap_or_else(|error| error.status.unwrap_or_default());
-    let request_id = result
-        .as_ref()
-        .map(|value| value.request_id.clone())
-        .unwrap_or_else(|error| error.request_id.clone());
-    state
-        .record_transport(
-            &method,
-            &path,
-            (status != 0).then_some(status),
-            request_id,
-            result.is_ok(),
-            started.elapsed(),
-        )
-        .await;
+    state.refresh_service_status().await;
     if result
         .as_ref()
         .is_err_and(|error| error.status == Some(401))
@@ -532,9 +531,6 @@ pub async fn api_upload(
     request: UploadInput,
 ) -> Result<ApiResponse> {
     require_trusted_window(&window)?;
-    let log_method = request.method.clone().unwrap_or_else(|| "POST".into());
-    let log_path = request.path.clone();
-    let log_started = std::time::Instant::now();
     if request.file_path.is_some() && window.label() != "main" {
         return Err(TransportError::new(
             ErrorKind::Auth,
@@ -617,24 +613,7 @@ pub async fn api_upload(
         ));
     }
     let result = parse_api_response(response).await;
-    let status = result
-        .as_ref()
-        .map(|value| value.status)
-        .unwrap_or_else(|error| error.status.unwrap_or_default());
-    let request_id = result
-        .as_ref()
-        .map(|value| value.request_id.clone())
-        .unwrap_or_else(|error| error.request_id.clone());
-    state
-        .record_transport(
-            &log_method,
-            &log_path,
-            (status != 0).then_some(status),
-            request_id,
-            result.is_ok(),
-            log_started.elapsed(),
-        )
-        .await;
+    state.refresh_service_status().await;
     result
 }
 
@@ -648,8 +627,6 @@ pub async fn api_download(
     request: DownloadInput,
 ) -> Result<DownloadResult> {
     require_trusted_window(&window)?;
-    let log_path = request.path.clone();
-    let log_started = std::time::Instant::now();
     if request.destination_path.is_some() && window.label() != "main" {
         return Err(TransportError::new(
             ErrorKind::Auth,
@@ -725,60 +702,12 @@ pub async fn api_download(
             return Err(error);
         }
         let result = download_response(response, destination, true).await;
-        let status = result
-            .as_ref()
-            .map(|_| 200)
-            .ok()
-            .or_else(|| result.as_ref().err().and_then(|error| error.status));
-        let request_id = result
-            .as_ref()
-            .ok()
-            .and_then(|value| value.request_id.clone())
-            .or_else(|| {
-                result
-                    .as_ref()
-                    .err()
-                    .and_then(|error| error.request_id.clone())
-            });
-        state
-            .record_transport(
-                "GET",
-                &log_path,
-                status,
-                request_id,
-                result.is_ok(),
-                log_started.elapsed(),
-            )
-            .await;
+        state.refresh_service_status().await;
         return result;
     }
     let result =
         download_response(response, destination, request.overwrite || dialog_selected).await;
-    let status = result
-        .as_ref()
-        .map(|_| 200)
-        .ok()
-        .or_else(|| result.as_ref().err().and_then(|error| error.status));
-    let request_id = result
-        .as_ref()
-        .ok()
-        .and_then(|value| value.request_id.clone())
-        .or_else(|| {
-            result
-                .as_ref()
-                .err()
-                .and_then(|error| error.request_id.clone())
-        });
-    state
-        .record_transport(
-            "GET",
-            &log_path,
-            status,
-            request_id,
-            result.is_ok(),
-            log_started.elapsed(),
-        )
-        .await;
+    state.refresh_service_status().await;
     result
 }
 
@@ -802,7 +731,6 @@ pub async fn api_download_read(
     let (settings, mut token) = state.settings_and_token().await?;
     let url = build_api_url(&settings.server_url, &request.path, &BTreeMap::new())?;
     validate_export_download_path(url.path())?;
-    let started = std::time::Instant::now();
     let client = state.client().await?;
     let mut response = client
         .get(url.clone())
@@ -831,7 +759,6 @@ pub async fn api_download_read(
             .await
             .map_err(TransportError::from_reqwest)?;
     }
-    let http_status = response.status().as_u16();
     let result = read_download_response(response, limit).await;
     if result
         .as_ref()
@@ -840,19 +767,7 @@ pub async fn api_download_read(
         state.clear_session().await?;
         notify_session_expired(&app, &previews, &screens);
     }
-    state
-        .record_transport(
-            "GET",
-            &request.path,
-            Some(http_status),
-            result
-                .as_ref()
-                .err()
-                .and_then(|error| error.request_id.clone()),
-            result.is_ok(),
-            started.elapsed(),
-        )
-        .await;
+    state.refresh_service_status().await;
     result.map(tauri::ipc::Response::new)
 }
 
@@ -1373,6 +1288,30 @@ mod integration_tests {
     use crate::models::{ApiRequestInput, ConfigureInput, LoginInput, UploadInput};
     use serde_json::Value;
     use std::env;
+
+    #[test]
+    fn legacy_service_logs_only_show_incoming_forwards() {
+        let mut entry = serde_json::json!({
+            "id": "tunnel-1",
+            "createdAt": "2026-01-01T00:00:00Z",
+            "action": "tunnel",
+            "target": "backend",
+            "outcome": "success",
+            "durationMs": 15,
+            "mode": "peer",
+            "peerId": "other-node",
+            "bytesSent": 10,
+            "bytesReceived": 20,
+        });
+        assert!(service_log_entry(&entry).is_none());
+        entry["action"] = "forward".into();
+        entry["mode"] = "direct".into();
+        let forward = service_log_entry(&entry).unwrap();
+        assert_eq!(forward.mode, "peer");
+        assert_eq!(forward.peer_id, "other-node");
+        assert_eq!(forward.bytes_sent, Some(10));
+        assert_eq!(forward.bytes_received, Some(20));
+    }
 
     #[tokio::test]
     #[ignore = "requires the isolated RightData server and explicit test credentials"]

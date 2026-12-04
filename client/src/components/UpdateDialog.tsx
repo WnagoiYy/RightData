@@ -26,7 +26,7 @@ export function UpdateDialog({ open, onClose }: { open: boolean; onClose: () => 
   };
   const install = () => {
     if (!verified) return;
-    Modal.confirm({ title: `安装 ${verified}？`, content: status?.platform === 'macos' ? '打开磁盘映像后，请退出客户端，再将应用拖入 Applications 并替换旧版本。' : '安装程序将更新客户端和网络服务。请先保存正在编辑的内容。', okText: status?.platform === 'macos' ? '打开安装包' : '启动安装', cancelText: '取消', onOk: async () => {
+    Modal.confirm({ title: `安装 ${verified}？`, content: '客户端将退出并安装更新。请先保存正在编辑的内容。', okText: '启动安装', cancelText: '取消', onOk: async () => {
       setBusy(true); setError(undefined);
       try { await native('client_update_install', { request: { version: verified } }); onClose(); }
       catch (cause) { setError(cause); }

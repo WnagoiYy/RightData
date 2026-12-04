@@ -15,9 +15,12 @@ for (const target of ['windows-x64', 'linux-x64', 'linux-arm64']) {
   const server = JSON.parse(await readFile(`${directory}/latest-server-${target}.json`));
   if (server.version !== version || server.platform !== platform || server.arch !== arch || server.fileName !== name || !files.includes(name) || !files.includes(`${name}.minisig`)) throw new Error(`Incomplete ${target} server package`);
 }
-for (const target of ['windows-x64', 'macos-arm64', 'macos-x64']) {
+for (const target of ['windows-x64', 'macos-arm64', 'macos-x64', 'auto-macos-arm64', 'auto-macos-x64']) {
   const manifest = JSON.parse(await readFile(`${directory}/latest-${target}.json`));
-  if (manifest.version !== version || !files.includes(manifest.fileName) || !files.includes(`${manifest.fileName}.minisig`)) throw new Error(`Incomplete ${target}`);
+  const [platform, arch] = target.replace(/^auto-/, '').split('-');
+  const ext = target.startsWith('auto-') ? 'app.tar.gz' : platform === 'macos' ? 'dmg' : 'exe';
+  const name = `RightData-${version}-${platform}-${arch}.${ext}`;
+  if (manifest.version !== version || manifest.platform !== platform || manifest.arch !== arch || manifest.fileName !== name || !files.includes(name) || !files.includes(`${name}.minisig`)) throw new Error(`Incomplete ${target}`);
 }
 // The existing tag already pins the source commit. Sending an older target_commitish
 // additionally requires workflow-write permission that GITHUB_TOKEN cannot obtain.

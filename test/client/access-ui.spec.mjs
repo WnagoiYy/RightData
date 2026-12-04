@@ -16,10 +16,13 @@ async function setup(page) {
 
 test('five admin entries and dedicated role assignment persist without changing account fields', async ({ page }) => {
   const control = await setup(page);
+  Object.assign(control.users[1], { displayName: '陈文', position: '数据分析' });
   await page.goto('/#user-roles');
   for (const label of ['用户管理','角色管理','用户角色','菜单管理','菜单权限']) await expect(page.getByRole('menuitem', { name:label, exact:true })).toBeVisible();
-  await expect(page.getByRole('region', { name:'角色分配' })).toContainText('业务用户');
-  await page.getByRole('checkbox',{name:'业务查看员'}).check();
+  await expect(page.getByRole('columnheader').first()).toHaveText('姓名');
+  await expect(page.getByRole('columnheader').nth(1)).toHaveText('岗位');
+  await expect(page.getByRole('row').filter({ hasText: '陈文' })).toContainText('数据分析');
+  await page.getByRole('checkbox',{name:'陈文：业务查看员', exact:true}).check();
   await page.getByRole('button',{name:'保存分配'}).click();
   await expect.poll(() => control.users[1].roleIds).toEqual(['reader-role']);
   expect(control.users[1].directPermissions).toEqual(['data.read']);
@@ -27,13 +30,48 @@ test('five admin entries and dedicated role assignment persist without changing 
   const request = control.requests.find(item => item.path === '/api/v1/users/reader/roles');
   expect(request.body).toEqual({roleIds:['reader-role'],expectedRoleIds:[]});
   await page.reload();
-  await expect(page.getByRole('checkbox',{name:'业务查看员'})).toBeChecked();
+  await expect(page.getByRole('checkbox',{name:'陈文：业务查看员', exact:true})).toBeChecked();
   await page.screenshot({path:'../test/results/access-users-desktop.png',fullPage:true});
   await page.setViewportSize({width:390,height:844});
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({path:'../test/results/access-users-mobile.png',fullPage:true});
-  await page.getByRole('button',{name:/联调管理员/}).filter({has:page.locator('.access-count')}).click();
-  await expect(page.getByRole('checkbox',{name:'业务查看员'})).toBeDisabled();
+  await expect(page.getByRole('checkbox',{name:'联调管理员：业务查看员', exact:true})).toBeDisabled();
+});
+
+test('role column select-all uses the filter and retains rows that fail to save', async ({ page }) => {
+  const control = await setup(page);
+  control.users.push(...Array.from({ length: 18 }, (_, index) => ({
+    id: `user-${index}`, username: `审计用户${index + 1}`, position: '审计', permissions: [], roleIds: [], disabled: false,
+  })));
+  for (let index = 0; index < 10; index++) {
+    const id = `role-${index}`;
+    control.configs.set(id, { id, kind: 'role', name: `自定义角色 ${index}`, version: 1, body: {} });
+  }
+  await page.goto('/#user-roles');
+  await expect(page.getByRole('checkbox', { name: '审计用户18：业务查看员', exact: true })).toBeAttached();
+  await expect(page.locator('.ant-pagination')).toHaveCount(0);
+  expect(await page.locator('.workspace-table .ant-table-body').evaluate(body => body.scrollWidth > body.clientWidth && body.scrollHeight > body.clientHeight)).toBe(true);
+  const search = page.getByRole('searchbox', { name: '查找用户' });
+  await search.fill('审计用户1');
+  const column = page.getByRole('checkbox', { name: '全选：业务查看员', exact: true });
+  await column.focus();
+  await page.keyboard.press('Space');
+  await expect(column).toBeChecked();
+  await search.clear();
+  await expect(column).toHaveAttribute('aria-checked', 'mixed');
+  await expect(page.getByRole('checkbox', { name: '业务用户：业务查看员', exact: true })).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: '联调管理员：业务查看员', exact: true })).not.toBeChecked();
+  control.pathErrors = new Map([['/api/v1/users/user-0/roles', { message: '用户角色保存失败' }]]);
+  await page.getByRole('button', { name: '保存分配' }).click();
+  await expect(page.getByText('用户角色保存失败', { exact: true })).toBeVisible();
+  expect(control.users.find(user => user.id === 'user-9').roleIds).toEqual(['reader-role']);
+  expect(control.users.find(user => user.id === 'user-0').roleIds).toEqual([]);
+  await expect(page.getByRole('checkbox', { name: '审计用户1：业务查看员', exact: true })).toBeChecked();
+  control.pathErrors.clear();
+  const saved = control.requests.length;
+  await page.getByRole('button', { name: '保存分配' }).click();
+  await expect(page.getByRole('button', { name: '保存分配' })).toBeDisabled();
+  expect(control.requests.slice(saved).filter(item => item.path?.endsWith('/roles')).map(item => item.path)).toEqual(['/api/v1/users/user-0/roles']);
 });
 
 test('menu permission tree saves checked entries, handles conflicts, and fits desktop and mobile', async ({ page }) => {

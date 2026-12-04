@@ -187,11 +187,7 @@ func hasAnyMenuCapability(user *User, permissions []string) bool {
 	return false
 }
 
-func filterSystemMenuGrants(ctx context.Context, queryer roleQueryer, user *User) error {
-	records, err := menuRecordsWith(ctx, queryer)
-	if err != nil {
-		return err
-	}
+func filterSystemMenuGrants(user *User, records map[string]menuRecord) {
 	filtered := make([]string, 0, len(user.MenuIDs))
 	for _, id := range user.MenuIDs {
 		switch {
@@ -211,5 +207,4 @@ func filterSystemMenuGrants(ctx context.Context, queryer roleQueryer, user *User
 		}
 	}
 	user.MenuIDs = filtered
-	return nil
 }

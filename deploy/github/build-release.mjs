@@ -38,5 +38,8 @@ if (platform === 'macos') {
   const app = readdirSync(apps).find(name => name.endsWith('.app'));
   if (!app) throw new Error('App bundle missing');
   run('/usr/bin/codesign', ['--verify', '--deep', '--strict', join(apps, app)]);
+  const archive = join(apps, 'rightdata.app.tar.gz');
+  run('/usr/bin/env', ['COPYFILE_DISABLE=1', '/usr/bin/tar', '-czf', archive, '-C', apps, app]);
+  run(process.execPath, ['deploy/github/sign-release.mjs', archive, platform, arch, 'test/artifacts/release']);
 }
 run(process.execPath, ['deploy/github/sign-release.mjs', join(folder, packages[0]), platform, arch, 'test/artifacts/release']);

@@ -8,7 +8,7 @@ use reqwest::{Method, Response, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,7 +21,6 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 15 * 60 * 1_000;
 const MAX_API_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AUTH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-const MAX_TRANSPORT_LOGS: usize = 500;
 
 #[derive(Debug)]
 struct RuntimeState {
@@ -38,7 +37,6 @@ pub struct AppState {
     inner: Mutex<RuntimeState>,
     probe_lock: Mutex<()>,
     refresh_lock: Mutex<()>,
-    logs: Mutex<VecDeque<TransportLogEntry>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,16 +97,6 @@ impl AppState {
                 None
             }
         };
-        let logs = storage
-            .load_transport_logs()
-            .unwrap_or_default()
-            .into_iter()
-            .rev()
-            .take(MAX_TRANSPORT_LOGS)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
         let client = client_builder()?
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -134,7 +122,6 @@ impl AppState {
             }),
             probe_lock: Mutex::new(()),
             refresh_lock: Mutex::new(()),
-            logs: Mutex::new(logs),
         })
     }
 
@@ -197,53 +184,10 @@ impl AppState {
         state_to_view(&state)
     }
 
-    pub async fn transport_logs(&self) -> Vec<TransportLogEntry> {
-        self.logs.lock().await.iter().rev().cloned().collect()
-    }
-
-    pub async fn record_transport(
-        &self,
-        method: &str,
-        path: &str,
-        status: Option<u16>,
-        request_id: Option<String>,
-        succeeded: bool,
-        duration: Duration,
-    ) {
-        let service = network_service::status().await.ok();
-        let transport = {
-            let mut state = self.inner.lock().await;
-            if let Some(status) = &service {
-                let settings = state.settings.clone();
-                apply_service_status_cached(&settings, &mut state.connection, status);
-            }
-            match state.connection.mode {
-                ConnectionMode::Direct => "direct",
-                ConnectionMode::Peer => "peer",
-                ConnectionMode::Disconnected => "direct",
-            }
-            .to_string()
-        };
-        let entry = TransportLogEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            created_at: time::OffsetDateTime::now_utc()
-                .format(&time::format_description::well_known::Rfc3339)
-                .unwrap_or_else(|_| now_ms().to_string()),
-            action: method.to_ascii_uppercase(),
-            target: path.split('?').next().unwrap_or(path).to_string(),
-            outcome: if succeeded { "success" } else { "failed" }.to_string(),
-            duration_ms: duration.as_millis() as u64,
-            request_id,
-            mode: transport,
-            status,
-        };
-        let mut logs = self.logs.lock().await;
-        logs.push_back(entry);
-        while logs.len() > MAX_TRANSPORT_LOGS {
-            logs.pop_front();
+    pub async fn refresh_service_status(&self) {
+        if let Ok(status) = network_service::status().await {
+            self.apply_service_status(&status).await;
         }
-        let snapshot: Vec<_> = logs.iter().cloned().collect();
-        let _ = self.storage.save_transport_logs(&snapshot);
     }
 
     pub async fn configure(&self, input: ConfigureInput) -> Result<TransportStateView> {
