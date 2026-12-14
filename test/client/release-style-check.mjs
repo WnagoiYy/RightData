@@ -52,8 +52,8 @@ try {
   assert.equal(button.background, 'rgb(0, 102, 255)');
   assert.ok(button.width >= 200, 'Login button should fill the form');
 
-  await page.getByRole('button', { name: '连接设置', exact: true }).click();
-  await page.getByRole('dialog', { name: '连接设置' }).waitFor();
+  assert.equal(await page.getByRole('button', { name: '连接设置', exact: true }).count(), 0);
+  assert.equal(await page.getByRole('dialog', { name: '连接设置' }).count(), 0);
   assert.deepEqual(await page.evaluate(() => window.styleViolations), []);
 
   control.authenticated = true;
