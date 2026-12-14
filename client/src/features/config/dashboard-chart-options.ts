@@ -15,7 +15,9 @@ export function dashboardLabelIndices(values: (number | null)[], labels: 'auto' 
   return new Set(valid.filter((_, index) => index % step === 0))
 }
 
-export function dashboardAnalysisOption(widget: DashboardWidget, result: DashboardWidgetResult, size: { width: number; height: number }): EChartsCoreOption {
+type ChartSettings = Pick<DashboardWidget, 'analysis' | 'type' | 'transposeAxes' | 'legendPosition' | 'showLegend' | 'valueFormat' | 'color'>
+
+export function dashboardAnalysisOption(widget: ChartSettings, result: DashboardWidgetResult, size: { width: number; height: number }): EChartsCoreOption {
   const analysis = widget.analysis
   if (analysis?.version !== 2) return {}
   const series = result.series ?? []

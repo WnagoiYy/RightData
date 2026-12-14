@@ -134,6 +134,7 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 	requireStringSet(t, testSession.User.MenuIDs, []string{
 		"menu:example-menu-fulfillment-board",
 		"menu:example-menu-sales-pulse",
+		"page:knowledge", "page:tasks", "page:feedback", "page:menu-requests",
 		"page:data",
 		"page:overview",
 		"page:screens",
@@ -222,12 +223,15 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 	if len(adminMenus.Items) != 0 {
 		t.Fatalf("hidden example menus leaked into dynamic navigation: %#v", adminMenus.Items)
 	}
-	for _, required := range []string{"group:config", "page:overview", "page:screens", "page:screen-resources"} {
+	for _, required := range []string{"group:config", "page:overview", "page:screens", "page:screen-resources", "page:system-settings"} {
 		if !slices.Contains(bootstrapIDs(adminMenus.SystemItems), required) {
 			t.Fatalf("administrator navigation is missing %s: %#v", required, adminMenus.SystemItems)
 		}
 	}
 	for _, item := range adminMenus.SystemItems {
+		if item.ID == "page:system-settings" && (!item.Hidden || item.Name != "系统设置") {
+			t.Fatalf("expected settings to be available outside the sidebar: %#v", item)
+		}
 		if (item.ID == "page:overview" || item.ID == "page:screens") && item.ParentID != "" {
 			t.Fatalf("expected a top-level menu: %#v", item)
 		}
@@ -242,7 +246,7 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 		t.Fatalf("hidden example menus leaked for ordinary user: %#v", testMenus.Items)
 	}
 	requireStringSet(t, bootstrapIDs(testMenus.SystemItems), []string{
-		"group:data-management", "page:data", "page:overview", "page:screens",
+		"group:collaboration", "page:knowledge", "page:tasks", "page:feedback", "page:menu-requests", "group:data-management", "page:data", "page:overview", "page:screens",
 	})
 
 	permissionEnvelope := screenJSON(t, client, http.MethodGet, base+"/api/v1/permission-menus", admin.AccessToken, nil, nil, http.StatusOK)
@@ -479,6 +483,20 @@ func TestExistingInstanceOnlyBackfillsMissingSystemMenus(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	renames := map[string][2]string{
+		"group:admin":          {"系统管理", "权限管理"},
+		"group:config":         {"配置管理", "应用配置"},
+		"group:resources":      {"资源管理", "资源中心"},
+		"page:system-settings": {"系统配置", "系统设置"},
+	}
+	for id, names := range renames {
+		if got := bootstrapConfig(t, a, id, nil).Name; got != names[1] {
+			t.Fatalf("new instance %s = %q, want %q", id, got, names[1])
+		}
+		if _, err = a.DB.ExecContext(testContext(t), `UPDATE configs SET name=?,version=7 WHERE id=?`, names[0], id); err != nil {
+			t.Fatal(err)
+		}
+	}
 	var menu bootstrapMenuPolicy
 	bootstrapConfig(t, a, "page:screens", &menu)
 	menu.Enabled = false
@@ -508,6 +526,15 @@ func TestExistingInstanceOnlyBackfillsMissingSystemMenus(t *testing.T) {
 
 	restarted, err := app.Open(testContext(t), config)
 	if err != nil {
+		t.Fatal(err)
+	}
+	for id, names := range renames {
+		got := bootstrapConfig(t, restarted, id, nil)
+		if got.Name != names[1] || got.Version != 7 {
+			t.Fatalf("migrated %s = %q v%d, want %q v7", id, got.Name, got.Version, names[1])
+		}
+	}
+	if _, err = restarted.DB.ExecContext(testContext(t), `UPDATE configs SET name='业务配置' WHERE id='group:config'`); err != nil {
 		t.Fatal(err)
 	}
 	var count int
@@ -595,6 +622,9 @@ func TestExistingInstanceOnlyBackfillsMissingSystemMenus(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
+	if got := bootstrapConfig(t, reopened, "group:config", nil).Name; got != "业务配置" {
+		t.Fatalf("customized group name was overwritten: %q", got)
+	}
 	if err = reopened.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM connections WHERE file_id='system'`).Scan(&count); err != nil || count != 0 {
 		t.Fatalf("removed system connection was recreated: count=%d err=%v", count, err)
 	}

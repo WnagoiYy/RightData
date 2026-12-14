@@ -1,4 +1,6 @@
 use crate::error::{ErrorKind, Result, TransportError};
+
+const DISABLE_NATIVE_CONTEXT_MENU: &str = "document.addEventListener('contextmenu',event=>event.preventDefault(),true);";
 use crate::models::ApiRequestInput;
 use crate::storage::Storage;
 use crate::transport::AppState;
@@ -22,10 +24,43 @@ const EXTENSION_NAME: &str = "DACP SQL 工作台";
 const EMBED_LABEL: &str = "dacp-embed";
 const ONLINE_EMBED_LABEL: &str = "online-link-embed";
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum DownloadSource {
+    Dacp,
+    OnlineLink,
+}
+
+impl DownloadSource {
+    fn allows(self, url: &url::Url) -> bool {
+        match self {
+            Self::Dacp => allowed_url(url) || url.as_str().starts_with(&format!("blob:{ORIGIN}/")),
+            Self::OnlineLink => {
+                matches!(url.scheme(), "data" | "http" | "https")
+                    || matches!(url.origin(), url::Origin::Tuple(scheme, _, _) if url.scheme() == "blob" && matches!(scheme.as_str(), "http" | "https"))
+            }
+        }
+    }
+
+    fn feedback_key(self) -> &'static str {
+        match self {
+            Self::Dacp => "dacp-download",
+            Self::OnlineLink => "online-link-download",
+        }
+    }
+
+    fn default_filename(self) -> &'static str {
+        match self {
+            Self::Dacp => "查询结果.xlsx",
+            Self::OnlineLink => "下载文件",
+        }
+    }
+}
+
 pub struct DacpManager {
     root: PathBuf,
     opening: tokio::sync::Mutex<()>,
-    downloads: Mutex<HashMap<String, PathBuf>>,
+    extensions: std::sync::OnceLock<PathBuf>,
+    downloads: Mutex<HashMap<(DownloadSource, url::Url), PathBuf>>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +99,7 @@ pub struct DacpStatus {
 #[serde(rename_all = "camelCase")]
 pub struct AiSettingsInput {
     pub provider: String,
+    pub protocol: Option<String>,
     pub base_url: String,
     pub api_key: String,
     pub model: Option<String>,
@@ -80,6 +116,7 @@ impl DacpManager {
         Self {
             root,
             opening: tokio::sync::Mutex::new(()),
+            extensions: Default::default(),
             downloads: Mutex::new(HashMap::new()),
         }
     }
@@ -116,12 +153,12 @@ impl DacpManager {
         Storage::new(self.global_scope())?
             .load_dacp_credential()?
             .ok_or_else(|| {
-                TransportError::validation("dacp_credential_required", "请先配置 DACP Cookie")
+                TransportError::validation("dacp_credential_required", "请在「头像 → 系统设置 → 环境变量」中填写 DACP_JSESSIONID")
             })
     }
 }
 
-fn require_main(window: &Webview) -> Result<()> {
+pub(crate) fn require_main(window: &Webview) -> Result<()> {
     if window.label() != "main" {
         return Err(TransportError::new(
             ErrorKind::Auth,
@@ -132,7 +169,7 @@ fn require_main(window: &Webview) -> Result<()> {
     Ok(())
 }
 
-async fn authorize(state: &AppState) -> Result<()> {
+pub(crate) async fn authorize(state: &AppState) -> Result<()> {
     authorize_page(state, "dacp", "DACP查询菜单").await
 }
 
@@ -174,6 +211,10 @@ pub async fn dacp_status(
     manager: tauri::State<'_, DacpManager>,
 ) -> Result<DacpStatus> {
     require_main(&window)?;
+    credential_status(&state, &manager).await
+}
+
+pub(crate) async fn credential_status(state: &AppState, manager: &DacpManager) -> Result<DacpStatus> {
     let storage = Storage::new(manager.scope(&state).await?)?;
     Ok(DacpStatus {
         saved: storage.load_dacp_credential()?.is_some()
@@ -200,6 +241,62 @@ pub async fn dacp_credential_save(
     Ok(DacpStatus { saved: true })
 }
 
+// Serialized by manager.opening. Only the active workspace may show a child.
+#[cfg(windows)]
+fn child_view(app: &AppHandle, manager: &DacpManager, online: bool) -> Result<Webview> {
+    let label = if online { ONLINE_EMBED_LABEL } else { EMBED_LABEL };
+    if let Some(view) = app.get_webview(label) {
+        return Ok(view);
+    }
+    let profile = main_webview_data_directory(app)?;
+    let main = app.get_window("main").ok_or_else(|| native_error("主窗口不可用"))?;
+    if manager.extensions.get().is_none() {
+        let dir = manager.root.join("extensions");
+        install_extension(&extension_source(app)?, &dir.join("sql-workbench"))?;
+        let _ = manager.extensions.set(dir);
+    }
+    let extensions = manager.extensions.get().unwrap();
+    let view = if online {
+        build_online_child(&main, extensions, &profile)?
+    } else {
+        build_child(app, &main, &profile, extensions)?
+    };
+    if view.hide().is_err() {
+        let _ = view.close();
+        return Err(native_error("无法隐藏嵌入页面"));
+    }
+    Ok(view)
+}
+
+#[tauri::command]
+pub async fn embed_prewarm(
+    window: Webview,
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    manager: tauri::State<'_, DacpManager>,
+    online: bool,
+) -> Result<()> {
+    require_main(&window)?;
+    #[cfg(windows)]
+    {
+        let _opening = manager.opening.lock().await;
+        manager.scope(&state).await?;
+        child_view(&app, &manager, online)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn online_link_reset(window: Webview, app: AppHandle) -> Result<()> {
+    require_main(&window)?;
+    if let Some(view) = app.get_webview(ONLINE_EMBED_LABEL) {
+        if view.hide().is_err() || view.navigate("about:blank".parse().unwrap()).is_err() {
+            let _ = view.close();
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn dacp_open(
     window: Webview,
@@ -223,7 +320,7 @@ pub async fn dacp_open(
     .ok_or_else(|| {
         TransportError::validation(
             "dacp_credential_required",
-            "请先在系统设置中配置 DACP Cookie",
+            "请在「头像 → 系统设置 → 环境变量」中填写 DACP_JSESSIONID",
         )
     })?;
     validate_credential(&credential)?;
@@ -235,28 +332,16 @@ pub async fn dacp_open(
     #[cfg(windows)]
     {
         close_popup_windows(&app);
-        if let Some(existing) = app.get_webview(ONLINE_EMBED_LABEL) {
-            let _ = existing.close();
-        }
-        let profile = main_webview_data_directory(&app)?;
-        let extensions = manager.root.join("extensions");
-        install_extension(&extension_source(&app)?, &extensions.join("sql-workbench"))?;
-        let dacp = if let Some(existing) = app.get_webview(EMBED_LABEL) {
-            existing
-                .navigate("about:blank".parse().unwrap())
-                .map_err(|_| native_error("无法切换 DACP 页面"))?;
-            existing
-        } else {
-            let main = app
-                .get_window("main")
-                .ok_or_else(|| native_error("主窗口不可用"))?;
-            build_child(&app, &main, &profile, &extensions, request.bounds)?
-        };
+        let dacp = child_view(&app, &manager, false)?;
+        let entry: url::Url = ENTRY.parse().unwrap();
+        // The profile is shared. Only remove conflicting cookies sent to this
+        // entry, and replace /dacp in place without a session-less interval.
         for cookie in dacp
-            .cookies()
+            .cookies_for_url(entry.clone())
             .map_err(|_| native_error("无法读取 DACP 会话"))?
         {
             if cookie.name() == "JSESSIONID"
+                && cookie.path() != Some("/dacp")
                 && cookie
                     .domain()
                     .is_some_and(|domain| domain.trim_start_matches('.') == HOST)
@@ -284,10 +369,8 @@ pub async fn dacp_open(
         if let Some(bounds) = request.bounds {
             apply_bounds(&dacp, bounds)?;
         }
-        dacp.navigate(ENTRY.parse().unwrap())
+        dacp.navigate(entry)
             .map_err(|_| native_error("无法打开 DACP"))?;
-        let _ = dacp.show();
-        let _ = dacp.set_focus();
         Ok(DacpStatus { saved: true })
     }
 }
@@ -301,25 +384,26 @@ pub fn dacp_resize(app: AppHandle, bounds: DacpBounds) -> Result<()> {
 }
 
 #[tauri::command]
-pub fn dacp_set_visible(app: AppHandle, visible: bool) -> Result<()> {
+pub fn dacp_set_visible(window: Webview, app: AppHandle, visible: bool) -> Result<()> {
+    require_main(&window)?;
     let dacp = app
         .get_webview(EMBED_LABEL)
         .ok_or_else(|| native_error("DACP 页面尚未打开"))?;
     if visible {
         dacp.show()
             .map_err(|_| native_error("无法显示 DACP 页面"))?;
+        let _ = dacp.eval("window.dispatchEvent(new Event('rightdata:dacp-resume'))");
         dacp.set_focus()
             .map_err(|_| native_error("无法聚焦 DACP 页面"))?;
     } else {
-        dacp.close()
-            .map_err(|_| native_error("无法关闭 DACP 页面"))?;
+        dacp.hide().map_err(|_| native_error("无法隐藏 DACP 页面"))?;
     }
     Ok(())
 }
 
 #[tauri::command]
 pub fn dacp_close(app: AppHandle) -> Result<()> {
-    close_windows(&app);
+    close_dacp(&app);
     Ok(())
 }
 
@@ -332,6 +416,7 @@ pub async fn online_link_open(
     request: OnlineLinkOpenInput,
 ) -> Result<()> {
     require_main(&window)?;
+    let scope = manager.scope(&state).await?;
     authorize_page(&state, "online-links", "在线链接").await?;
     let url = url::Url::parse(request.url.trim())
         .map_err(|_| TransportError::validation("invalid_online_link", "在线链接地址无效"))?;
@@ -381,17 +466,10 @@ pub async fn online_link_open(
     }
     #[cfg(windows)]
     {
-        if let Some(existing) = app.get_webview(ONLINE_EMBED_LABEL) {
-            let _ = existing.close();
+        if manager.scope(&state).await? != scope || !allowed_online_url(&url) || !url.has_host() {
+            return Err(native_error("登录用户或链接已变化，请重新打开"));
         }
-        if let Some(existing) = app.get_webview(EMBED_LABEL) {
-            let _ = existing.close();
-        }
-        let profile = main_webview_data_directory(&app)?;
-        let main = app
-            .get_window("main")
-            .ok_or_else(|| native_error("主窗口不可用"))?;
-        let view = build_online_child(&main, &profile, request.bounds)?;
+        let view = child_view(&app, &manager, true)?;
         let result = (|| {
             apply_bounds(
                 &view,
@@ -404,9 +482,6 @@ pub async fn online_link_open(
             )?;
             view.navigate(url)
                 .map_err(|_| native_error("无法打开在线链接"))?;
-            view.show().map_err(|_| native_error("无法显示在线链接"))?;
-            view.set_focus()
-                .map_err(|_| native_error("无法聚焦在线链接"))?;
             Ok(())
         })();
         if result.is_err() {
@@ -436,7 +511,7 @@ pub fn online_link_set_visible(window: Webview, app: AppHandle, visible: bool) -
         view.set_focus()
             .map_err(|_| native_error("无法聚焦在线链接"))?;
     } else {
-        view.close().map_err(|_| native_error("无法关闭在线链接"))?;
+        view.hide().map_err(|_| native_error("无法隐藏在线链接"))?;
     }
     Ok(())
 }
@@ -490,9 +565,9 @@ pub async fn ai_settings_save(
     require_main(&window)?;
     if input.provider.trim().is_empty()
         || input.provider.len() > 32
-        || input.base_url.trim().is_empty()
         || input.base_url.len() > 500
         || input.api_key.len() > 2048
+        || input.protocol.as_deref().is_some_and(|value| !matches!(value, "chat-completions" | "responses"))
     {
         return Err(TransportError::validation(
             "invalid_ai_settings",
@@ -514,7 +589,10 @@ pub async fn ai_settings_save(
     } else {
         input.api_key
     };
-    storage.save_app_secret("ai-settings.enc", b"rightdata/ai-settings/v1", &serde_json::json!({"provider": input.provider.trim(), "baseUrl": input.base_url.trim(), "apiKey": api_key, "model": input.model.unwrap_or_default()}).to_string())?;
+    let protocol = input.protocol.as_deref()
+        .or_else(|| existing.as_ref().and_then(|value| value["protocol"].as_str()))
+        .unwrap_or("chat-completions");
+    storage.save_app_secret("ai-settings.enc", b"rightdata/ai-settings/v1", &serde_json::json!({"provider": input.provider.trim(), "baseUrl": input.base_url.trim(), "apiKey": api_key, "model": input.model.unwrap_or_default(), "protocol": protocol}).to_string())?;
     Ok(serde_json::json!({"saved": true, "provider": input.provider.trim()}))
 }
 
@@ -594,14 +672,18 @@ fn allowed_online_url(url: &url::Url) -> bool {
         || (matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
-pub(crate) fn close_windows(app: &AppHandle) {
-    if let Some(webview) = app.get_webview(EMBED_LABEL) {
-        let _ = webview.close();
-    }
-    if let Some(webview) = app.get_webview(ONLINE_EMBED_LABEL) {
-        let _ = webview.close();
+fn close_dacp(app: &AppHandle) {
+    if let Some(view) = app.get_webview(EMBED_LABEL) {
+        let _ = view.close();
     }
     close_popup_windows(app);
+}
+
+pub(crate) fn close_windows(app: &AppHandle) {
+    close_dacp(app);
+    if let Some(view) = app.get_webview(ONLINE_EMBED_LABEL) {
+        let _ = view.close();
+    }
 }
 
 fn close_popup_windows(app: &AppHandle) {
@@ -679,6 +761,7 @@ fn build_window(
         label,
         WebviewUrl::External("about:blank".parse().unwrap()),
     )
+    .initialization_script_for_all_frames(DISABLE_NATIVE_CONTEXT_MENU)
     .title("DACP查询")
     .inner_size(1360.0, 860.0)
     .min_inner_size(980.0, 640.0)
@@ -720,7 +803,7 @@ fn build_window(
             }
         }
     })
-    .on_download(|webview, event| handle_download(webview.app_handle(), event));
+    .on_download(|webview, event| handle_download(webview.app_handle(), DownloadSource::Dacp, event));
     if let Some(features) = features {
         builder = builder.window_features(features);
     }
@@ -745,17 +828,10 @@ fn build_child(
     window: &Window,
     profile: &Path,
     extensions: &Path,
-    bounds: Option<DacpBounds>,
 ) -> Result<Webview> {
     let handle = app.clone();
     let popup_profile = profile.to_owned();
     let popup_extensions = extensions.to_owned();
-    let bounds = bounds.unwrap_or(DacpBounds {
-        x: 0.0,
-        y: 0.0,
-        width: 980.0,
-        height: 640.0,
-    });
     let builder = WebviewBuilder::new(
         EMBED_LABEL,
         WebviewUrl::External("about:blank".parse().unwrap()),
@@ -764,8 +840,11 @@ fn build_child(
     .browser_extensions_enabled(true)
     .extensions_path(extensions)
     .disable_drag_drop_handler()
+    .focused(false)
     .auto_resize()
     .on_navigation(allowed_url)
+    .initialization_script_for_all_frames(DISABLE_NATIVE_CONTEXT_MENU)
+    .initialization_script_for_all_frames(include_str!("dacp-recovery.js"))
     .on_new_window(move |url, features| {
         if !allowed_url(&url) {
             return NewWindowResponse::Deny;
@@ -790,7 +869,7 @@ fn build_child(
                 webview.app_handle(),
                 "dacp-login",
                 "error",
-                "DACP 凭证已失效，请更新后重试",
+                "DACP 跳转到了登录页，请检查系统设置中的会话凭证",
             );
             if let Some(main) = webview.app_handle().get_window("main") {
                 let _ = main.show();
@@ -798,12 +877,12 @@ fn build_child(
             }
         }
     })
-    .on_download(|webview, event| handle_download(webview.app_handle(), event));
+    .on_download(|webview, event| handle_download(webview.app_handle(), DownloadSource::Dacp, event));
     window
         .add_child(
             builder,
-            LogicalPosition::new(bounds.x, bounds.y),
-            LogicalSize::new(bounds.width, bounds.height),
+            LogicalPosition::new(0.0, 0.0),
+            LogicalSize::new(1.0, 1.0),
         )
         .map_err(|_| native_error("无法嵌入 DACP 页面，请检查 WebView2 运行时"))
 }
@@ -811,25 +890,43 @@ fn build_child(
 #[cfg(windows)]
 fn build_online_child(
     window: &Window,
+    extensions: &Path,
     profile: &Path,
-    bounds: Option<DacpBounds>,
 ) -> Result<Webview> {
-    let bounds = bounds.unwrap_or(DacpBounds {
-        x: 0.0,
-        y: 0.0,
-        width: 980.0,
-        height: 640.0,
-    });
+    let app = window.app_handle().clone();
+    let navigation_app = app.clone();
     let builder = WebviewBuilder::new(
         ONLINE_EMBED_LABEL,
         WebviewUrl::External("about:blank".parse().unwrap()),
     )
     .data_directory(profile.to_owned())
     .browser_extensions_enabled(true)
+    .extensions_path(extensions)
     .disable_drag_drop_handler()
+    .focused(false)
     .auto_resize()
-    .on_navigation(allowed_online_url)
-    .on_new_window(|_, _| NewWindowResponse::Deny);
+    .initialization_script_for_all_frames(DISABLE_NATIVE_CONTEXT_MENU)
+    .initialization_script_for_all_frames(include_str!("online-link-navigation.js"))
+    .on_navigation(move |url| {
+        // A fixed, cancelled navigation gives the remote page no IPC access.
+        if url.as_str() == "https://rightdata.invalid/online-link-back" {
+            let _ = navigation_app.emit_to("main", "online-link-back", ());
+            return false;
+        }
+        allowed_online_url(url)
+    })
+    .on_new_window(move |url, _| {
+        if matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && let Some(view) = app.get_webview(ONLINE_EMBED_LABEL)
+        {
+            tauri::async_runtime::spawn(async move {
+                let _ = view.navigate(url);
+            });
+        }
+        NewWindowResponse::Deny
+    })
+    .on_download(|webview, event| handle_download(webview.app_handle(), DownloadSource::OnlineLink, event));
     let builder = if let Some(args) = crate::debug_browser_args() {
         builder.additional_browser_args(&args)
     } else {
@@ -838,8 +935,8 @@ fn build_online_child(
     window
         .add_child(
             builder,
-            LogicalPosition::new(bounds.x, bounds.y),
-            LogicalSize::new(bounds.width, bounds.height),
+            LogicalPosition::new(0.0, 0.0),
+            LogicalSize::new(1.0, 1.0),
         )
         .map_err(|error| native_error(&format!("无法打开在线链接：{error}")))
 }
@@ -893,17 +990,19 @@ fn install_extension(source: &Path, target: &Path) -> Result<()> {
     copy_files(source, target).map_err(|_| native_error("无法安装本机 DACP 工作台"))
 }
 
-fn handle_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
+fn handle_download(app: &AppHandle, source: DownloadSource, event: DownloadEvent<'_>) -> bool {
     let manager = app.state::<DacpManager>();
+    let feedback_key = source.feedback_key();
     match event {
         DownloadEvent::Requested { url, destination } => {
-            if !(allowed_url(&url) || url.as_str().starts_with(&format!("blob:{ORIGIN}/"))) {
+            if !source.allows(&url) {
                 return false;
             }
             let Ok(mut downloads) = manager.downloads.lock() else {
                 return false;
             };
-            if downloads.contains_key(url.as_str()) {
+            let key = (source, url);
+            if downloads.contains_key(&key) {
                 return false;
             }
             let directory = manager
@@ -911,44 +1010,45 @@ fn handle_download(app: &AppHandle, event: DownloadEvent<'_>) -> bool {
                 .join("downloads")
                 .join(uuid::Uuid::new_v4().to_string());
             if std::fs::create_dir_all(&directory).is_err() {
-                feedback(app, "dacp-download", "error", "无法准备下载文件");
+                feedback(app, feedback_key, "error", "无法准备下载文件");
                 return false;
             }
             let name = destination
                 .file_name()
-                .unwrap_or(std::ffi::OsStr::new("查询结果.xlsx"));
+                .unwrap_or(std::ffi::OsStr::new(source.default_filename()));
             *destination = directory.join(name);
-            downloads.insert(url.to_string(), destination.clone());
+            downloads.insert(key, destination.clone());
         }
         DownloadEvent::Finished { url, success, .. } => {
             let path = manager
                 .downloads
                 .lock()
                 .ok()
-                .and_then(|mut downloads| downloads.remove(url.as_str()));
+                .and_then(|mut downloads| downloads.remove(&(source, url)));
             if let Some(path) = path {
                 let app = app.clone();
                 tauri::async_runtime::spawn_blocking(move || {
                     if success {
                         let name = path.file_name().unwrap_or_default().to_string_lossy();
-                        let chosen = app
-                            .dialog()
-                            .file()
-                            .set_file_name(name.as_ref())
-                            .blocking_save_file();
+                        let mut dialog = app.dialog().file().set_file_name(name.as_ref());
+                        #[cfg(desktop)]
+                        if let Some(main) = app.get_window("main") {
+                            dialog = dialog.set_parent(&main);
+                        }
+                        let chosen = dialog.blocking_save_file();
                         match chosen {
-                            None => feedback(&app, "dacp-download", "info", "已取消保存"),
+                            None => feedback(&app, feedback_key, "info", "已取消保存"),
                             Some(chosen) => match chosen
                                 .into_path()
                                 .ok()
                                 .and_then(|target| std::fs::copy(&path, target).ok())
                             {
-                                Some(_) => feedback(&app, "dacp-download", "success", "文件已保存"),
-                                None => feedback(&app, "dacp-download", "error", "文件保存失败"),
+                                Some(_) => feedback(&app, feedback_key, "success", "文件已保存"),
+                                None => feedback(&app, feedback_key, "error", "文件保存失败"),
                             },
                         }
                     } else {
-                        feedback(&app, "dacp-download", "error", "文件下载失败");
+                        feedback(&app, feedback_key, "error", "文件下载失败");
                     }
                     let _ = std::fs::remove_file(&path);
                     if let Some(parent) = path.parent() {

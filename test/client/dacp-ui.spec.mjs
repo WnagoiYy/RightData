@@ -11,12 +11,17 @@ test('进入DACP菜单后自动使用系统凭证并打开嵌入页面', async (
   await expect(page.getByRole('button', { name: /登\s*录/ })).toHaveCount(0);
   await expect(page.locator('.dacp-embed-host.is-open')).toBeVisible();
 
+  await expect(page.locator('.app-header, .embed-side-actions, .rd-agent-launch, .header-menu-toggle, .online-link-back')).toHaveCount(0);
+  expect((await page.locator('.app-content').boundingBox()).y).toBe(0);
   await page.evaluate(() => { window.location.hash = '#overview'; });
+  await expect(page.locator('.app-header')).toBeVisible();
   await expect(page.locator('.keep-alive-page').filter({ has: page.locator('.dacp-workspace') })).toHaveAttribute('hidden', '');
+  await expect.poll(() => control.requests.filter(item => item.command === 'dacp_set_visible').at(-1)?.visible).toBe(false);
   await page.evaluate(() => { window.location.hash = '#dacp'; });
-  await expect(page.locator('.dacp-workspace')).toBeVisible();
-  await expect.poll(() => control.requests.filter(item => item.command === 'dacp_open').length).toBe(1);
-  expect(control.requests.filter(item => item.command === 'dacp_set_visible').map(item => item.visible)).toEqual([false, true]);
+  await expect(page.locator('.dacp-embed-host.is-open')).toBeVisible();
+  expect(control.requests.filter(item => item.command === 'dacp_open').map(item => item.credential)).toEqual([undefined]);
+  await expect.poll(() => control.requests.filter(item => item.command === 'dacp_set_visible').at(-1)?.visible).toBe(true);
+  expect(control.requests.some(item => item.command === 'dacp_close')).toBe(false);
 
   await page.reload();
   await expect(page.locator('.app-shell')).toBeVisible();

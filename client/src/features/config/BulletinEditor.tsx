@@ -1,5 +1,6 @@
 import { Failure } from '../../components/Feedback'
-import { lazy, Suspense, useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
+import { onDemand } from '../../components/onDemand'
 import { Button, Input, message, Select, Space, Splitter, Table, Modal, Tag, Segmented } from 'antd'
 import { formatError } from './core'
 import { BulletinDataSources } from './BulletinDataSources'
@@ -11,7 +12,10 @@ import type { BulletinSourceEditorHandle } from './BulletinSourceEditor'
 import type { BulletinBody, ConfigApi, ExecuteOptions, QueryResult, SharedConfig } from './types'
 const BULLETIN_ASSET_LIMIT = 256 * 1024
 const BULLETIN_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
-const LazyBulletinSourceEditor = lazy(async () => ({ default: (await import('./BulletinSourceEditor')).BulletinSourceEditor }))
+const LazyBulletinSourceEditor = onDemand(
+  async () => (await import('./BulletinSourceEditor')).BulletinSourceEditor,
+  <div className="rd-config-editor-loading">正在加载源码编辑器…</div>,
+)
 function escapeHtmlAttribute(value: string) { return value.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;') }
 export function BulletinEditor({ api, value, definitions, params, execute, onChange, onSave, panel, onPanelChange }: {
   api: ConfigApi
@@ -117,7 +121,7 @@ export function BulletinEditor({ api, value, definitions, params, execute, onCha
   const code = <div className="rd-bulletin-code">
     <div className="rd-config-source rd-config-field-wide">
       <div className="rd-config-section-head"><strong>HTML / CSS / JavaScript</strong><Space size={4}><Button size="small" onClick={() => setRevision(current => current + 1)}>刷新预览</Button><Button size="small" loading={formatting} disabled={!sourceReady} onClick={() => void formatSource()}>格式化</Button><Button size="small" disabled={!sourceReady} onClick={() => assetInput.current?.click()}>插入图片</Button><input ref={assetInput} hidden type="file" accept="image/png,image/jpeg,image/webp,image/gif" onChange={(event) => void addImageAsset(event.target.files?.[0])} /></Space></div>
-      <div className="rd-config-bulletin-source"><Suspense fallback={<div className="rd-config-editor-loading">正在加载源码编辑器…</div>}><LazyBulletinSourceEditor ref={sourceEditor} value={value.html ?? ''} definitions={[...boundDefinitions, ...(value.dataSources ?? []).map(source => ({ id: source.key, name: source.name, sourceKey: true }))]} parameterKeys={(value.parameters ?? []).map((item) => item.key)} onChange={(html) => onChange({ ...value, html })} onSave={onSave} onFormatRequest={() => void formatSource()} onReadyChange={setSourceReady} /></Suspense></div>
+      <div className="rd-config-bulletin-source"><LazyBulletinSourceEditor ref={sourceEditor} value={value.html ?? ''} definitions={[...boundDefinitions, ...(value.dataSources ?? []).map(source => ({ id: source.key, name: source.name, sourceKey: true }))]} parameterKeys={(value.parameters ?? []).map((item) => item.key)} onChange={(html) => onChange({ ...value, html })} onSave={onSave} onFormatRequest={() => void formatSource()} onReadyChange={setSourceReady} /></div>
     </div>
   </div>
   return <div className="rd-bulletin-editor">

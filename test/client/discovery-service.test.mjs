@@ -57,7 +57,6 @@ test('registers, lists, and removes a signed endpoint without exposing its signa
     const expiresAt = now + 90_000;
     const registration = signedBody(identity, 'PUT', path, expiresAt, {
       directAddresses: ['127.0.0.1:4433', '[2001:db8::20]:4433'],
-      relayUrl: 'https://relay.example.test',
     });
 
     const put = await requestJson(baseUrl, path, { method: 'PUT', body: registration });
@@ -77,7 +76,6 @@ test('registers, lists, and removes a signed endpoint without exposing its signa
       protocol: NODE_PROTOCOL,
       endpointId: identity.endpointId,
       directAddresses: registration.directAddresses,
-      relayUrl: 'https://relay.example.test/',
       expiresAt: now + 60_000,
     }]);
     assert.equal('signature' in list.body.nodes[0], false);
@@ -188,7 +186,7 @@ test('rejects identity mismatches, unsafe endpoint data, and unknown secret-bear
     });
     const relayResult = await requestJson(baseUrl, path, { method: 'PUT', body: unsafeRelay });
     assert.equal(relayResult.status, 400);
-    assert.equal(relayResult.body.code, 'invalid_relay_url');
+    assert.equal(relayResult.body.code, 'unknown_field');
   });
 });
 

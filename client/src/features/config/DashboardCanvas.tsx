@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Empty, Tooltip } from 'antd'
 import { CopyOutlined, DeleteOutlined, InfoCircleOutlined } from '@ant-design/icons'
 import { Responsive, useContainerWidth, type Layout, type LayoutItem, type ResponsiveLayouts } from 'react-grid-layout'
@@ -30,11 +30,36 @@ type DashboardCanvasProps = {
   onDropWidget?: (type: DashboardWidgetType, item: LayoutItem, layout: Layout) => void
 }
 
+type WidgetHeaderProps = Pick<DashboardCanvasProps, 'editing' | 'onRemove' | 'onDuplicate'> & {
+  id: string
+  title?: string
+  helpText?: string
+  duration?: number
+}
+
+const WidgetHeader = memo(function WidgetHeader({ id, title, helpText, duration, editing, onRemove, onDuplicate }: WidgetHeaderProps) {
+  return (
+    <div className={`dashboard-widget-head ${editing ? 'dashboard-widget-handle' : ''}`}>
+      <span className="dashboard-widget-heading">
+        {title !== undefined && <strong>{title}</strong>}
+      </span>
+      <span className="dashboard-widget-actions">
+        {helpText && <Tooltip title={helpText} overlayClassName="dashboard-help-tooltip"><InfoCircleOutlined className="dashboard-widget-help" /></Tooltip>}
+        {duration ? <small>{duration} ms</small> : null}
+        {editing && <>
+          <Tooltip title="复制"><Button size="small" type="text" icon={<CopyOutlined />} onClick={(event) => { event.stopPropagation(); onDuplicate?.(id) }} /></Tooltip>
+          <Tooltip title="删除"><Button size="small" danger type="text" icon={<DeleteOutlined />} onClick={(event) => { event.stopPropagation(); onRemove?.(id) }} /></Tooltip>
+        </>}
+      </span>
+    </div>
+  )
+})
+
 export function DashboardCanvas({
   dashboard,
   results,
   loading,
-  filterValues = {},
+  filterValues,
   editing,
   selectedId,
   onSelect,
@@ -98,20 +123,32 @@ export function DashboardCanvas({
       }
     }
     const crossedThreshold = (event: PointerEvent) => Math.hypot(event.clientX - widgetDrag.startX, event.clientY - widgetDrag.startY) >= 6
+    let frame = 0
+    let pointer: PointerEvent
+    const preview = () => {
+      frame = 0
+      const next = previewAt(pointer)
+      setDropPreview(current => current?.left === next?.left && current?.top === next?.top &&
+        current?.width === next?.width && current?.height === next?.height ? current : next)
+    }
     const move = (event: PointerEvent) => {
       if (event.pointerId !== widgetDrag.pointerId) return
       moved ||= crossedThreshold(event)
-      if (moved) { event.preventDefault(); setDropPreview(previewAt(event)) }
+      if (!moved) return
+      event.preventDefault()
+      pointer = event
+      if (!frame) frame = requestAnimationFrame(preview)
     }
     const finish = (event: PointerEvent) => {
       if (event.pointerId !== widgetDrag.pointerId) return
       moved ||= crossedThreshold(event)
+      cancelAnimationFrame(frame)
       const preview = moved ? previewAt(event) : undefined
       if (preview) onDropWidget?.(widgetDrag.type, { i: '__toolbar_drop__', x: preview.x, y: preview.y, w: preview.w, h: preview.h }, layouts[activeBreakpoint] ?? [])
       setDropPreview(undefined)
       onWidgetDragEnd?.(moved)
     }
-    const cancel = () => { setDropPreview(undefined); onWidgetDragEnd?.(true) }
+    const cancel = () => { cancelAnimationFrame(frame); setDropPreview(undefined); onWidgetDragEnd?.(true) }
     const keydown = (event: KeyboardEvent) => { if (event.key === 'Escape') { event.preventDefault(); cancel() } }
     window.addEventListener('pointermove', move, { passive: false })
     window.addEventListener('pointerup', finish)
@@ -119,6 +156,7 @@ export function DashboardCanvas({
     window.addEventListener('blur', cancel)
     window.addEventListener('keydown', keydown)
     return () => {
+      cancelAnimationFrame(frame)
       window.removeEventListener('pointermove', move)
       window.removeEventListener('pointerup', finish)
       window.removeEventListener('pointercancel', cancel)
@@ -181,20 +219,10 @@ export function DashboardCanvas({
                   const active = layouts[activeBreakpoint] ?? []
                   onLayoutsChange?.({ ...layouts, [activeBreakpoint]: active.map(item => item.i !== widget.id ? item : { ...item, x: Math.min(DASHBOARD_COLS[activeBreakpoint] - item.w, Math.max(0, item.x + (event.key === 'ArrowRight' ? 1 : event.key === 'ArrowLeft' ? -1 : 0))), y: Math.max(0, item.y + (event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0)) }) })
                 }}>
-                  <div className={`dashboard-widget-head ${editing ? 'dashboard-widget-handle' : ''}`}>
-                    <span className="dashboard-widget-heading">
-                      {!hideTitle && <strong>{widget.title || widgetCatalog.find((item) => item.type === widget.type)?.name}</strong>}
-                    </span>
-                    <span className="dashboard-widget-actions">
-                      {widget.helpText && <Tooltip title={widget.helpText} overlayClassName="dashboard-help-tooltip"><InfoCircleOutlined className="dashboard-widget-help" /></Tooltip>}
-                      {dashboard.showDuration && results[widget.id]?.durationMs ? <small>{results[widget.id].durationMs} ms</small> : null}
-                      {editing && <>
-                        <Tooltip title="复制"><Button size="small" type="text" icon={<CopyOutlined />} onClick={(event) => { event.stopPropagation(); onDuplicate?.(widget.id) }} /></Tooltip>
-                        <Tooltip title="删除"><Button size="small" danger type="text" icon={<DeleteOutlined />} onClick={(event) => { event.stopPropagation(); onRemove?.(widget.id) }} /></Tooltip>
-                      </>}
-                    </span>
-                  </div>
-                  <div className="dashboard-widget-body"><DashboardWidgetView widget={widget} result={results[widget.id]} loading={loading} preview={editing} filterValues={filterValues} /></div>
+                  <WidgetHeader id={widget.id} editing={editing} onRemove={onRemove} onDuplicate={onDuplicate}
+                    title={hideTitle ? undefined : widget.title || widgetCatalog.find(item => item.type === widget.type)?.name}
+                    helpText={widget.helpText} duration={dashboard.showDuration ? results[widget.id]?.durationMs : undefined} />
+                  <div className="dashboard-widget-body"><DashboardWidgetView widget={widget} result={results[widget.id]} loading={loading && !results[widget.id]} preview={editing} filterValues={widget.type === 'text' ? filterValues : undefined} /></div>
                 </div>
               )
             })}

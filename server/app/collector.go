@@ -2,17 +2,29 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/net/ghttp"
 )
 
-type CollectorController struct{ App *App }
+type CollectorController struct {
+	App         *App
+	uploadLocks [64]sync.Mutex
+}
+
+func (c *CollectorController) lockUpload(id string) func() {
+	lock := &c.uploadLocks[sha256.Sum256([]byte(id))[0]%64]
+	lock.Lock()
+	return lock.Unlock
+}
 
 type CollectorJob struct {
 	ID        string          `json:"id"`
@@ -155,10 +167,12 @@ type CollectorUploadReq struct {
 	g.Meta `path:"/api/v1/collections/uploads/{id}/chunks" method:"post" tags:"数据采集" summary:"提交采集行批次"`
 	ID     string           `json:"id" in:"path"`
 	Rows   []map[string]any `json:"rows"`
+	Offset *int             `json:"offset,omitempty"`
 }
 type CollectorCommitReq struct {
-	g.Meta `path:"/api/v1/collections/uploads/{id}/commit" method:"post" tags:"数据采集" summary:"提交采集导入"`
-	ID     string `json:"id" in:"path"`
+	g.Meta       `path:"/api/v1/collections/uploads/{id}/commit" method:"post" tags:"数据采集" summary:"提交采集导入"`
+	ID           string `json:"id" in:"path"`
+	ExpectedRows *int   `json:"expectedRows,omitempty"`
 }
 type CollectorStatusReq struct {
 	g.Meta `path:"/api/v1/collections/uploads/{id}" method:"get" tags:"数据采集" summary:"读取采集上传状态"`
@@ -198,12 +212,13 @@ func collectorPermission(ctx context.Context) (*User, error) {
 	return u, nil
 }
 func collectorState(ctx context.Context, a *App, id string) (*CollectorUpload, string, error) {
-	if _, err := collectorPermission(ctx); err != nil {
+	u, err := collectorPermission(ctx)
+	if err != nil {
 		return nil, "", err
 	}
 	var out CollectorUpload
 	var rowsJSON string
-	err := a.DB.QueryRowContext(ctx, `SELECT id,state,dataset_id,table_name,mode,row_count,rows_json FROM collection_uploads WHERE id=?`, id).Scan(&out.ID, &out.State, &out.DatasetID, &out.Table, &out.Mode, &out.RowCount, &rowsJSON)
+	err = a.DB.QueryRowContext(ctx, `SELECT id,state,dataset_id,table_name,mode,row_count,rows_json FROM collection_uploads WHERE id=? AND actor_id=?`, id, u.ID).Scan(&out.ID, &out.State, &out.DatasetID, &out.Table, &out.Mode, &out.RowCount, &rowsJSON)
 	if err == sql.ErrNoRows {
 		return nil, "", Error(404, "collection_not_found", "采集批次不存在")
 	}
@@ -226,17 +241,35 @@ func (c *CollectorController) Start(ctx context.Context, req *CollectorStartReq)
 	if req.DatasetID == "" || req.Table == "" || len(req.Schema) > 1000 {
 		return nil, Error(400, "invalid_collection_target", "采集目标或字段无效")
 	}
-	if _, err = c.App.ListTables(ctx, req.DatasetID); err != nil {
+	if err = validatePublicIdentifier(req.Table, "表名"); err != nil {
+		return nil, err
+	}
+	defer c.lockUpload(u.ID + ":" + req.IdempotencyKey)()
+	tables, err := c.App.ListTables(ctx, req.DatasetID)
+	if err != nil {
 		return nil, err
 	}
 	var existing CollectorUpload
 	var ignored string
 	err = c.App.DB.QueryRowContext(ctx, `SELECT id,state,dataset_id,table_name,mode,row_count,rows_json FROM collection_uploads WHERE actor_id=? AND idempotency_key=?`, u.ID, req.IdempotencyKey).Scan(&existing.ID, &existing.State, &existing.DatasetID, &existing.Table, &existing.Mode, &existing.RowCount, &ignored)
 	if err == nil {
+		if existing.DatasetID != req.DatasetID || existing.Table != req.Table || existing.Mode != req.Mode {
+			return nil, Error(409, "idempotency_conflict", "该批次已用于不同目标或写入模式")
+		}
 		return &existing, nil
 	}
 	if err != sql.ErrNoRows {
 		return nil, err
+	}
+	found := false
+	for _, table := range tables {
+		if strings.EqualFold(table, req.Table) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return nil, Error(404, "collection_target_missing", "目标表不存在："+req.Table)
 	}
 	id := NewID()
 	now := time.Now().UTC()
@@ -251,6 +284,7 @@ func (c *CollectorController) Start(ctx context.Context, req *CollectorStartReq)
 	return &CollectorUpload{ID: id, State: "open", DatasetID: req.DatasetID, Table: req.Table, Mode: req.Mode}, nil
 }
 func (c *CollectorController) Chunks(ctx context.Context, req *CollectorUploadReq) (*CollectorUpload, error) {
+	defer c.lockUpload(req.ID)()
 	out, raw, err := collectorState(ctx, c.App, req.ID)
 	if err != nil {
 		return nil, err
@@ -261,26 +295,125 @@ func (c *CollectorController) Chunks(ctx context.Context, req *CollectorUploadRe
 	if len(req.Rows) == 0 || len(req.Rows) > 10000 {
 		return nil, Error(400, "invalid_rows", "行批次为空或超限")
 	}
-	var rows []map[string]any
-	if json.Unmarshal([]byte(raw), &rows) != nil {
-		return nil, Error(500, "invalid_collection_state", "采集批次损坏")
+	for _, row := range req.Rows {
+		if len(row) == 0 {
+			return nil, Error(400, "invalid_rows", "采集数据行至少需要一个字段")
+		}
 	}
-	rows = append(rows, req.Rows...)
-	if len(rows) > 100000 {
+	if req.Offset != nil {
+		offset := *req.Offset
+		if offset < 0 || offset > out.RowCount {
+			return nil, Error(409, "collection_offset_conflict", "采集批次行偏移与当前进度不符")
+		}
+		if offset < out.RowCount {
+			var rows []map[string]any
+			if json.Unmarshal([]byte(raw), &rows) != nil || len(rows) != out.RowCount {
+				return nil, Error(500, "invalid_collection_state", "采集批次损坏")
+			}
+			if len(req.Rows) <= len(rows)-offset {
+				stored, _ := json.Marshal(rows[offset : offset+len(req.Rows)])
+				incoming, marshalErr := json.Marshal(req.Rows)
+				if marshalErr == nil && string(stored) == string(incoming) {
+					return out, nil
+				}
+			}
+			return nil, Error(409, "collection_chunk_conflict", "重传的采集分块与已接收数据不一致")
+		}
+	}
+	count := out.RowCount + len(req.Rows)
+	if count > 100000 {
 		return nil, Error(413, "collection_rows_limit", "采集行数超限")
 	}
-	enc, _ := json.Marshal(rows)
-	_, err = c.App.DB.ExecContext(ctx, `UPDATE collection_uploads SET rows_json=?,row_count=?,bytes=?,updated_at=? WHERE id=? AND state='open'`, string(enc), len(rows), len(enc), time.Now().UTC(), req.ID)
+	// Previous chunks are already JSON arrays. Keep their exact bytes, and
+	// decode the complete batch once at commit or for a replay comparison.
+	raw = strings.TrimSpace(raw)
+	if len(raw) < 2 || raw[0] != '[' || raw[len(raw)-1] != ']' || !json.Valid([]byte(raw)) {
+		return nil, Error(500, "invalid_collection_state", "采集批次损坏")
+	}
+	chunk, err := json.Marshal(req.Rows)
+	if err != nil {
+		return nil, Error(400, "invalid_rows", "上传数据无法编码")
+	}
+	encoded := string(chunk)
+	if out.RowCount != 0 {
+		encoded = raw[:len(raw)-1] + "," + string(chunk[1:])
+	} else if strings.TrimSpace(raw[1:len(raw)-1]) != "" {
+		return nil, Error(500, "invalid_collection_state", "采集批次损坏")
+	}
+	_, err = c.App.DB.ExecContext(ctx, `UPDATE collection_uploads SET rows_json=?,row_count=?,bytes=?,updated_at=? WHERE id=? AND state='open'`, encoded, count, len(encoded), time.Now().UTC(), req.ID)
 	if err != nil {
 		return nil, err
 	}
-	out.RowCount = len(rows)
+	out.RowCount = count
 	return out, nil
 }
+
+// insertCollection keeps upload order and transaction boundaries. Only adjacent
+// rows with the same fields share a statement. Upserts stay sequential so the
+// last occurrence of a repeated key still wins.
+func insertCollection(ctx context.Context, tx *sql.Tx, table, mode string, rows []map[string]any) error {
+	verb := "INSERT"
+	if mode == "upsert" {
+		verb = "INSERT OR REPLACE"
+	}
+	for len(rows) != 0 {
+		if len(rows[0]) == 0 {
+			return Error(400, "invalid_rows", "采集数据行至少需要一个字段")
+		}
+		keys := make([]string, 0, len(rows[0]))
+		for key := range rows[0] {
+			keys = append(keys, key)
+		}
+		sort.Strings(keys)
+		cols := make([]string, len(keys))
+		for i, key := range keys {
+			cols[i] = quoteIdentifier(key)
+		}
+		prefix := verb + " INTO " + qualifiedTable(table) + " (" + strings.Join(cols, ",") + ") VALUES "
+		marks := "(" + strings.Repeat("?,", len(keys)-1) + "?)"
+		limit := min(500, max(1, 4096/len(keys)))
+		if mode == "upsert" {
+			limit = 1
+		}
+		size := 0
+		for size < min(limit, len(rows)) && sameCollectionFields(rows[size], keys) {
+			size++
+		}
+		args := make([]any, 0, len(keys)*size)
+		for _, row := range rows[:size] {
+			for _, key := range keys {
+				args = append(args, row[key])
+			}
+		}
+		query := prefix + marks + strings.Repeat(","+marks, size-1)
+		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
+			return Error(400, "collection_schema_mismatch", "写入「"+table+"」失败，请核对字段、类型和唯一约束")
+		}
+		rows = rows[size:]
+	}
+	return nil
+}
+
+func sameCollectionFields(row map[string]any, keys []string) bool {
+	if len(row) != len(keys) {
+		return false
+	}
+	for _, key := range keys {
+		if _, ok := row[key]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (c *CollectorController) Commit(ctx context.Context, req *CollectorCommitReq) (*CollectorUpload, error) {
+	defer c.lockUpload(req.ID)()
 	out, raw, err := collectorState(ctx, c.App, req.ID)
 	if err != nil {
 		return nil, err
+	}
+	if req.ExpectedRows != nil && *req.ExpectedRows != out.RowCount {
+		return nil, Error(409, "collection_incomplete", "已接收行数与待提交总行数不一致")
 	}
 	if out.State == "committed" {
 		return out, nil
@@ -288,11 +421,8 @@ func (c *CollectorController) Commit(ctx context.Context, req *CollectorCommitRe
 	if out.State != "open" {
 		return nil, Error(409, "collection_not_open", "采集批次不可提交")
 	}
-	if _, err = c.App.DatasetDB(ctx, out.DatasetID); err != nil {
-		return nil, err
-	}
 	var rows []map[string]any
-	if json.Unmarshal([]byte(raw), &rows) != nil {
+	if json.Unmarshal([]byte(raw), &rows) != nil || len(rows) != out.RowCount {
 		return nil, Error(500, "invalid_collection_state", "采集批次损坏")
 	}
 	if len(rows) == 0 {
@@ -302,37 +432,22 @@ func (c *CollectorController) Commit(ctx context.Context, req *CollectorCommitRe
 	if err != nil {
 		return nil, err
 	}
-	tx, err := db.DB.BeginTx(ctx, nil)
+	fingerprint, err := requestFingerprint([]any{out.DatasetID, out.Table, out.Mode, raw})
 	if err != nil {
 		return nil, err
 	}
-	defer tx.Rollback()
-	if out.Mode == "replace" {
-		if _, err = tx.ExecContext(ctx, "DELETE FROM "+qualifiedTable(out.Table)); err != nil {
-			return nil, Error(400, "collection_target_invalid", "采集目标不可写")
+	_, err = runIdempotent(ctx, db, CurrentUser(ctx).ID, "collection:"+req.ID, fingerprint, func(tx *sql.Tx) (int, error) {
+		if out.Mode == "replace" {
+			if _, err = tx.ExecContext(ctx, "DELETE FROM "+qualifiedTable(out.Table)); err != nil {
+				return 0, Error(400, "collection_target_invalid", "采集目标不可写")
+			}
 		}
-	}
-	verb := "INSERT"
-	if out.Mode == "upsert" {
-		verb = "INSERT OR REPLACE"
-	}
-	for _, row := range rows {
-		cols := make([]string, 0, len(row))
-		marks := make([]string, 0, len(row))
-		args := make([]any, 0, len(row))
-		for col, val := range row {
-			cols = append(cols, quoteIdentifier(col))
-			marks = append(marks, "?")
-			args = append(args, val)
+		if err := insertCollection(ctx, tx, out.Table, out.Mode, rows); err != nil {
+			return 0, err
 		}
-		if len(cols) == 0 {
-			continue
-		}
-		if _, err = tx.ExecContext(ctx, verb+" INTO "+qualifiedTable(out.Table)+" ("+strings.Join(cols, ",")+") VALUES ("+strings.Join(marks, ",")+")", args...); err != nil {
-			return nil, Error(400, "collection_schema_mismatch", "采集字段或类型与目标表不匹配")
-		}
-	}
-	if err = tx.Commit(); err != nil {
+		return len(rows), nil
+	})
+	if err != nil {
 		return nil, err
 	}
 	_, err = c.App.DB.ExecContext(ctx, `UPDATE collection_uploads SET state='committed',updated_at=? WHERE id=? AND state='open'`, time.Now().UTC(), req.ID)
@@ -350,6 +465,7 @@ func (c *CollectorController) Status(ctx context.Context, req *CollectorStatusRe
 	return out, err
 }
 func (c *CollectorController) Cancel(ctx context.Context, req *CollectorCancelReq) (*CollectorUpload, error) {
+	defer c.lockUpload(req.ID)()
 	out, _, err := collectorState(ctx, c.App, req.ID)
 	if err != nil {
 		return nil, err

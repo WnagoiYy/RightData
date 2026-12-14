@@ -25,30 +25,87 @@ type Config struct {
 }
 
 type App struct {
-	DB             *sql.DB
-	Config         Config
-	InstanceID     string
-	EngineVersion  string
-	systemPassword string
-	mu             sync.Mutex
-	handles        map[string]*Database
-	authMu         sync.Mutex
-	taskMu         sync.Mutex
-	tasks          map[string]context.CancelFunc
-	taskSlots      chan struct{}
-	wg             sync.WaitGroup
-	ctx            context.Context
-	cancel         context.CancelFunc
-	closed         bool
-	unlock         func()
+	DB                  *sql.DB
+	Config              Config
+	InstanceID          string
+	EngineVersion       string
+	systemPassword      string
+	mu                  sync.Mutex
+	handles             map[string]*Database
+	tableCatalogMu      sync.Mutex
+	tableCatalogPending sync.Map
+	authMu              sync.RWMutex
+	profileLocks        [32]sync.Mutex
+	grants              grantMemo
+	overview            overviewCache
+	systemStatements
+	logWrites  auditQueue
+	taskMu     sync.Mutex
+	tasks      map[string]activeJob
+	jobWaiters int
+	taskSlots  chan struct{}
+	wg         sync.WaitGroup
+	ctx        context.Context
+	cancel     context.CancelFunc
+	closed     bool
+	unlock     func()
 }
 
 type Database struct {
 	DB       *sql.DB
-	Mu       sync.Mutex
+	Mu       databaseMutex
 	Path     string
 	Password string
+
+	// Guarded by Mu. These plans read the live catalog, never saved fields.
+	columns, constraints *sql.Stmt
+	page, total          recentSelect
 }
+
+// The single connection also protects physical snapshots and file removal.
+// A waiter can be canceled and wakes directly on handoff, without polling.
+type databaseMutex struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (m *databaseMutex) slot() chan struct{} {
+	m.once.Do(func() { m.held = make(chan struct{}, 1) })
+	return m.held
+}
+
+func (m *databaseMutex) Lock() { m.slot() <- struct{}{} }
+
+func (m *databaseMutex) TryLock() bool {
+	select {
+	case m.slot() <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *databaseMutex) Unlock() {
+	select {
+	case <-m.slot():
+	default:
+		panic("unlock of unlocked database")
+	}
+}
+
+func lockDatabase(ctx context.Context, db *Database) error {
+	select {
+	case db.Mu.slot() <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			db.Mu.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
 type User struct {
 	ID                string    `json:"id"`
 	Username          string    `json:"username"`
@@ -116,6 +173,10 @@ func (a *App) DatasetDB(ctx context.Context, id string) (*Database, error) {
 }
 
 func (a *App) Audit(ctx context.Context, userID, category, action, target, outcome string, duration time.Duration) {
+	if u := CurrentUser(ctx); a.accessInsert != nil && u != nil && u.ID == userID && u.Username != "" {
+		a.writeLogs(ctx, eventValues(ctx, u, category, action, target, outcome, duration), nil)
+		return
+	}
 	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_, _ = a.DB.ExecContext(logCtx, `INSERT INTO rdlog.main.audit VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT username FROM users WHERE id=?),''))`, NewID(), time.Now().UTC(), userID, category, action, target, outcome, duration.Milliseconds(), RequestID(ctx), userID)
@@ -144,6 +205,10 @@ func QueryKind(ctx context.Context) string {
 func (a *App) QueryAudit(ctx context.Context, datasetID, table, kind, sqlTemplate, outcome string, duration time.Duration) {
 	u := CurrentUser(ctx)
 	if u == nil {
+		return
+	}
+	if u.Username != "" && a.queryInsert != nil {
+		a.writeLogs(ctx, nil, queryValues(ctx, u, datasetID, table, kind, sqlTemplate, outcome, duration))
 		return
 	}
 	logCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)

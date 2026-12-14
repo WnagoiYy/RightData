@@ -63,7 +63,7 @@ test('tables show scrollbars only for overflowing content and retain header alig
   const control = await installNativeMock(page);
   control.users = [control.user];
   await page.goto('/#users');
-  const table = page.locator('.workspace-table');
+  const table = page.locator('.keep-alive-page:not([hidden]) .workspace-table');
   const body = table.locator('.ant-table-body');
   await expect(table.locator('.ant-table-row')).toHaveCount(1);
   await expect.poll(() => body.evaluate(metrics)).toMatchObject({ vertical: 0, horizontal: 0, overflowY: 'auto' });

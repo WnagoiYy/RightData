@@ -36,27 +36,38 @@ test('fresh backend renders every workspace without a React crash', async ({ pag
       if (command === 'transport_get_state') return { settings: { serverUrl: base, allowPublicRelay: false }, connection: { ...probe, mode: 'direct' }, session: { authenticated: true, user, remember: false } };
       if (command === 'auth_restore') return { authenticated: true, user };
       if (command === 'transport_probe') return { ...probe, mode: 'direct' };
+      if (command === 'client_update_check') return { available: false, configured: false };
+      if (command === 'dacp_close' || command === 'online_link_close') return;
       if (command === 'export_event_status') return { pending: 0, rejected: 0 };
       if (command === 'transport_get_logs') return { items: [] };
       if (command.startsWith('plugin:event|')) return 1;
       if (command !== 'api_request') throw new Error(`Unexpected native command: ${command}`);
       const input = args.request;
       if (input.method !== 'GET') throw new Error(`Read-only workspace check rejected ${input.method} ${input.path}`);
-      return request(input.path);
+      const query = new URLSearchParams(input.query).toString();
+      return request(query ? input.path + (input.path.includes('?') ? '&' : '?') + query : input.path);
     });
     await page.addInitScript(() => {
       window.isTauri = true;
-      window.__TAURI_INTERNALS__ = { invoke: (command, args) => window.__emptyBackendNative(command, args) };
+      let callbackId = 0;
+      window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+      window.__TAURI_INTERNALS__ = {
+        transformCallback: () => ++callbackId,
+        unregisterCallback() {},
+        invoke: (command, args) => window.__emptyBackendNative(command, args),
+      };
     });
 
     const routes = ['overview', 'users', 'roles', 'connections', 'reports', 'dashboards', 'menus', 'bulletins', 'queries', 'screens', 'screen-resources', 'files', 'data', 'import', 'databases', 'access-log', 'relay-log', 'query-log', 'import-log', 'export-log'];
     for (const route of routes) {
       await page.goto(`/#${route}`);
       await expect(page.locator('.app-content')).toBeVisible();
-      await expect(page.locator('.page-loading, .ant-spin-spinning')).toHaveCount(0);
+      const workspace = page.locator('.keep-alive-page:not([hidden])');
+      await expect(workspace).toBeVisible();
+      await expect(workspace.locator('.page-loading, .ant-spin-spinning')).toHaveCount(0);
       // Wait for the page's API reads and React state updates, not just its shell.
       await page.waitForTimeout(400);
-      const failed = await page.getByText('页面加载失败', { exact: true }).count();
+      const failed = await workspace.getByText(/^(页面加载失败|无权访问此页面)$/).count();
       visited.push({ route, failed: failed > 0 });
       if (route === 'overview' || failed) await page.screenshot({ path: testInfo.outputPath(`${route}.png`), fullPage: true });
       expect.soft(failed, `${route} must render its workspace`).toBe(0);

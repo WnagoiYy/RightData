@@ -1,12 +1,150 @@
 package server_test
 
 import (
+	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
+	"sync"
 	"testing"
+	"time"
 
 	"server/app"
 )
+
+func TestConcurrentAccessAuditIsDurableWhenCallReturns(t *testing.T) {
+	dir := runtimeTempDir(t)
+	a := openTestApp(t, dir)
+	const writes = 32
+	now := time.Now().UTC().Add(-time.Second)
+	actor := persistedUser(t, a, "audit-owner", "*")
+	ctx, cancel := context.WithCancel(userContext(t, actor))
+	cancel() // A disconnected caller must still be audited.
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range writes {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			target := fmt.Sprintf("/audit/中文/%d", i)
+			a.Audit(ctx, actor.ID, "access", "GET", target, "ok", time.Duration(i)*time.Millisecond)
+			var count int
+			err := a.DB.QueryRow(`SELECT count(*) FROM rdlog.main.audit WHERE category='access' AND action='GET'
+				AND target=? AND actor_id=? AND actor_name=? AND outcome='ok' AND duration_ms=? AND created_at>=?`,
+				target, actor.ID, actor.Username, i, now).Scan(&count)
+			if err != nil || count != 1 {
+				t.Errorf("write %d visible %d times after return: %v", i, count, err)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if err := a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openTestApp(t, dir)
+	var total, distinct int
+	if err := reopened.DB.QueryRow(`SELECT count(*),count(DISTINCT target) FROM rdlog.main.audit WHERE actor_id=?`, actor.ID).Scan(&total, &distinct); err != nil || total != writes || distinct != writes {
+		t.Fatalf("after restart: total=%d distinct=%d err=%v", total, distinct, err)
+	}
+}
+
+func TestConcurrentAuditRejectsOnlyConflictingEvents(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	actor := persistedUser(t, a, "audit-conflict", "*")
+	ctx := userContext(t, actor)
+	// A unique target forces an otherwise valid multi-row insert to fail.
+	if _, err := a.DB.Exec("CREATE UNIQUE INDEX audit_unique_target ON rdlog.main.audit(target)"); err != nil {
+		t.Fatal(err)
+	}
+	a.Audit(ctx, actor.ID, "access", "GET", "/duplicate", "ok", 0)
+	// Keep the first writer in the pool queue while the others arrive.
+	held := make([]*sql.Conn, a.DB.Stats().MaxOpenConnections)
+	for i := range held {
+		conn, err := a.DB.Conn(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		held[i] = conn
+		defer conn.Close()
+	}
+	var wg sync.WaitGroup
+	run := func(target string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			a.Audit(ctx, actor.ID, "access", "GET", target, "ok", 0)
+		}()
+	}
+	before := a.DB.Stats().WaitCount
+	run("/first")
+	for deadline := time.Now().Add(time.Second); a.DB.Stats().WaitCount == before; {
+		if time.Now().After(deadline) {
+			t.Fatal("first audit did not wait for the pool")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	const good = 16
+	for i := range good {
+		if i%4 == 0 {
+			run("/duplicate")
+		}
+		run(fmt.Sprintf("/audit/%d", i))
+	}
+	time.Sleep(20 * time.Millisecond)
+	for _, conn := range held {
+		conn.Close()
+	}
+	wg.Wait()
+	var total, accepted, duplicates int
+	err := a.DB.QueryRow(`SELECT count(*),countif(target LIKE '/audit/%'),countif(target='/duplicate')
+		FROM rdlog.main.audit WHERE actor_id=?`, actor.ID).Scan(&total, &accepted, &duplicates)
+	if err != nil || total != good+2 || accepted != good || duplicates != 1 {
+		t.Fatalf("total=%d accepted=%d duplicates=%d err=%v", total, accepted, duplicates, err)
+	}
+}
+
+func TestPairedQueryAuditsIsolateFailures(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareImportDataset(t, a, "log-pair")
+	actor := persistedUser(t, a, "paired-writer", "*")
+	ctx := userContext(t, actor)
+	db, err := a.DatasetDB(ctx, "log-pair")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.Exec("CREATE TABLE more AS SELECT * FROM imports"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = a.DB.Exec(`CREATE UNIQUE INDEX unique_audit_target ON rdlog.main.audit(target);
+		CREATE UNIQUE INDEX unique_query_kind ON rdlog.main.query_logs(query_kind)`); err != nil {
+		t.Fatal(err)
+	}
+	// The second call collides only on the event. The third collides only on
+	// the query. In each case the other log must survive the rollback.
+	for _, tc := range []struct {
+		table, kind     string
+		events, queries int
+	}{
+		{"imports", "first", 1, 1},
+		{"imports", "second", 1, 2},
+		{"more", "first", 2, 2},
+	} {
+		result, err := a.Query(app.WithQueryKind(ctx, tc.kind), app.QueryRequest{DatasetID: "log-pair", Table: tc.table, Limit: 5})
+		if err != nil || result.Total != 2 {
+			t.Fatalf("%s result: %v %d", tc.table, err, result.Total)
+		}
+		var events, queries int
+		err = a.DB.QueryRow(`SELECT
+			(SELECT count(*) FROM rdlog.main.audit WHERE actor_id=? AND category='data' AND action='query' AND outcome='success'),
+			(SELECT count(*) FROM rdlog.main.query_logs WHERE actor_id=? AND dataset_id='log-pair' AND outcome='success')`,
+			actor.ID, actor.ID).Scan(&events, &queries)
+		if err != nil || events != tc.events || queries != tc.queries {
+			t.Fatalf("after %+v: events=%d queries=%d err=%v", tc, events, queries, err)
+		}
+	}
+}
 
 func TestSystemStorePoolUsesEncryptedCatalogs(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))

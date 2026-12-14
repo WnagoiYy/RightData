@@ -1,3 +1,4 @@
+import { useDataCatalog } from './use-data-catalog'
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { FilterField } from '../../components/FilterField';
 import {
@@ -55,7 +56,7 @@ import type {
   DataField,
   DataFilter,
   DataJob,
-  DatasetSummary,
+  ExportJobReceipt,
   FieldDefinition,
   FilterOperator,
   MutationResult,
@@ -155,11 +156,6 @@ function queryColumnWidth(field: DataField, rows: Record<string, unknown>[]) {
 
 export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps) {
   const { message, notification } = App.useApp()
-  const [datasets, setDatasets] = useState<DatasetSummary[]>([])
-  const [tables, setTables] = useState<string[]>([])
-  const [fields, setFields] = useState<DataField[]>([])
-  const [datasetId, setDatasetId] = useState('')
-  const [tableName, setTableName] = useState('')
   const [queryMode, setQueryMode] = useState<QueryMode>('structured')
   const [selectedFields, setSelectedFields] = useState<string[]>([])
   const [filterLogic, setFilterLogic] = useState<'and' | 'or'>('and')
@@ -171,7 +167,6 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(50)
   const [loading, setLoading] = useState(false)
-  const [metaLoading, setMetaLoading] = useState(false)
   const [recordOpen, setRecordOpen] = useState(false)
   const [editingRow, setEditingRow] = useState<Record<string, unknown> | null>(null)
   const [recordSaving, setRecordSaving] = useState(false)
@@ -189,6 +184,8 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const [schemaForm] = Form.useForm<{ name: string; dataType: string; nullable: boolean; default?: string }>()
 
   const canRead = hasPermission(permissions, 'data.read')
+  const { datasets, datasetId, setDatasetId, tables, tableName, setTableName, fields, metaLoading, refreshSchema, refreshTables } =
+    useDataCatalog(api, canRead)
   const canWrite = hasPermission(permissions, 'data.write')
   const canSchema = hasPermission(permissions, 'schema.manage')
   const canSQL = hasPermission(permissions, 'sql.execute')
@@ -220,80 +217,25 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     ? `/api/v1/datasets/${encodePath(datasetId)}/tables/${encodePath(tableName)}`
     : ''
 
-  const loadDatasets = useCallback(async (signal?: AbortSignal) => {
-    if (!canRead) return
-    setMetaLoading(true)
-    try {
-      const response = await api.request<{ datasets: DatasetSummary[] }>('/api/v1/datasets', { signal })
-      setDatasets(response.datasets ?? [])
-      setDatasetId((current) => current || response.datasets?.[0]?.id || '')
-    } catch (error) {
-      if (!signal?.aborted) message.error(errorMessage(error))
-    } finally {
-      if (!signal?.aborted) setMetaLoading(false)
-    }
-  }, [api, canRead, message])
-
-  const loadTables = useCallback(async (targetDataset: string, signal?: AbortSignal) => {
-    if (!targetDataset) return
-    setMetaLoading(true)
-    try {
-      const response = await api.request<{ tables: string[] }>(`/api/v1/datasets/${encodePath(targetDataset)}/tables`, { signal })
-      setTables(response.tables ?? [])
-      setTableName((current) => response.tables?.includes(current) ? current : response.tables?.[0] || '')
-    } catch (error) {
-      if (!signal?.aborted) message.error(errorMessage(error))
-    } finally {
-      if (!signal?.aborted) setMetaLoading(false)
-    }
-  }, [api, message])
-
-  const loadSchema = useCallback(async (targetDataset: string, targetTable: string, signal?: AbortSignal) => {
-    if (!targetDataset || !targetTable) return
-    setMetaLoading(true)
-    try {
-      const response = await api.request<{ fields: DataField[] }>(
-        `/api/v1/datasets/${encodePath(targetDataset)}/tables/${encodePath(targetTable)}/schema`,
-        { signal },
-      )
-      setFields(response.fields ?? [])
-      setSelectedFields((current) => current.filter((name) => response.fields.some((field) => field.name === name)))
-      setOrderField((current) => response.fields.some((field) => field.name === current) ? current : '')
-      setSql((current) => current || `SELECT * FROM "${targetTable.replace(/"/g, '""')}" LIMIT 100`)
-    } catch (error) {
-      if (!signal?.aborted) message.error(errorMessage(error))
-    } finally {
-      if (!signal?.aborted) setMetaLoading(false)
-    }
-  }, [api, message])
+  const pendingQuery = useRef<AbortController | undefined>(undefined)
+  const activeTable = useRef(tableBasePath)
+  activeTable.current = tableBasePath
 
   useEffect(() => {
-    const controller = new AbortController()
-    void loadDatasets(controller.signal)
-    return () => controller.abort()
-  }, [loadDatasets])
-
-  useEffect(() => {
-    setTables([])
-    setTableName('')
-    setFields([])
-    setResult(null)
-    if (!datasetId) return
-    const controller = new AbortController()
-    void loadTables(datasetId, controller.signal)
-    return () => controller.abort()
-  }, [datasetId, loadTables])
-
-  useEffect(() => {
-    setFields([])
+    setLoading(false)
     setResult(null)
     setFilters([])
     setPage(1)
-    if (!datasetId || !tableName) return
-    const controller = new AbortController()
-    void loadSchema(datasetId, tableName, controller.signal)
-    return () => controller.abort()
-  }, [datasetId, loadSchema, tableName])
+    return () => pendingQuery.current?.abort()
+  }, [datasetId, tableName])
+
+  useEffect(() => {
+    if (!tableName || !fields.length) return
+    const names = new Set(fields.map(field => field.name))
+    setSelectedFields(current => current.filter(name => names.has(name)))
+    setOrderField(current => names.has(current) ? current : '')
+    setSql(current => current || `SELECT * FROM "${tableName.replace(/"/g, '""')}" LIMIT 100`)
+  }, [fields, tableName])
 
   const buildStructuredFilters = useCallback((): DataFilter[] => {
     const rules = filters.map((filter) => filterFromDraft(filter, fields)).filter((filter): filter is DataFilter => Boolean(filter))
@@ -301,46 +243,39 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     return [{ logic: filterLogic, rules }]
   }, [fields, filterLogic, filters])
 
-  const runStructuredQuery = useCallback(async (targetPage = page, targetPageSize = pageSize) => {
-    if (!tableBasePath) return
+  const requestRows = useCallback(async (path: string, body: unknown, targetPage: number, size?: number) => {
+    if (!tableBasePath || activeTable.current !== tableBasePath) return
+    pendingQuery.current?.abort()
+    const controller = new AbortController()
+    pendingQuery.current = controller
+    const { signal } = controller
     setLoading(true)
     try {
-      const response = await api.request<QueryResult>(`${tableBasePath}/query`, {
-        method: 'POST',
-        body: {
-          fields: selectedFields,
-          filters: buildStructuredFilters(),
-          orderBy: orderField ? [{ field: orderField, direction: orderDirection }] : [],
-          limit: targetPageSize,
-          offset: (targetPage - 1) * targetPageSize,
-        },
-      })
+      const response = await api.request<QueryResult>(path, { method: 'POST', body, signal })
+      if (signal.aborted || activeTable.current !== tableBasePath) return
       setResult(response)
       setPage(targetPage)
-      setPageSize(targetPageSize)
+      if (size !== undefined) setPageSize(size)
     } catch (error) {
-      message.error(errorMessage(error))
+      if (!signal.aborted) message.error(errorMessage(error))
     } finally {
-      setLoading(false)
+      if (!signal.aborted) setLoading(false)
     }
-  }, [api, buildStructuredFilters, message, orderDirection, orderField, page, pageSize, selectedFields, tableBasePath])
+  }, [api, message, tableBasePath])
+
+  const runStructuredQuery = useCallback((targetPage = page, targetPageSize = pageSize) =>
+    requestRows(`${tableBasePath}/query`, {
+      fields: selectedFields,
+      filters: buildStructuredFilters(),
+      orderBy: orderField ? [{ field: orderField, direction: orderDirection }] : [],
+      limit: targetPageSize,
+      offset: (targetPage - 1) * targetPageSize,
+    }, targetPage, targetPageSize),
+  [buildStructuredFilters, orderDirection, orderField, page, pageSize, requestRows, selectedFields, tableBasePath])
 
   const runSqlQuery = useCallback(async () => {
-    if (!datasetId || !sql.trim()) return
-    setLoading(true)
-    try {
-      const response = await api.request<QueryResult>(`/api/v1/datasets/${encodePath(datasetId)}/sql:query`, {
-        method: 'POST',
-        body: { sql },
-      })
-      setResult(response)
-      setPage(1)
-    } catch (error) {
-      message.error(errorMessage(error))
-    } finally {
-      setLoading(false)
-    }
-  }, [api, datasetId, message, sql])
+    if (datasetId && sql.trim()) await requestRows(`/api/v1/datasets/${encodePath(datasetId)}/sql:query`, { sql }, 1)
+  }, [datasetId, requestRows, sql])
 
   const runQuery = useCallback(() => queryMode === 'structured' ? runStructuredQuery(1, pageSize) : runSqlQuery(), [pageSize, queryMode, runSqlQuery, runStructuredQuery])
 
@@ -357,13 +292,14 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     exportSubmittingRef.current = true
     setExportSubmitting(true)
     try {
-      const created = await api.request<{ jobId: string; state: JobState }>('/api/v1/export-jobs', {
+      const created = await api.request<ExportJobReceipt>('/api/v1/export-jobs', {
         method: 'POST',
         body,
         idempotencyKey: operation.key,
       })
       const submitted = {
         id: created.jobId,
+        canWait: created.canWait,
         kind: 'export',
         datasetId,
         state: created.state,
@@ -452,11 +388,10 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       settleOperation(operation)
       message.success(successText)
       setSchemaAction(null)
-      if (body.action === 'drop_table') {
-        await loadTables(datasetId)
-      } else if (tableName) {
-        await loadSchema(datasetId, tableName)
-      }
+      if (body.action === 'drop_table') await refreshTables()
+      else if (body.action === 'create_table') await refreshTables(String(body.table))
+      else await refreshSchema()
+      return true
     } catch (error) {
       message.error(errorMessage(error))
     } finally {
@@ -495,16 +430,15 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       message.warning('字段名不能重复')
       return
     }
-    await mutateSchema({
+    const created = await mutateSchema({
       action: 'create_table',
       table: name,
       fields: draftFields.map(({ key: _key, ...field }) => ({ ...field, name: field.name.trim() })),
     }, '数据表已创建')
+    if (!created) return
     setCreateOpen(false)
     setCreateTableName('')
     setDraftFields([makeDraftField()])
-    await loadTables(datasetId)
-    setTableName(name)
   }
 
   const resultColumns = useMemo<ColumnsType<Record<string, unknown>>>(() => {
@@ -538,7 +472,11 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     return dataColumns
   }, [canWrite, fields, queryMode, result])
 
-  const resultRows = useMemo(() => result?.rows.map((row, index) => ({ ...row, __rightdataClientRowKey: `${page}-${index}` })) ?? [], [result, page])
+  const resultRowKey = useMemo(() => {
+    const keys = new WeakMap<Record<string, unknown>, string>()
+    result?.rows.forEach((row, index) => keys.set(row, `${page}-${index}`))
+    return (row: Record<string, unknown>) => keys.get(row)!
+  }, [result, page])
   const resultWidth = useMemo(() => resultColumns.reduce((total, column) => total + (Number(column.width) || 0), 0), [resultColumns])
 
   if (!canRead) {
@@ -596,10 +534,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       <aside className="rd-schema-rail">
         <div className="rd-rail-heading">
           <span><DatabaseOutlined /> 数据对象</span>
-          <Button type="text" size="small" aria-label="刷新元数据" icon={<ReloadOutlined />} onClick={() => {
-            if (datasetId) void loadTables(datasetId)
-            if (datasetId && tableName) void loadSchema(datasetId, tableName)
-          }} />
+          <Button type="text" size="small" aria-label="刷新元数据" icon={<ReloadOutlined />} onClick={() => void refreshTables()} />
         </div>
         <div className="rd-table-list">
           {tables.map((name) => <button key={name} type="button" className={name === tableName ? 'active' : ''} onClick={() => setTableName(name)}>
@@ -658,14 +593,14 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           <div className="rd-result-table">
             <Spin spinning={loading} className="rd-result-loading">
               {result ? <WorkspaceTable<Record<string, unknown>>
-                rowKey="__rightdataClientRowKey"
+                rowKey={resultRowKey}
                 size="small"
                 virtual
                 bordered
                 locale={{ emptyText: '暂无查询结果' }}
                 pagination={false}
                 columns={resultColumns}
-                dataSource={resultRows}
+                dataSource={result.rows}
                 scroll={{ x: resultWidth }}
               /> : <Empty className="rd-query-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description={tableName ? '尚未执行查询' : '请选择数据表'} />}
             </Spin>

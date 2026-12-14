@@ -125,41 +125,36 @@ export function dashboardNumericValue(value: unknown): number | undefined {
 
 export function aggregateDashboardRows(rows: Array<Record<string, unknown>>, field: string | undefined, aggregation: DashboardAggregation | undefined): number | undefined {
   if (aggregation === 'count') return rows.length
-  const values = rows.flatMap((row) => {
+  let count = 0, result = 0
+  for (const row of rows) {
     const value = dashboardNumericValue(row[field ?? ''])
-    return value === undefined ? [] : [value]
-  })
-  if (!values.length) return undefined
-  if (aggregation === 'sum') return values.reduce((sum, value) => sum + value, 0)
-  if (aggregation === 'avg') return values.reduce((sum, value) => sum + value, 0) / values.length
-  if (aggregation === 'min') return Math.min(...values)
-  if (aggregation === 'max') return Math.max(...values)
-  return values[0]
+    if (value === undefined) continue
+    if (aggregation === 'min') result = count ? Math.min(result, value) : value
+    else if (aggregation === 'max') result = count ? Math.max(result, value) : value
+    else if (aggregation === 'sum' || aggregation === 'avg') result += value
+    else return value
+    count++
+  }
+  if (!count) return undefined
+  return aggregation === 'avg' ? result / count : result
 }
 
 const collator = new Intl.Collator('zh-CN', { numeric: true, sensitivity: 'base' })
 
-function compare(left: unknown, right: unknown): number {
-  const leftNumber = dashboardNumericValue(left)
-  const rightNumber = dashboardNumericValue(right)
-  if (leftNumber !== undefined && rightNumber !== undefined) return leftNumber - rightNumber
-  return collator.compare(String(left ?? ''), String(right ?? ''))
-}
-
 export function dashboardWidgetRows(widget: DashboardWidget, result?: QueryResult, fallbackLimit?: number): Array<Record<string, unknown>> {
   if (!result) return []
-  const rows = [...result.rows]
-  if (widget.sortField) {
-    const direction = widget.sortDirection === 'desc' ? -1 : 1
-    rows.sort((left, right) => {
-      const leftValue = left[widget.sortField!], rightValue = right[widget.sortField!]
-      const leftNumber = dashboardNumericValue(leftValue), rightNumber = dashboardNumericValue(rightValue)
-      if (leftNumber !== undefined && rightNumber === undefined) return -1
-      if (leftNumber === undefined && rightNumber !== undefined) return 1
-      return compare(leftValue, rightValue) * direction
-    })
-  }
   const configuredLimit = widget.limit && widget.limit > 0 ? Math.floor(widget.limit) : fallbackLimit
+  const sortField = widget.sortField
+  if (!sortField) return result.rows.slice(0, configuredLimit || undefined)
+  const rows = [...result.rows]
+  const direction = widget.sortDirection === 'desc' ? -1 : 1
+  rows.sort((left, right) => {
+    const leftValue = left[sortField], rightValue = right[sortField]
+    const leftNumber = dashboardNumericValue(leftValue), rightNumber = dashboardNumericValue(rightValue)
+    if (leftNumber !== undefined) return rightNumber === undefined ? -1 : (leftNumber - rightNumber) * direction
+    if (rightNumber !== undefined) return 1
+    return collator.compare(String(leftValue ?? ''), String(rightValue ?? '')) * direction
+  })
   return configuredLimit ? rows.slice(0, configuredLimit) : rows
 }
 

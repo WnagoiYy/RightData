@@ -21,7 +21,39 @@ func (a *App) QueryControlledSQL(ctx context.Context, req ControlledSQLRequest) 
 	if err != nil {
 		return QueryResult{}, err
 	}
-	return a.Query(WithQueryKind(ctx, "controlled_sql"), query)
+	ctx = WithQueryKind(ctx, "controlled_sql")
+	if req.WorkflowOffset == nil {
+		return a.Query(ctx, query)
+	}
+	// Workflow pages are relative to the user's SQL window. Neither OFFSET
+	// nor LIMIT is a transport cursor. Keep the normal API page cap in force.
+	cursor := *req.WorkflowOffset
+	base, limit := query.Offset, query.Limit
+	if cursor < 0 || cursor > int(^uint(0)>>1)-base || query.hasSQLLimit && cursor > limit {
+		return QueryResult{}, Error(400, "invalid_offset", "流程查询分页偏移无效")
+	}
+	query.Offset = base + cursor
+	query.workflowPage = true
+	query.Limit = a.Config.MaxResultRows
+	if query.Limit <= 0 {
+		query.Limit = 1000
+	}
+	if query.hasSQLLimit {
+		query.Limit = min(query.Limit, max(1, limit-cursor))
+	}
+	result, err := a.Query(ctx, query)
+	if err != nil {
+		return QueryResult{}, err
+	}
+	result.Total = max(0, result.Total-int64(base))
+	if query.hasSQLLimit {
+		result.Total = min(result.Total, int64(limit))
+		if cursor == limit {
+			result.Rows = result.Rows[:0]
+		}
+	}
+	result.WorkflowOffset = &cursor
+	return result, nil
 }
 
 type sqlToken struct {
@@ -395,6 +427,7 @@ func ParseControlledSelect(statement string, params map[string]any, datasetID st
 			return QueryRequest{}, e
 		}
 		p.req.Limit = v
+		p.req.hasSQLLimit = true
 	}
 	if p.acceptKeyword("offset") {
 		v, e := p.nonNegativeInt()

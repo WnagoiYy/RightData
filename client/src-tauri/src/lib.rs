@@ -1,15 +1,21 @@
+mod agent;
 #[path = "../../platform/build_defaults.rs"]
 mod build_defaults;
 mod client_events;
 mod collector;
+pub(crate) mod workflow;
+mod dacp_rows;
+mod workflow_sql;
 mod commands;
 #[path = "../../platform/connection_address.rs"]
 mod connection_address;
 mod dacp;
+mod environment;
 mod error;
 #[path = "../../platform/launch_agent.rs"]
 mod launch_agent;
 mod models;
+mod mcp;
 mod network_service;
 mod screen;
 mod storage;
@@ -20,11 +26,14 @@ mod macos_update;
 
 use collector::*;
 use commands::*;
+use mcp::transfer::mcp_save_export;
+use mcp::{mcp_exports, mcp_pair, mcp_revoke, mcp_status};
 use dacp::{
     ai_settings_get, ai_settings_save, dacp_close, dacp_credential_save, dacp_open, dacp_resize,
-    dacp_set_visible, dacp_status, online_link_close, online_link_open, online_link_resize,
+    dacp_set_visible, dacp_status, embed_prewarm, online_link_reset, online_link_close, online_link_open, online_link_resize,
     online_link_set_visible, python_settings_get, python_settings_save,
 };
+use environment::{app_environment_list, app_environment_update};
 use error::TransportError;
 use screen::ScreenManager;
 use std::path::PathBuf;
@@ -118,6 +127,16 @@ fn app_data_root(app: &tauri::App) -> error::Result<PathBuf> {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let mut context = tauri::generate_context!();
+    #[cfg(all(desktop, not(debug_assertions)))]
+    if let Some(window) = context
+        .config_mut()
+        .app
+        .windows
+        .iter_mut()
+        .find(|window| window.label == "main")
+    {
+        window.maximized = true;
+    }
     #[cfg(debug_assertions)]
     if let Some(root) = std::env::var_os("RIGHTDATA_CLIENT_DATA_DIR")
         && let Some(window) = context.config_mut().app.windows.first_mut()
@@ -164,12 +183,16 @@ pub fn run() {
             }
             let state = AppState::new(root.clone())?;
             app.manage(state);
+            app.manage(mcp::Mcp::new(root.clone())?);
+            let handle=app.handle().clone();
+            tauri::async_runtime::spawn(async move { if let Err(e)=mcp::Mcp::restore(handle).await { eprintln!("MCP: {}",e.message); } });
             let event_queue = client_events::ClientEventQueue::open(root.clone())?;
             let event_queue_error = event_queue.initialization_error();
             app.manage(event_queue);
             app.manage(updater);
             app.manage(ScreenManager::new(root.join("screens")));
             app.manage(dacp::DacpManager::new(root.join("dacp")));
+            app.manage(agent::AgentRuns::default());
             app.manage(PreviewStore::default());
             install_tray(app)?;
             #[cfg(target_os = "macos")]
@@ -210,9 +233,13 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             transport_get_state,
+            mcp_status,
+            mcp_pair,
+            mcp_revoke,
+            mcp_exports,
+            mcp_save_export,
             transport_get_logs,
             transport_configure,
-            transport_rebind,
             transport_probe,
             network_service_get_state,
             network_service_set_enabled,
@@ -237,6 +264,10 @@ pub fn run() {
             screen_release,
             dacp_status,
             dacp_credential_save,
+            app_environment_list,
+            app_environment_update,
+            embed_prewarm,
+            online_link_reset,
             dacp_open,
             dacp_resize,
             dacp_set_visible,
@@ -245,6 +276,13 @@ pub fn run() {
             online_link_resize,
             online_link_set_visible,
             online_link_close,
+            agent::agent_threads,
+            agent::agent_messages,
+            agent::agent_extensions,
+            agent::agent_open_extensions,
+            agent::agent_send,
+            agent::agent_cancel,
+            agent::agent_tool_result,
             ai_settings_get,
             ai_settings_save,
             python_settings_get,
@@ -252,7 +290,9 @@ pub fn run() {
             collector_job_list,
             collector_job_save,
             collector_job_delete,
+            collector_job_transfer,
             collector_preview,
+            workflow_file_dialog,
             collector_runtime_list,
             collector_runtime_verify,
             collector_run_start,

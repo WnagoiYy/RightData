@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 export type ConfigApi = {
   request<T>(path: string, options?: {
     method?: string
+    query?: Record<string, string>
     body?: unknown
     idempotencyKey?: string
     signal?: AbortSignal
@@ -49,6 +50,7 @@ export type SharedConfig<TBody = Record<string, unknown>> = {
   publishRevision?: number
   publishedAt?: string | null
   previewVersion?: string
+  metricBatchSize?: number
 }
 
 export type ConfigListResponse = { items: SharedConfig[] }
@@ -268,6 +270,7 @@ export type ConfigWorkspaceProps = {
 }
 
 export type ResourceViewProps = {
+  agentRoute?: string
   api: ConfigApi
   resourceId: string
   permissions?: string[]

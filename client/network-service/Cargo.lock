@@ -2374,7 +2374,7 @@ dependencies = [
 
 [[package]]
 name = "rightdata-network-service"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2384,9 +2384,11 @@ dependencies = [
  "libc",
  "rand 0.8.8",
  "reqwest 0.12.28",
+ "rustls-native-certs",
  "serde",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "url",
  "uuid",
  "windows-service",

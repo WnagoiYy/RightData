@@ -70,4 +70,8 @@ test('报表参数标识逐字编辑保持焦点并迁移查询参数绑定', as
   await expect(keyInput).toBeFocused();
   await expect(page.getByLabel('默认值 地市筛选')).toHaveValue('贵阳');
   await expect(page.getByLabel('查询参数 地市筛选')).toHaveValue('region');
+  await expect(page.getByRole('button', { name: '添加排序', exact: true })).toBeHidden();
+  await page.getByRole('tab', { name: '排序与过滤', exact: true }).click();
+  await expect(page.getByRole('button', { name: '添加排序', exact: true })).toBeVisible();
+  await expect(page.getByText('降序', { exact: true })).toBeVisible();
 });

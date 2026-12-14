@@ -302,7 +302,7 @@ try {
   let restarted = await reconnectAfterRestart(initialSession.pid, initialSession.servicePid, deviceId);
   cdp = restarted.cdp;
   invoke = restarted.invoke;
-  await until(() => cdp.evaluate(`document.body?.innerText?.includes('我的报表与看板')`), 30_000);
+  await until(() => cdp.evaluate(`document.body?.innerText?.includes('最近七天访问用户数')`), 30_000);
   const rememberedState = await invoke('transport_get_state');
   assert.equal(rememberedState.session.authenticated, true);
   assert.equal(rememberedState.session.remember, true);

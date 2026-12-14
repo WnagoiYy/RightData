@@ -10,6 +10,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -177,7 +178,7 @@ pub async fn transport_configure(
             server_url: request.server_url.clone(),
             discovery_url: request.discovery_url.clone(),
             bound_instance_id: previous_instance,
-            allow_public_relay: request.allow_public_relay,
+            allow_public_relay: false,
             enabled: status.enabled,
         })
         .await?;
@@ -203,15 +204,6 @@ pub async fn transport_configure(
     }
     screens.clear();
     Ok(result)
-}
-
-#[tauri::command]
-pub async fn transport_rebind(
-    window: Webview,
-    state: tauri::State<'_, AppState>,
-) -> Result<TransportStateView> {
-    require_main_window(&window)?;
-    state.rebind_current_instance().await
 }
 
 #[tauri::command]
@@ -360,29 +352,20 @@ pub async fn client_update_install(
 }
 
 pub async fn deliver_client_events(app: &AppHandle) {
-    let queue = app.state::<ClientEventQueue>();
+    // Persist immediately, deliver only on a scheduled wake. A new export
+    // must never wake a sleeping worker to send an individual event.
     loop {
-        let delay = match flush_pending_client_events(app).await {
-            Ok(Some(delay)) => delay,
-            Ok(None) => {
-                queue.delivery_changed.notified().await;
-                continue;
-            }
-            Err(_) => std::time::Duration::from_secs(30),
-        };
-        tokio::select! {
-            _ = queue.delivery_changed.notified() => {},
-            _ = tokio::time::sleep(delay) => {},
-        }
+        tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+        let _ = flush_pending_client_events(app).await;
     }
 }
 
-async fn flush_pending_client_events(app: &AppHandle) -> Result<Option<std::time::Duration>> {
+async fn flush_pending_client_events(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
     let queue = app.state::<ClientEventQueue>();
     let (binding, _) = match state.client_event_context().await {
         Ok(context) => context,
-        Err(error) if error.status == Some(401) => return Ok(None),
+        Err(error) if error.status == Some(401) => return Ok(()),
         Err(error) => return Err(error),
     };
     let now_ms = crate::client_events::unix_time_ms();
@@ -434,10 +417,7 @@ async fn flush_pending_client_events(app: &AppHandle) -> Result<Option<std::time
             }
         }
     }
-    Ok(queue.next_delivery_ms(&binding)?.map(|next| {
-        // Preserve the batch cadence while draining a backlog or retrying offline.
-        std::time::Duration::from_millis(next.saturating_sub(crate::client_events::unix_time_ms()).max(30_000))
-    }))
+    Ok(())
 }
 
 #[tauri::command]
@@ -460,7 +440,6 @@ pub async fn auth_login(
 ) -> Result<AuthResult> {
     require_main_window(&window)?;
     let result = state.login(request).await?;
-    app.state::<ClientEventQueue>().delivery_changed.notify_one();
     clear_preview_windows(&app, &previews);
     screens.clear();
     Ok(result)
@@ -470,12 +449,9 @@ pub async fn auth_login(
 pub async fn auth_restore(
     window: Webview,
     state: tauri::State<'_, AppState>,
-    queue: tauri::State<'_, ClientEventQueue>,
 ) -> Result<AuthResult> {
     require_main_window(&window)?;
-    let result = state.restore().await?;
-    queue.delivery_changed.notify_one();
-    Ok(result)
+    state.restore().await
 }
 
 #[tauri::command]
@@ -489,7 +465,6 @@ pub async fn auth_logout(
     require_main_window(&window)?;
     crate::dacp::close_windows(&app);
     let result = state.logout().await?;
-    app.state::<ClientEventQueue>().delivery_changed.notify_one();
     screens.clear();
     previews.clear();
     for (label, preview) in app.webview_windows() {
@@ -521,6 +496,39 @@ pub async fn api_request(
     result
 }
 
+// The WebView sends a little-endian u32, that many bytes of UTF-8 JSON
+// metadata, then the file. The postMessage fallback delivers a byte array.
+// Older callers and source-path commands keep their original JSON contract.
+fn file_input<T: serde::de::DeserializeOwned>(
+    body: &tauri::ipc::InvokeBody,
+) -> Result<(T, Option<Cow<'_, [u8]>>)> {
+    use tauri::ipc::InvokeBody;
+    let invalid = || TransportError::validation("invalid_file_payload", "文件传输数据无效");
+    let frame: Cow<'_, [u8]> = match body {
+        InvokeBody::Raw(bytes) => Cow::Borrowed(bytes),
+        InvokeBody::Json(value) if value.is_array() => {
+            Cow::Owned(Vec::<u8>::deserialize(value).map_err(|_| invalid())?)
+        }
+        InvokeBody::Json(value) => {
+            let input = T::deserialize(value.get("request").ok_or_else(invalid)?)
+                .map_err(|_| invalid())?;
+            return Ok((input, None));
+        }
+    };
+    let (prefix, rest) = frame.split_first_chunk::<4>().ok_or_else(invalid)?;
+    let len = u32::from_le_bytes(*prefix) as usize;
+    let metadata = rest.get(..len).ok_or_else(invalid)?;
+    let input = serde_json::from_slice(metadata).map_err(|_| invalid())?;
+    let file = match frame {
+        Cow::Borrowed(bytes) => Cow::Borrowed(&bytes[4 + len..]),
+        Cow::Owned(mut bytes) => {
+            bytes.drain(..4 + len);
+            Cow::Owned(bytes)
+        }
+    };
+    Ok((input, Some(file)))
+}
+
 #[tauri::command]
 pub async fn api_upload(
     window: Webview,
@@ -528,9 +536,10 @@ pub async fn api_upload(
     state: tauri::State<'_, AppState>,
     previews: tauri::State<'_, PreviewStore>,
     screens: tauri::State<'_, ScreenManager>,
-    request: UploadInput,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<ApiResponse> {
     require_trusted_window(&window)?;
+    let (mut request, raw) = file_input::<UploadInput>(request.body())?;
     if request.file_path.is_some() && window.label() != "main" {
         return Err(TransportError::new(
             ErrorKind::Auth,
@@ -538,17 +547,18 @@ pub async fn api_upload(
             "预览窗口不能读取本地文件路径",
         ));
     }
-    let source_count =
-        usize::from(request.file_path.is_some()) + usize::from(request.bytes.is_some());
+    let source_count = usize::from(request.file_path.is_some())
+        + usize::from(request.bytes.is_some())
+        + usize::from(raw.is_some());
     if source_count != 1 {
         return Err(TransportError::validation(
             "invalid_upload_source",
             "上传必须且只能提供文件路径或文件字节",
         ));
     }
-    if request
-        .bytes
-        .as_ref()
+    if raw
+        .as_deref()
+        .or(request.bytes.as_deref())
         .is_some_and(|bytes| bytes.len() > MAX_MEMORY_UPLOAD)
     {
         return Err(TransportError::validation(
@@ -575,7 +585,10 @@ pub async fn api_upload(
             ));
         }
     };
-    let form = upload_form(&request).await?;
+    if let Some(bytes) = raw {
+        request.bytes = Some(bytes.into_owned());
+    }
+    let form = upload_form(&mut request).await?;
     let client = state.client().await?;
     let mut builder = client
         .request(method, url)
@@ -775,9 +788,10 @@ pub async fn api_download_read(
 pub async fn desktop_save_file(
     window: Webview,
     app: AppHandle,
-    request: SaveFileInput,
+    request: tauri::ipc::Request<'_>,
 ) -> Result<SaveFileResult> {
     require_trusted_window(&window)?;
+    let (request, raw) = file_input::<SaveFileInput>(request.body())?;
     if request.source_path.is_some() && window.label() != "main" {
         return Err(TransportError::new(
             ErrorKind::Auth,
@@ -785,19 +799,17 @@ pub async fn desktop_save_file(
             "预览窗口不能读取本地文件路径",
         ));
     }
-    let source_count =
-        usize::from(request.bytes.is_some()) + usize::from(request.source_path.is_some());
+    let source_count = usize::from(request.bytes.is_some())
+        + usize::from(request.source_path.is_some())
+        + usize::from(raw.is_some());
     if source_count != 1 {
         return Err(TransportError::validation(
             "invalid_save_source",
             "保存必须且只能提供文件字节或源文件路径",
         ));
     }
-    if request
-        .bytes
-        .as_ref()
-        .is_some_and(|bytes| bytes.len() > MAX_MEMORY_SAVE)
-    {
+    let file_bytes = raw.as_deref().or(request.bytes.as_deref());
+    if file_bytes.is_some_and(|bytes| bytes.len() > MAX_MEMORY_SAVE) {
         return Err(TransportError::validation(
             "file_too_large",
             "内存保存最多支持 256 MB",
@@ -812,8 +824,14 @@ pub async fn desktop_save_file(
     };
     let temporary = temporary_path(&destination);
     let result = async {
-        let size = if let Some(bytes) = request.bytes.as_ref() {
-            tokio::fs::write(&temporary, bytes)
+        let size = if let Some(bytes) = file_bytes {
+            let mut file = tokio::fs::File::create(&temporary)
+                .await
+                .map_err(|_| TransportError::storage("无法创建目标文件"))?;
+            file.write_all(bytes)
+                .await
+                .map_err(|_| TransportError::storage("无法写入目标文件"))?;
+            file.flush()
                 .await
                 .map_err(|_| TransportError::storage("无法写入目标文件"))?;
             bytes.len() as u64
@@ -904,6 +922,14 @@ pub async fn preview_open(
     let title = request.title.as_deref().unwrap_or("预览");
     let mut preview_builder =
         WebviewWindowBuilder::new(&app, &label, WebviewUrl::App(route.into()));
+    #[cfg(windows)]
+    if let Some(main) = app.config().app.windows.iter().find(|config| config.label == "main") {
+        // WebView2 requires windows sharing a profile to use the same environment options.
+        preview_builder = preview_builder.browser_extensions_enabled(main.browser_extensions_enabled);
+        if let Some(directory) = &main.data_directory {
+            preview_builder = preview_builder.data_directory(directory.clone());
+        }
+    }
     if let Some(args) = crate::debug_browser_args() {
         preview_builder = preview_builder.additional_browser_args(&args);
     }
@@ -912,8 +938,13 @@ pub async fn preview_open(
         .inner_size(1280.0, 800.0)
         .min_inner_size(720.0, 480.0)
         .build()
-        .map_err(|_| {
-            TransportError::new(ErrorKind::Storage, "preview_failed", "无法创建预览窗口")
+        .map_err(|error| {
+            previews.remove(&label);
+            TransportError::new(
+                ErrorKind::Storage,
+                "preview_failed",
+                format!("无法创建预览窗口：{error}"),
+            )
         })?;
     let app_on_close = app.clone();
     let label_on_close = label.clone();
@@ -975,7 +1006,7 @@ pub fn screen_release(
     screens.release(window.label(), &request.base_url)
 }
 
-async fn upload_form(request: &UploadInput) -> Result<reqwest::multipart::Form> {
+async fn upload_form(request: &mut UploadInput) -> Result<reqwest::multipart::Form> {
     let field_name = request.field_name.as_deref().unwrap_or("file");
     validate_short_value(field_name, "上传字段名")?;
     let mut part = if let Some(path) = request.file_path.as_deref() {
@@ -984,7 +1015,7 @@ async fn upload_form(request: &UploadInput) -> Result<reqwest::multipart::Form> 
             .await
             .map_err(|_| TransportError::validation("file_unreadable", "无法读取上传文件"))?
     } else {
-        reqwest::multipart::Part::bytes(request.bytes.clone().unwrap_or_default())
+        reqwest::multipart::Part::bytes(request.bytes.take().unwrap_or_default())
     };
     if let Some(name) = request.file_name.as_deref() {
         part = part.file_name(safe_file_name(name)?);
@@ -1078,7 +1109,7 @@ async fn download_response(
     })
 }
 
-async fn read_download_response(response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
+pub(crate) async fn read_download_response(response: reqwest::Response, limit: u64) -> Result<Vec<u8>> {
     let status = response.status().as_u16();
     let request_id = response
         .headers()
@@ -1290,6 +1321,38 @@ mod integration_tests {
     use std::env;
 
     #[test]
+    fn binary_files_preserve_metadata_and_exact_boundaries() {
+        use tauri::ipc::InvokeBody;
+        let header = r#"{"suggestedName":"汇总 😀.xlsx"}"#.as_bytes();
+        let mut frame = (header.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(header);
+        let empty = InvokeBody::Raw(frame.clone());
+        let (meta, payload) = file_input::<SaveFileInput>(&empty).unwrap();
+        assert_eq!(meta.suggested_name, "汇总 😀.xlsx");
+        assert_eq!(payload.unwrap().len(), 0);
+        frame.extend_from_slice(&[0, 17, 255, 0, 86]);
+        for body in [InvokeBody::Raw(frame.clone()), InvokeBody::Json(serde_json::json!(frame))] {
+            let (_, file) = file_input::<SaveFileInput>(&body).unwrap();
+            let bytes = file.unwrap();
+            assert_eq!(bytes.as_ref(), &[0, 17, 255, 0, 86]);
+            if matches!(body, InvokeBody::Raw(_)) {
+                assert!(matches!(bytes, Cow::Borrowed(_)));
+            }
+        }
+        for bad in [vec![], vec![1, 0, 0], vec![255; 4], vec![2, 0, 0, 0, 0, 0]] {
+            let error = file_input::<SaveFileInput>(&InvokeBody::Raw(bad)).unwrap_err();
+            assert_eq!(error.code, "invalid_file_payload");
+        }
+        let legacy = InvokeBody::Json(serde_json::json!({
+            "request":{"path":"/api/v1/uploads","bytes":[0,255],"fields":{"purpose":"import"}}
+        }));
+        let (upload, payload) = file_input::<UploadInput>(&legacy).unwrap();
+        assert!(payload.is_none());
+        assert_eq!(upload.fields["purpose"], "import");
+        assert_eq!(upload.bytes.unwrap(), vec![0, 255]);
+    }
+
+    #[test]
     fn legacy_service_logs_only_show_incoming_forwards() {
         let mut entry = serde_json::json!({
             "id": "tunnel-1",
@@ -1337,7 +1400,6 @@ mod integration_tests {
             .configure(ConfigureInput {
                 server_url,
                 discovery_url: None,
-                allow_public_relay: false,
                 rebind_instance: false,
             })
             .await
@@ -1368,7 +1430,7 @@ mod integration_tests {
             .unwrap();
         assert_eq!(me.status, 200);
 
-        let upload_request = UploadInput {
+        let mut upload_request = UploadInput {
             method: Some("POST".into()),
             path: "/api/v1/files".into(),
             file_path: None,
@@ -1392,7 +1454,7 @@ mod integration_tests {
             .unwrap()
             .post(upload_url)
             .bearer_auth(&token)
-            .multipart(upload_form(&upload_request).await.unwrap())
+            .multipart(upload_form(&mut upload_request).await.unwrap())
             .send()
             .await
             .unwrap();

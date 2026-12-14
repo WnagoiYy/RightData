@@ -47,6 +47,21 @@ test('新增一级目录和二级资源菜单，表单保持同行并阻止循�
   await expect(options).not.toContainText('销售明细');
 });
 
+test('切换页面时隐藏菜单编辑框，返回后保留未保存的草稿', async ({ page }) => {
+  const control = await installNativeMock(page);
+  await page.goto('/#menus');
+  await page.getByRole('button', { name: '新增一级菜单', exact: true }).click();
+  const modal = page.getByRole('dialog');
+  const name = modal.getByLabel('菜单名称', { exact: true });
+  await name.fill('未提交的目录');
+  await page.goto('/#users');
+  await expect(modal).toHaveCount(0);
+  await page.goto('/#menus');
+  await expect(name).toHaveValue('未提交的目录');
+  await modal.getByRole('button', { name: '取消', exact: true }).click();
+  expect([...control.configs.values()].some(item => item.name === '未提交的目录')).toBe(false);
+});
+
 test('动态多级目录按顺序显示并自动展开当前资源祖先', async ({ page }) => {
   const control = await installNativeMock(page);
   const base = control.configs.get('daily-menu');
@@ -114,7 +129,7 @@ test('动态菜单与系统菜单在同层统一排序并保留父子关系', as
     { id: 'group:home', name: '数据工作台', order: 100, system: true },
     { id: 'page:overview', name: '系统概览', parentId: 'group:home', order: 10, page: 'overview', system: true },
     { id: 'page:screens', name: '数据大屏', parentId: 'group:home', order: 20, page: 'screens', system: true },
-    { id: 'group:config', name: '配置管理', order: 300, system: true },
+    { id: 'group:config', name: '应用配置', order: 300, system: true },
     { id: 'page:menus', name: '菜单管理', parentId: 'group:config', order: 20, page: 'menus', system: true },
   ];
   const base = control.configs.get('daily-menu');
@@ -128,7 +143,7 @@ test('动态菜单与系统菜单在同层统一排序并保留父子关系', as
   expect(rootLabels).toEqual(expect.arrayContaining(['经营分析', '系统概览', '数据大屏']));
   expect(rootLabels.indexOf('经营分析')).toBeLessThan(rootLabels.indexOf('系统概览'));
   expect(rootLabels).not.toContain('数据工作台');
-  const group = page.locator('.side-menu .ant-menu-submenu').filter({ has: page.locator('.ant-menu-submenu-title').filter({ hasText: /^配置管理$/ }) });
+  const group = page.locator('.side-menu .ant-menu-submenu').filter({ has: page.locator('.ant-menu-submenu-title').filter({ hasText: /^应用配置$/ }) });
   const children = await group.locator('.ant-menu-item .ant-menu-title-content').allTextContents();
   expect(children).toEqual(['权益运营看板', '菜单管理']);
   await page.getByRole('menuitem', { name: /经营分析$/ }).click();

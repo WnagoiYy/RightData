@@ -111,7 +111,7 @@ Access Token 有效期 15 分钟；默认记住登录的恢复凭据为 30 天�
 
 菜单可通过 `roleIds` 限制允许访问的角色，并继续校验菜单权限及上级菜单。菜单列表、资源直达和资源取数都由服务端验证访问条件；隐藏客户端入口不能代替授权检查。查询定义运行时仍校验调用者的读取能力并执行定义内业务条件，定义保存不会授予 SQL 工作台权限。
 
-内置页面和分组也保存为 `kind=menu` 的共享配置，稳定 ID 分别为 `page:<route key>` 与 `group:<group key>`。系统菜单允许修改名称、排序、启用状态、角色限制及页面所属系统分组；类型、页面 key、所需权限和资源绑定不可改，内置项不可删除。`GET /api/v1/menus` 的 `systemItems` 返回当前用户可见的系统导航，`items` 继续返回动态资源菜单。`page:overview` 参与授权；`page:screen-resources` 保留路由 key，名称为“大屏配置”，位于配置管理分组。完整契约见 [新实例、用户资料、系统菜单与默认大屏](docs/bootstrap-and-access.md)。
+内置页面和分组也保存为 `kind=menu` 的共享配置，稳定 ID 分别为 `page:<route key>` 与 `group:<group key>`。系统菜单允许修改名称、排序、启用状态、角色限制及页面所属系统分组；类型、页面 key、所需权限和资源绑定不可改，内置项不可删除。`GET /api/v1/menus` 的 `systemItems` 返回当前用户可见的系统导航，`items` 继续返回动态资源菜单。`page:overview` 参与授权；`page:screen-resources` 保留路由 key，名称为“大屏配置”，位于应用配置分组。完整契约见 [新实例、用户资料、系统菜单与默认大屏](docs/bootstrap-and-access.md)。
 
 受控 SQL 在词法解析阶段限制为 64 KiB、4096 个词法单元和 32 层括号嵌套，超限会在进入 DuckDB 前拒绝。语句过长返回 `413/sql_too_large`，词法单元或嵌套超限返回 `400/sql_too_complex`。
 

@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Dropdown, Empty, Input, Select, Tabs } from 'antd'
 import { ArrowLeftOutlined, DownOutlined, ReloadOutlined, SearchOutlined, SettingOutlined, SwapOutlined, CalendarOutlined } from '@ant-design/icons'
 import type { ConfigApi, ReportField } from './types'
@@ -28,7 +28,7 @@ export function DashboardWorksheet({ api, widget, document, execute, onChange, o
   const shelves = dashboardShelves(widget)
   const plans = dashboardShelfPlans(shelves)
   const ready = Boolean(widget.source?.table && plans.length && plans.every(plan => plan.axis && (plan.metric.aggregation === 'count' || plan.metric.field)))
-  const queryKey = dashboardPreviewQueryKey({ ...document, widgets: [widget] })
+  const queryKey = useMemo(() => dashboardPreviewQueryKey({ ...document, widgets: [widget] }), [document, widget])
   useEffect(() => {
     let active = true
     setResult(undefined)

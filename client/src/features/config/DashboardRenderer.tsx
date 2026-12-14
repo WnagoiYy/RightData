@@ -4,7 +4,8 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import { Empty, Skeleton, Statistic, Tag, Typography } from 'antd'
 import { formatError } from './core'
 import { aggregateDashboardRows, dashboardNumericValue, dashboardResultIsPartial, dashboardWidgetRows, mapDashboardWidgetParams, resolveDashboardLayouts } from './dashboard-model'
-import { ImageExportButtons, ResourceViewActions, captureElement, parameterDefaults, ResourceParameterBar, ResultTable, type RendererProps } from './resource-ui'
+import { ImageExportButtons, ResourceViewActions, captureElement } from './ResourcePresentation'
+import { parameterDefaults, ResourceParameterBar, ResultTable, type RendererProps } from './resource-ui'
 import type { DashboardBody, DashboardViewport, DashboardWidget, QueryResult } from './types'
 
 function formatWidgetValue(value: number | undefined, widget: DashboardWidget): string {
@@ -100,7 +101,8 @@ function ProgressWidget({ widget, result }: { widget: DashboardWidget; result?: 
 }
 
 export function LegacyDashboardWidgetView({ widget, result, loading, style }: { widget: DashboardWidget; result?: QueryResult; loading: boolean; style: CSSProperties }) {
-  const tableResult = result ? { ...result, rows: dashboardWidgetRows(widget, result) } : undefined
+  const tableResult = widget.type === 'table' && result ? { ...result, rows: dashboardWidgetRows(widget, result) } : undefined
+  const metric = widget.type === 'metric' && !loading ? widgetValue(widget, result) : undefined
   const partial = dashboardResultIsPartial(result) ? `当前组件仅基于已返回的 ${result!.rows.length} 条记录，查询总数 ${result!.total} 条` : undefined
   const numericField = widget.valueField || result?.fields[0]?.name
   const unsafeNumeric = widget.type !== 'table' && widget.type !== 'text' && widget.aggregation !== 'count' && !!result?.rows.some((row) => {
@@ -110,7 +112,7 @@ export function LegacyDashboardWidgetView({ widget, result, loading, style }: { 
   const aggregationLabel = widget.aggregation && widget.aggregation !== 'none' ? widget.aggregation.toUpperCase() : undefined
   return <section className={`rd-config-widget${widget.gridSpan === 2 ? ' rd-config-widget-span-2' : ''}`} data-widget-id={widget.id} style={style}>
     <header><strong>{widget.title || '未命名组件'}</strong>{aggregationLabel ? <Tag bordered={false}>{aggregationLabel}</Tag> : widget.definitionId ? <Tag bordered={false}>查询</Tag> : null}</header>
-    <div className="rd-config-widget-body">{partial ? <div className="rd-config-widget-warning" role="status">{partial}</div> : null}{unsafeNumeric ? <div className="rd-config-widget-warning" role="status">部分数值超出浏览器安全精度，未参与计算</div> : null}{loading ? <Skeleton active paragraph={{ rows: 3 }} title={false} /> : widget.type === 'text' ? <Typography.Paragraph style={{ color: widget.color, fontSize: widget.fontSize }}>{widget.text || '文本组件'}</Typography.Paragraph> : widget.type === 'metric' ? <Statistic value={widgetValue(widget, result) ?? 0} valueStyle={{ color: widget.color, fontSize: widget.fontSize }} formatter={() => formatWidgetValue(widgetValue(widget, result), widget)} /> : widget.type === 'bar' ? <BarWidget widget={widget} result={result} /> : widget.type === 'line' ? <LineWidget widget={widget} result={result} /> : widget.type === 'pie' ? <PieWidget widget={widget} result={result} /> : widget.type === 'gauge' ? <GaugeWidget widget={widget} result={result} /> : widget.type === 'progress' ? <ProgressWidget widget={widget} result={result} /> : <ResultTable result={tableResult} />}</div>
+    <div className="rd-config-widget-body">{partial ? <div className="rd-config-widget-warning" role="status">{partial}</div> : null}{unsafeNumeric ? <div className="rd-config-widget-warning" role="status">部分数值超出浏览器安全精度，未参与计算</div> : null}{loading ? <Skeleton active paragraph={{ rows: 3 }} title={false} /> : widget.type === 'text' ? <Typography.Paragraph style={{ color: widget.color, fontSize: widget.fontSize }}>{widget.text || '文本组件'}</Typography.Paragraph> : widget.type === 'metric' ? <Statistic value={metric ?? 0} valueStyle={{ color: widget.color, fontSize: widget.fontSize }} formatter={() => formatWidgetValue(metric, widget)} /> : widget.type === 'bar' ? <BarWidget widget={widget} result={result} /> : widget.type === 'line' ? <LineWidget widget={widget} result={result} /> : widget.type === 'pie' ? <PieWidget widget={widget} result={result} /> : widget.type === 'gauge' ? <GaugeWidget widget={widget} result={result} /> : widget.type === 'progress' ? <ProgressWidget widget={widget} result={result} /> : <ResultTable result={tableResult} />}</div>
   </section>
 }
 
@@ -156,6 +158,12 @@ export function DashboardRenderer({ resource, body, params, onParamsChange, exec
     const timer = window.setInterval(() => { if (!document.hidden) void query() }, Math.max(1, body.refreshSeconds) * 1000)
     return () => window.clearInterval(timer)
   }, [body.refreshSeconds, query, querying, visible])
-  return <div className={`rd-config-runtime rd-config-dashboard rd-config-dashboard-${body.theme ?? 'light'}`}><div className="rd-resource-toolbar"><ResourceParameterBar parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} /><ResourceViewActions><ImageExportButtons name={resource.name} capture={(format) => captureElement(exportSurface.current, format, body.theme === 'dark' ? '#111827' : '#f5f7fb')} /></ResourceViewActions></div><Failure error={error} retry={() => void query()} /><div ref={exportSurface} className="rd-config-dashboard-export-surface">{widgets.length ? <div className="rd-config-widget-grid">{widgets.map((widget) => <LegacyDashboardWidgetView key={widget.id} widget={widget} result={results[widget.id]} loading={querying && !results[widget.id]} style={widgetGridStyle(widget.id, layouts)} />)}</div> : <Empty description="尚未添加看板组件" />}</div></div>
+  return <div className={`rd-config-runtime rd-config-dashboard rd-config-dashboard-${body.theme ?? 'light'}`}>
+    <ResourceViewActions onRefresh={query} loading={querying} filters={!!body.parameters?.length && (
+      <ResourceParameterBar parameters={body.parameters} value={params} onChange={onParamsChange} onSubmit={query} loading={querying} />
+    )}>
+      <ImageExportButtons name={resource.name} capture={(format) => captureElement(exportSurface.current, format, body.theme === 'dark' ? '#111827' : '#f5f7fb')} />
+    </ResourceViewActions>
+    <Failure error={error} retry={() => void query()} /><div ref={exportSurface} className="rd-config-dashboard-export-surface">{widgets.length ? <div className="rd-config-widget-grid">{widgets.map((widget) => <LegacyDashboardWidgetView key={widget.id} widget={widget} result={results[widget.id]} loading={querying && !results[widget.id]} style={widgetGridStyle(widget.id, layouts)} />)}</div> : <Empty description="尚未添加看板组件" />}</div></div>
 }
 

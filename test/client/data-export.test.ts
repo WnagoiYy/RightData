@@ -3,7 +3,7 @@ import test from 'node:test'
 import * as XLSX from '../../client/node_modules/xlsx/dist/xlsx.full.min.js'
 import { exportNdjsonToXlsx } from '../../client/src/features/data/export-utils.ts'
 
-async function fixture(corrupt = false): Promise<Uint8Array> {
+async function fixture(corrupt = false, note = '精确'): Promise<Uint8Array> {
   const prefix = [
     JSON.stringify({ type: 'schema', fields: [
       { name: 'id', dataType: 'BIGINT', nullable: false, ordinal: 1 },
@@ -12,7 +12,7 @@ async function fixture(corrupt = false): Promise<Uint8Array> {
       { name: 'ratio', dataType: 'DOUBLE', nullable: false, ordinal: 4 },
       { name: 'note', dataType: 'VARCHAR', nullable: true, ordinal: 5 },
     ] }),
-    '{"type":"chunk","sequence":0,"rows":[[9007199254740993,12345678901234567890.1234,42,0.125,"精确"],["-9007199254740994","0.0100",7,1.5,null]]}',
+    `{"type":"chunk","sequence":0,"rows":[[9007199254740993,12345678901234567890.1234,42,1.25e-1,${JSON.stringify(note)}],["-9007199254740994","0.0100",7,1.5,null]]}`,
   ].join('\n') + '\n'
   const encoded = new TextEncoder().encode(prefix)
   const digest = await crypto.subtle.digest('SHA-256', encoded)
@@ -38,4 +38,75 @@ test('NDJSON export becomes a lossless multi-sheet workbook', async () => {
 test('NDJSON export rejects a mismatched artifact digest', async () => {
   const bytes = await fixture(true)
   await assert.rejects(() => exportNdjsonToXlsx(bytes, 'invalid'), /完整性校验失败/)
+})
+
+test('Excel preserves digits inside quoted text, backslashes and literal quotes', async () => {
+  const note = '第 123 行 "1.25e-1" 路径 \\2026\\ "9007199254740993"'
+  const result = await exportNdjsonToXlsx(await fixture(false, note), '转义')
+  const workbook = XLSX.read(result.bytes, { type: 'array', raw: true })
+  const sheet = workbook.Sheets[workbook.SheetNames[0]]
+  assert.equal(sheet.E2.v, note)
+  assert.equal(sheet.D2.v, 0.125)
+  assert.equal(sheet.C3.v, 7)
+})
+
+async function artifact(chunks: unknown[], totalRows: string | number) {
+  const encoder = new TextEncoder()
+  const schema = { type: 'schema', fields: [
+    { name: '名称', dataType: 'VARCHAR', nullable: false, ordinal: 1 },
+    { name: '序号', dataType: 'INTEGER', nullable: true, ordinal: 2 },
+  ] }
+  const prefix = '\r\n  \r\n' + [schema, ...chunks].map(item => JSON.stringify(item)).join('\r\n\r\n') + '\r\n'
+  const digest = await crypto.subtle.digest('SHA-256', encoder.encode(prefix))
+  const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('').toUpperCase()
+  const footer = JSON.stringify({ type: 'complete', complete: true, totalRows, sha256 })
+  const record = encoder.encode(prefix + footer + '\r\n \r\n\r\n')
+  const storage = new Uint8Array(record.length + 11).fill(0xff)
+  storage.set(record, 7)
+  return storage.subarray(7, 7 + record.length)
+}
+
+test('CRLF and nonzero byte offsets retain exact digests and split inside chunks without an extra sheet', async () => {
+  const wide = '长'.repeat(70)
+  const rows = [[wide, '1'], ['=1+1', '2'], ['后页', '3'], ['🙂', null]]
+  const bytes = await artifact([
+    { type: 'chunk', rows: rows.slice(0, 1) },
+    { type: 'chunk', rows: [] },
+    { type: 'chunk', rows: rows.slice(1) },
+    { type: 'chunk', rows: [] },
+  ], '4')
+  const result = await exportNdjsonToXlsx(bytes, '表/1', { maxRowsPerSheet: 2 })
+  const book = XLSX.read(result.bytes, { type: 'array', raw: true, cellStyles: true })
+  assert.equal(result.rowCount, 4)
+  assert.equal(result.sheetCount, 2)
+  assert.deepEqual(book.SheetNames, ['表_1', '表_1_2'])
+  const [first, last] = book.SheetNames.map(name => book.Sheets[name])
+  assert.deepEqual(XLSX.utils.sheet_to_json(first, { header: 1, raw: true, defval: null }),
+    [['名称', '序号'], [wide, 1], ['=1+1', 2]])
+  assert.equal(first.A3.f, undefined)
+  assert.deepEqual(XLSX.utils.sheet_to_json(last, { header: 1, raw: true, defval: null }),
+    [['名称', '序号'], ['后页', 3], ['🙂', null]])
+  assert.equal(first['!autofilter']?.ref, 'A1:B3')
+  assert.equal(last['!autofilter']?.ref, 'A1:B3')
+  assert.ok((first['!cols']?.[0].wch ?? 0) >= 41)
+  assert.ok((last['!cols']?.[0].wch ?? Infinity) < 12)
+})
+
+test('header-only export keeps the schema and no data rows', async () => {
+  const result = await exportNdjsonToXlsx(await artifact([], 0), '')
+  assert.equal(result.rowCount, 0)
+  assert.equal(result.sheetCount, 1)
+  const book = XLSX.read(result.bytes, { type: 'array', raw: true })
+  assert.deepEqual(book.SheetNames, ['数据'])
+  assert.deepEqual(XLSX.utils.sheet_to_json(book.Sheets['数据'], { header: 1 }), [['名称', '序号']])
+})
+
+test('valid digests cannot hide malformed records, widths or total counts', async () => {
+  const validChunk = { type: 'chunk', rows: [['甲', 1]] }
+  await assert.rejects(exportNdjsonToXlsx(await artifact([{ type: 'chunk', rows: [['甲']] }], 1), '表'), /字段结构不一致/)
+  await assert.rejects(exportNdjsonToXlsx(await artifact([{ type: 'complete' }], 0), '表'), /无效数据块/)
+  await assert.rejects(exportNdjsonToXlsx(await artifact([validChunk], '2'), '表'), /行数校验失败/)
+  await assert.rejects(exportNdjsonToXlsx(await artifact([validChunk], '1.2'), '表'), /行数无效/)
+  await assert.rejects(exportNdjsonToXlsx(new TextEncoder().encode('\n \n'), '表'), /结构不完整/)
+  await assert.rejects(exportNdjsonToXlsx(new Uint8Array(), '表'), /为空/)
 })

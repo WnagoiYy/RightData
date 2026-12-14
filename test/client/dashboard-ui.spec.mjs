@@ -28,6 +28,52 @@ async function openDashboard(page) {
   await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toContainText('12.3%');
 }
 
+test('同表指标一次刷新只提交一个请求，保留各自的值和版本', async ({ page }) => {
+  const dashboard = control.configs.get('daily-board');
+  dashboard.metricBatchSize = 16;
+  dashboard.version = 7;
+  const ids = ['sales', 'refunds', 'balance'];
+  dashboard.body = {
+    enabled: true, editorVersion: 2, definitionIds: [], filters: [],
+    widgets: ids.map((id, i) => ({
+      id, type: 'kpi', title: ['销售额', '退款额', '净额'][i], measure: '金额', aggregation: 'sum', valueFormat: 'raw',
+      source: { datasetId: 'rights-db', connectionId: 'rights-db', table: '权益明细', fields: [] },
+      layouts: { lg: { x: i * 4, y: 0, w: 4, h: 4 }, md: { x: 0, y: i * 4, w: 4, h: 4 }, sm: { x: 0, y: i * 4, w: 4, h: 4 } },
+    })),
+  };
+  const path = '/api/v1/resources/daily-board/metrics';
+  const result = values => ({ items: Object.fromEntries(ids.map((id, i) => [id, {
+    fields: [{ name: 'value', dataType: 'DOUBLE' }], rows: [{ value: values[i] }], total: 1,
+  }])) });
+  control.docsAssets = new Map([[path, result([821, 124, 697])]]);
+  const requests = () => control.requests.filter(request => request.path === path);
+  await page.goto('/#resource:board-menu');
+  const board = page.locator('.rd-dashboard-runtime');
+  for (const number of ['821', '124', '697']) await expect(board).toContainText(number);
+  expect(requests()).toHaveLength(1);
+  expect(requests()[0].body).toMatchObject({ version: 7, widgetIds: ids, params: {} });
+  control.docsAssets.set(path, result([930, 125, 805]));
+  await page.getByRole('button', { name: '刷新数据', exact: true }).click();
+  await expect(board).toContainText('805');
+  expect(requests()).toHaveLength(2);
+  expect(control.requests.filter(request => request.path === '/api/v1/resources/daily-board/execute')).toHaveLength(0);
+});
+
+test('新版服务一次返回当前用户和菜单，手动刷新仍会更新菜单', async ({ page }) => {
+  const record = control.configs.get('board-menu');
+  control.navigation = { items: [{ id: record.id, name: record.name, ...record.body }] };
+  await page.goto('/#resource:board-menu');
+  await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toContainText('12.3%');
+  const identity = () => control.requests.filter(item => item.path === '/api/v1/auth/me');
+  expect(identity()).toHaveLength(1);
+  expect(identity()[0].query).toEqual({ includeMenus: 'true' });
+  control.navigation = { items: [] };
+  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await expect.poll(() => identity().length).toBe(2);
+  await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toBeHidden();
+  expect(control.requests.filter(item => item.path === '/api/v1/menus')).toHaveLength(0);
+});
+
 test('缓存的看板暂停自动取数，返回页面后恢复', async ({ page }) => {
   control.configs.get('daily-board').body.refreshSeconds = 10;
   const queries = () => control.requests.filter(request => request.path === '/api/v1/resources/daily-board/execute').length;

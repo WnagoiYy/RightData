@@ -6,6 +6,21 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(() => ({
   plugins: [react()],
+  // Keep the React runtime together across the shell and lazy workspaces.
+  build: {
+    rolldownOptions: {
+      output: {
+        codeSplitting: {
+          groups: [{
+            name: 'react',
+            test: /[\\/]node_modules[\\/](react|react-dom|scheduler)[\\/]/,
+            minShareCount: 2,
+            includeDependenciesRecursively: false,
+          }],
+        },
+      },
+    },
+  },
   // Rust build output can contain generated HTML; it is not a frontend entry.
   optimizeDeps: { entries: ['index.html'] },
 

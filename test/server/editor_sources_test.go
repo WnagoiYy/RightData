@@ -3,10 +3,91 @@ package server_test
 import (
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"server/app"
 )
+
+func TestDashboardMetricsMatchSingleWidgetsAndRespectRevocation(t *testing.T) {
+	a, base, client := startClientEventServer(t)
+	prepareBusinessDataset(t, a, "metrics-db")
+	prepareBusinessDataset(t, a, "other-db")
+	source := &app.EditorSource{DatasetID: "metrics-db", Table: "sales"}
+	config := app.DashboardConfig{
+		ResourcePolicy: app.ResourcePolicy{Enabled: true},
+		Widgets: []app.DashboardWidget{
+			{ID: "total", Type: "kpi", Source: source, Measure: "amount", Aggregation: "sum"},
+			{ID: "empty", Type: "gauge", Source: source, Measure: "amount", Aggregation: "avg", FilterQuery: &app.Filter{Field: "region", Op: "eq", Value: "other"}},
+			{ID: "highest", Type: "kpi", Source: source, Measure: "id", Aggregation: "max"},
+			{ID: "count", Type: "metric", Source: source, Aggregation: "count"},
+			{ID: "min", Type: "kpi", Source: source, Measure: "amount", Aggregation: "min"},
+			{ID: "other", Type: "kpi", Source: &app.EditorSource{DatasetID: "other-db", Table: "sales"}, Measure: "amount", Aggregation: "sum"},
+			{ID: "table", Type: "table", Source: source},
+		},
+		Filters: []app.DashboardFilter{{
+			ResourceParameter: app.ResourceParameter{Key: "region", Type: "select", Required: true, Options: []string{"north", "south"}},
+			Mappings:          []app.DashboardFilterMapping{{WidgetID: "total", Field: "region"}},
+		}},
+	}
+	editorSave(t, a, "metrics", "dashboard", config, 0)
+	editorMenu(t, a, "metrics-menu", "metrics", "dashboard")
+	admin := loginHTTP(t, client, base, "admin", testAdminPassword)
+	created := httpJSON(t, client, "POST", base+"/api/v1/users", admin.AccessToken, map[string]any{
+		"username": "metrics-viewer", "password": testAdminPassword, "permissions": []string{"resources.read"},
+	}, 200)
+	var account app.User
+	if err := json.Unmarshal(created.Data, &account); err != nil {
+		t.Fatal(err)
+	}
+	viewer := loginHTTP(t, client, base, account.Username, testAdminPassword)
+	url := base + "/api/v1/resources/metrics"
+	view := httpJSON(t, client, "GET", url, viewer.AccessToken, nil, 200)
+	var info struct{ MetricBatchSize, Version int }
+	if err := json.Unmarshal(view.Data, &info); err != nil || info.MetricBatchSize != 16 || info.Version != 1 {
+		t.Fatalf("metric capability: %+v %v", info, err)
+	}
+	ids := []string{"min", "highest", "empty", "count", "total"}
+	for _, region := range []string{"north", "south"} {
+		params := map[string]any{"region": region}
+		batch := httpJSON(t, client, "POST", url+"/metrics", viewer.AccessToken, map[string]any{
+			"version": 1, "widgetIds": ids, "params": params,
+		}, 200)
+		var data struct{ Items map[string]app.QueryResult }
+		if err := json.Unmarshal(batch.Data, &data); err != nil || len(data.Items) != len(ids) {
+			t.Fatalf("batch: %d %v", len(data.Items), err)
+		}
+		for _, id := range ids {
+			single := httpJSON(t, client, "POST", url+"/execute", viewer.AccessToken, map[string]any{"widgetId": id, "params": params}, 200)
+			var expected app.QueryResult
+			if err := json.Unmarshal(single.Data, &expected); err != nil || !reflect.DeepEqual(data.Items[id], expected) {
+				t.Fatalf("%s %s: %+v want %+v (%v)", region, id, data.Items[id], expected, err)
+			}
+		}
+		if data.Items["highest"].Rows[0]["value"] != "9007199254740994" || data.Items["empty"].Rows[0]["value"] != nil {
+			t.Fatalf("lost BIGINT or empty input: %+v", data.Items)
+		}
+		var n int
+		err := a.DB.QueryRow(`SELECT count(DISTINCT id) FROM rdlog.main.query_logs
+			WHERE request_id=? AND source='dashboard' AND query_kind='dashboard' AND actor_id=? AND outcome='success'`,
+			batch.RequestID, account.ID).Scan(&n)
+		if err != nil || n != len(ids) {
+			t.Fatalf("query audit: %d %v", n, err)
+		}
+	}
+	for _, tc := range []struct {
+		ids             []string
+		version, status int
+	}{
+		{ids, 2, 409}, {nil, 1, 400}, {make([]string, 17), 1, 400},
+		{[]string{"count", "other"}, 1, 409}, {[]string{"count", "table"}, 1, 409},
+		{[]string{"count", "count"}, 1, 403}, {[]string{"count", "unknown"}, 1, 403},
+	} {
+		httpJSON(t, client, "POST", url+"/metrics", viewer.AccessToken, map[string]any{"version": tc.version, "widgetIds": tc.ids}, tc.status)
+	}
+	httpJSON(t, client, "PATCH", base+"/api/v1/users/"+account.ID, admin.AccessToken, map[string]any{"permissions": []string{}}, 200)
+	httpJSON(t, client, "POST", url+"/metrics", viewer.AccessToken, map[string]any{"version": 1, "widgetIds": ids}, 403)
+}
 
 func TestEditorDashboardIndependentSourcesAndDateAnalysis(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))

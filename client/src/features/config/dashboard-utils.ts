@@ -202,16 +202,24 @@ export function applyResponsiveLayouts(
     result[breakpoint] = new Map((layouts[breakpoint] ?? []).map((item) => [item.i, item]))
     return result
   }, {} as Record<DashboardBreakpoint, Map<string, Layout[number]>>)
-  return widgets.map((widget) => ({
-    ...widget,
-    layouts: (['lg', 'md', 'sm'] as const).reduce((result, breakpoint) => {
+  let changed = false
+  const next = widgets.map(widget => {
+    let layouts = widget.layouts
+    for (const breakpoint of ['lg', 'md', 'sm'] as const) {
       const layout = byBreakpoint[breakpoint].get(widget.id)
-      result[breakpoint] = layout
-        ? { x: layout.x, y: layout.y, w: layout.w, h: layout.h, minW: layout.minW, minH: layout.minH, maxW: layout.maxW, maxH: layout.maxH }
-        : widget.layouts[breakpoint]
-      return result
-    }, {} as DashboardWidget['layouts']),
-  }))
+      if (!layout) continue
+      const current = layouts[breakpoint]
+      const { x, y, w, h, minW, minH, maxW, maxH } = layout
+      if (current && current.x === x && current.y === y && current.w === w && current.h === h &&
+        current.minW === minW && current.minH === minH && current.maxW === maxW && current.maxH === maxH) continue
+      if (layouts === widget.layouts) layouts = { ...layouts }
+      layouts[breakpoint] = { x, y, w, h, minW, minH, maxW, maxH }
+    }
+    if (layouts === widget.layouts) return widget
+    changed = true
+    return { ...widget, layouts }
+  })
+  return changed ? next : widgets
 }
 
 export function dashboardFilterDefaults(filters: DashboardFilter[]): Record<string, unknown> {
@@ -231,6 +239,10 @@ export function toDashboardFilterRequests(
   })
 }
 
+// Reuse the two fixed locale formats across cells and chart labels.
+const dashboardDecimals = new Intl.NumberFormat('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+const dashboardNumbers = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 2 })
+
 export function formatDashboardValue(value: unknown, format: DashboardWidget['valueFormat'] = 'auto'): string {
   if (value === undefined || value === null || value === '') return '--'
   if (format === 'raw') return typeof value === 'object' ? JSON.stringify(value) : String(value)
@@ -238,8 +250,8 @@ export function formatDashboardValue(value: unknown, format: DashboardWidget['va
   if (Number.isFinite(numeric)) {
     if (format === 'percent') return `${(numeric * 100).toFixed(2).replace(/\.?0+$/, '')}%`
     if (format === 'integer') return Math.round(numeric).toLocaleString('zh-CN')
-    if (format === 'decimal') return numeric.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
-    return numeric.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+    if (format === 'decimal') return dashboardDecimals.format(numeric)
+    return dashboardNumbers.format(numeric)
   }
   return typeof value === 'object' ? JSON.stringify(value) : String(value)
 }
@@ -291,7 +303,7 @@ export function createDashboardAnalysis(): DashboardAnalysis {
   }
 }
 
-export function formatDashboardMetric(value: unknown, widget: DashboardWidget): string {
+export function formatDashboardMetric(value: unknown, widget: Pick<DashboardWidget, 'analysis' | 'valueFormat'>): string {
   if (value === undefined || value === null || value === '') return '--'
   const numeric = Number(value)
   if (!Number.isFinite(numeric)) return '--'

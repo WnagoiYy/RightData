@@ -3,15 +3,35 @@ package app
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
 
-func (a *App) rawSchema(ctx context.Context, database *Database, table string) ([]Field, error) {
+// Prepare lazily so a database used only for a backup or startup scan does
+// not retain plans. Callers already hold the dataset lock.
+func (db *Database) catalogRows(ctx context.Context, stmt **sql.Stmt, query, table string) (*sql.Rows, error) {
+	if *stmt == nil {
+		plan, err := db.DB.PrepareContext(ctx, query)
+		if err != nil {
+			return nil, err
+		}
+		*stmt = plan
+	}
+	return (*stmt).QueryContext(ctx, table)
+}
+
+// Plain reads only need the columns. Always read the current catalog.
+func rawColumns(ctx context.Context, database *Database, table string) ([]Field, error) {
 	if err := validatePublicIdentifier(table, "表"); err != nil {
 		return nil, err
 	}
-	rows, err := database.DB.QueryContext(ctx, `SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, c.ordinal_position FROM information_schema.columns c JOIN information_schema.tables t ON t.table_catalog=c.table_catalog AND t.table_schema=c.table_schema AND t.table_name=c.table_name WHERE c.table_catalog='vault' AND c.table_schema='main' AND c.table_name=? AND t.table_type='BASE TABLE' ORDER BY c.ordinal_position`, table)
+	rows, err := database.catalogRows(ctx, &database.columns, `SELECT c.column_name,c.data_type,c.is_nullable,c.column_default,c.column_index
+		FROM duckdb_columns() c JOIN duckdb_tables() t ON t.database_oid=c.database_oid AND t.table_oid=c.table_oid
+		WHERE c.database_name='vault' AND c.schema_name='main' AND c.table_name=?
+		  AND NOT t.internal AND NOT t.temporary ORDER BY c.column_index`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -19,9 +39,8 @@ func (a *App) rawSchema(ctx context.Context, database *Database, table string) (
 	var fields []Field
 	for rows.Next() {
 		var f Field
-		var nullable string
 		var defaultValue sql.NullString
-		if err := rows.Scan(&f.Name, &f.DataType, &nullable, &defaultValue, &f.Ordinal); err != nil {
+		if err := rows.Scan(&f.Name, &f.DataType, &f.Nullable, &defaultValue, &f.Ordinal); err != nil {
 			return nil, err
 		}
 		normalized, err := normalizeFieldType(f.DataType)
@@ -29,7 +48,6 @@ func (a *App) rawSchema(ctx context.Context, database *Database, table string) (
 			return nil, err
 		}
 		f.DataType = normalized
-		f.Nullable = strings.EqualFold(nullable, "YES")
 		if defaultValue.Valid {
 			f.Default = defaultValue.String
 		}
@@ -44,7 +62,17 @@ func (a *App) rawSchema(ctx context.Context, database *Database, table string) (
 	if len(fields) == 0 {
 		return nil, Error(404, "table_not_found", "数据表不存在")
 	}
-	constraints, err := database.DB.QueryContext(ctx, `SELECT tc.constraint_type,kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON kcu.constraint_catalog=tc.constraint_catalog AND kcu.constraint_schema=tc.constraint_schema AND kcu.constraint_name=tc.constraint_name WHERE tc.constraint_catalog='vault' AND tc.constraint_schema='main' AND tc.table_name=? AND tc.constraint_type IN ('PRIMARY KEY','UNIQUE')`, table)
+	return fields, nil
+}
+
+func (a *App) rawSchema(ctx context.Context, database *Database, table string) ([]Field, error) {
+	fields, err := rawColumns(ctx, database, table)
+	if err != nil {
+		return nil, err
+	}
+	constraints, err := database.catalogRows(ctx, &database.constraints, `SELECT constraint_type,unnest(constraint_column_names)
+		FROM duckdb_constraints() WHERE database_name='vault' AND schema_name='main'
+		  AND table_name=? AND constraint_type IN ('PRIMARY KEY','UNIQUE')`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -125,18 +153,66 @@ func (a *App) SchemaForOperation(ctx context.Context, datasetID, table, operatio
 }
 
 func (a *App) ListTables(ctx context.Context, datasetID string) ([]string, error) {
-	if _, err := Require(ctx, "data.read"); err != nil {
-		return nil, err
-	}
-	database, err := a.DatasetDB(ctx, datasetID)
+	selection, err := a.tableSelection(ctx, datasetID, "", false, false)
 	if err != nil {
 		return nil, err
 	}
-	if err := lockDatabase(ctx, database); err != nil {
+	return selection.Tables, nil
+}
+
+// The optional preview only visits the first visible dataset if it is already
+// open and idle. Explicit requests keep their original cancellable wait.
+func (a *App) tableSelection(ctx context.Context, datasetID, preferred string, withSchema, preview bool) (*TablesAPIResponse, error) {
+	if _, err := Require(ctx, "data.read"); err != nil {
 		return nil, err
 	}
+	var database *Database
+	if preview {
+		if !a.mu.TryLock() {
+			return nil, nil
+		}
+		database = a.handles[datasetID]
+		ready := !a.closed && database != nil && database.Mu.TryLock()
+		a.mu.Unlock()
+		if !ready {
+			return nil, nil
+		}
+	} else {
+		var err error
+		database, err = a.DatasetDB(ctx, datasetID)
+		if err != nil {
+			return nil, err
+		}
+		if err = lockDatabase(ctx, database); err != nil {
+			return nil, err
+		}
+	}
 	defer database.Mu.Unlock()
-	rows, err := database.DB.QueryContext(ctx, `SELECT table_name FROM information_schema.tables WHERE table_catalog='vault' AND table_schema = 'main' AND table_type = 'BASE TABLE' AND table_name NOT LIKE '\_rd\_%' ESCAPE '\' ORDER BY table_name`)
+	tables, err := tableNames(ctx, database)
+	if err != nil {
+		return nil, err
+	}
+	res := &TablesAPIResponse{Tables: tables}
+	if withSchema && len(tables) > 0 {
+		selected := tables[0]
+		if preferred != "" && slices.Contains(tables, preferred) {
+			selected = preferred
+		}
+		// An unsupported schema must not hide other tables. The client can
+		// request it separately and surface the normal schema error.
+		if RequireTableOperation(ctx, selected, "read") == nil {
+			if fields, err := a.rawSchema(ctx, database, selected); err == nil {
+				res.Selected, res.Fields = selected, fields
+			}
+		}
+	}
+	return res, nil
+}
+
+func tableNames(ctx context.Context, database *Database) ([]string, error) {
+	rows, err := database.DB.QueryContext(ctx, `SELECT table_name FROM duckdb_tables()
+		WHERE database_name='vault' AND schema_name='main' AND NOT internal AND NOT temporary
+		  AND NOT starts_with(table_name,'_rd_') ORDER BY table_name`)
 	if err != nil {
 		return nil, err
 	}
@@ -299,37 +375,20 @@ func combineQueryFilters(filters []Filter) *Filter {
 	return &Filter{Logic: "and", Rules: filters}
 }
 
-func (a *App) Query(ctx context.Context, req QueryRequest) (QueryResult, error) {
-	start := nowUTC()
+func (a *App) Query(ctx context.Context, req QueryRequest) (result QueryResult, err error) {
+	started := nowUTC()
 	if a.Config.QueryTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, a.Config.QueryTimeout)
 		defer cancel()
 	}
-	u := CurrentUser(ctx)
-	result, err := a.query(ctx, req)
-	outcome := "success"
-	if err != nil {
-		outcome = "failed"
-	}
-	if u != nil {
-		a.Audit(ctx, u.ID, "data", "query", req.DatasetID+"/"+req.Table, outcome, since(start))
-	}
-	return result, err
-}
-
-func (a *App) query(ctx context.Context, req QueryRequest) (result QueryResult, err error) {
-	started := nowUTC()
 	sqlTemplate := ""
 	defer func() {
-		if sqlTemplate == "" {
-			return
-		}
 		outcome := "success"
 		if err != nil {
 			outcome = "failed"
 		}
-		a.QueryAudit(ctx, req.DatasetID, req.Table, QueryKind(ctx), sqlTemplate, outcome, since(started))
+		a.auditDataQuery(ctx, req, sqlTemplate, outcome, since(started))
 	}()
 	if err = RequireTableOperation(ctx, req.Table, "read"); err != nil {
 		return QueryResult{}, err
@@ -344,7 +403,7 @@ func (a *App) query(ctx context.Context, req QueryRequest) (result QueryResult, 
 		return QueryResult{}, err
 	}
 	defer database.Mu.Unlock()
-	fields, err := a.rawSchema(ctx, database, req.Table)
+	fields, err := rawColumns(ctx, database, req.Table)
 	if err != nil {
 		return QueryResult{}, err
 	}
@@ -353,25 +412,22 @@ func (a *App) query(ctx context.Context, req QueryRequest) (result QueryResult, 
 		return QueryResult{}, err
 	}
 	sqlTemplate = plan.querySQL
-	tx, err := database.DB.BeginTx(ctx, nil)
+	plan.countStmt = database.total.prepare(ctx, database.DB, plan.countSQL, plan.countArgs)
+	tx, rows, err := database.openPage(ctx, plan.querySQL, plan.queryArgs)
 	if err != nil {
 		return QueryResult{}, err
 	}
 	defer tx.Rollback()
-	var total int64
-	if err := tx.QueryRowContext(ctx, plan.countSQL, plan.countArgs...).Scan(&total); err != nil {
-		return QueryResult{}, err
-	}
-	rows, err := tx.QueryContext(ctx, plan.querySQL, plan.queryArgs...)
-	if err != nil {
-		return QueryResult{}, err
-	}
 	defer rows.Close()
 	resultFields, resultRows, err := scanRows(rows)
 	if err != nil {
 		return QueryResult{}, err
 	}
 	if err := rows.Close(); err != nil {
+		return QueryResult{}, err
+	}
+	total, err := plan.pageTotal(ctx, tx, len(resultRows))
+	if err != nil {
 		return QueryResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -381,10 +437,50 @@ func (a *App) query(ctx context.Context, req QueryRequest) (result QueryResult, 
 }
 
 type queryPlan struct {
-	querySQL  string
-	queryArgs []any
-	countSQL  string
-	countArgs []any
+	querySQL      string
+	queryArgs     []any
+	countSQL      string
+	countArgs     []any
+	countStmt     *sql.Stmt
+	limit, offset int
+}
+
+// An incomplete page reaches the end, except when the offset is past it.
+// Call only on a fully consumed result, never a byte-truncated preview.
+func (p queryPlan) pageTotal(ctx context.Context, tx *sql.Tx, size int) (int64, error) {
+	if size < p.limit && (size != 0 || p.offset == 0) {
+		return int64(p.offset) + int64(size), nil
+	}
+	var total int64
+	if p.countStmt != nil {
+		err := tx.StmtContext(ctx, p.countStmt).QueryRowContext(ctx, p.countArgs...).Scan(&total)
+		return total, err
+	}
+	err := tx.QueryRowContext(ctx, p.countSQL, p.countArgs...).Scan(&total)
+	return total, err
+}
+
+// Only compiler-selected function names and catalog-resolved fields enter SQL.
+func aggregateSQL(aggregate Aggregate, fields map[string]Field) (string, error) {
+	fn := strings.ToLower(aggregate.Function)
+	sqlFn := map[string]string{"sum": "SUM", "count": "COUNT", "count_distinct": "COUNT", "avg": "AVG", "min": "MIN", "max": "MAX"}[fn]
+	if sqlFn == "" {
+		return "", Error(400, "unsupported_aggregate", "不支持的聚合函数")
+	}
+	target := "*"
+	if aggregate.Field != "" && aggregate.Field != "*" {
+		field, ok := fields[strings.ToLower(aggregate.Field)]
+		if !ok {
+			return "", Error(400, "unknown_field", "查询字段不存在")
+		}
+		target = quoteIdentifier(field.Name)
+	} else if fn != "count" {
+		return "", Error(400, "invalid_aggregate", "该聚合函数必须指定字段")
+	}
+	if fn == "count_distinct" {
+		target = "DISTINCT " + target
+	}
+	return sqlFn + "(" + target + ")", nil
 }
 
 func (a *App) prepareQuery(req QueryRequest, fields []Field, paged bool) (queryPlan, error) {
@@ -436,10 +532,9 @@ func (a *App) prepareQuery(req QueryRequest, fields []Field, paged bool) (queryP
 		outputNames[strings.ToLower(field.Name)] = struct{}{}
 	}
 	for _, aggregate := range req.Aggregates {
-		fn := strings.ToLower(aggregate.Function)
-		sqlFn := map[string]string{"sum": "SUM", "count": "COUNT", "count_distinct": "COUNT", "avg": "AVG", "min": "MIN", "max": "MAX"}[fn]
-		if sqlFn == "" {
-			return queryPlan{}, Error(400, "unsupported_aggregate", "不支持的聚合函数")
+		expression, err := aggregateSQL(aggregate, allFields)
+		if err != nil {
+			return queryPlan{}, err
 		}
 		if validatePublicIdentifier(aggregate.Alias, "聚合别名") != nil {
 			return queryPlan{}, Error(400, "invalid_alias", "聚合别名无效")
@@ -447,18 +542,7 @@ func (a *App) prepareQuery(req QueryRequest, fields []Field, paged bool) (queryP
 		if _, exists := outputNames[strings.ToLower(aggregate.Alias)]; exists {
 			return queryPlan{}, Error(400, "duplicate_alias", "查询结果字段重名")
 		}
-		target := "*"
-		if aggregate.Field != "" && aggregate.Field != "*" {
-			field := allFields[strings.ToLower(aggregate.Field)]
-			target = quoteIdentifier(field.Name)
-		} else if fn != "count" {
-			return queryPlan{}, Error(400, "invalid_aggregate", "该聚合函数必须指定字段")
-		}
-		if fn == "count_distinct" {
-			selectParts = append(selectParts, "COUNT(DISTINCT "+target+") AS "+quoteIdentifier(aggregate.Alias))
-		} else {
-			selectParts = append(selectParts, sqlFn+"("+target+") AS "+quoteIdentifier(aggregate.Alias))
-		}
+		selectParts = append(selectParts, expression+" AS "+quoteIdentifier(aggregate.Alias))
 		outputNames[strings.ToLower(aggregate.Alias)] = struct{}{}
 	}
 	if len(selectParts) == 0 {
@@ -511,13 +595,39 @@ func (a *App) prepareQuery(req QueryRequest, fields []Field, paged bool) (queryP
 		}
 		querySQL += quoteIdentifier(order.Field) + " " + direction
 	}
+	if req.workflowPage {
+		// A partial user sort (or none) needs deterministic tie breakers across
+		// pages. Use only output positions, so aggregates and SELECT * work too.
+		seen := make(map[string]bool, len(req.OrderBy))
+		for _, order := range req.OrderBy {
+			seen[strings.ToLower(order.Field)] = true
+		}
+		for i := range selectParts {
+			var name string
+			if i < len(selected) {
+				name = selected[i]
+			} else {
+				name = req.Aggregates[i-len(selected)].Alias
+			}
+			if seen[strings.ToLower(name)] {
+				continue
+			}
+			if len(seen) == 0 {
+				querySQL += " ORDER BY "
+			} else {
+				querySQL += ","
+			}
+			querySQL += strconv.Itoa(i + 1)
+			seen[strings.ToLower(name)] = true
+		}
+	}
 	queryArgs := append([]any(nil), args...)
+	limit := req.Limit
 	if paged {
 		maxRows := a.Config.MaxResultRows
 		if maxRows <= 0 {
 			maxRows = 1000
 		}
-		limit := req.Limit
 		if limit <= 0 {
 			limit = maxRows
 		}
@@ -533,15 +643,27 @@ func (a *App) prepareQuery(req QueryRequest, fields []Field, paged bool) (queryP
 		return queryPlan{}, Error(400, "export_pagination_forbidden", "全量流式查询不接受分页参数")
 	}
 	countSQL := "SELECT COUNT(*)" + fromWhere
+	countArgs := append([]any(nil), args...)
 	if groupSQL != "" {
 		countSQL = "SELECT COUNT(*) FROM (SELECT 1" + fromWhere + groupSQL + ") AS " + quoteIdentifier("_rd_count")
+	} else if len(req.Aggregates) > 0 {
+		// An ungrouped aggregate returns one row, including for an empty input.
+		countSQL = "SELECT 1"
+		countArgs = nil
 	}
-	return queryPlan{querySQL: querySQL, queryArgs: queryArgs, countSQL: countSQL, countArgs: append([]any(nil), args...)}, nil
+	return queryPlan{querySQL: querySQL, queryArgs: queryArgs, countSQL: countSQL, countArgs: countArgs, limit: limit, offset: req.Offset}, nil
 }
 
 // StreamQuery emits one authorized, lossless row at a time from a single
 // DuckDB snapshot. Export requires both read and export scopes.
 func (a *App) StreamQuery(ctx context.Context, req QueryRequest, operation string, onSchema func([]Field) error, onRow func([]any) error) (total int64, err error) {
+	// Callers of the public stream may retain each row.
+	return a.streamQuery(ctx, req, operation, onSchema, func(width int) []any {
+		return make([]any, width)
+	}, onRow)
+}
+
+func (a *App) streamQuery(ctx context.Context, req QueryRequest, operation string, onSchema func([]Field) error, newRow func(int) []any, onRow func([]any) error) (total int64, err error) {
 	started := nowUTC()
 	sqlTemplate := ""
 	queryKind := QueryKind(ctx)
@@ -577,7 +699,7 @@ func (a *App) StreamQuery(ctx context.Context, req QueryRequest, operation strin
 		return 0, err
 	}
 	defer database.Mu.Unlock()
-	fields, err := a.rawSchema(ctx, database, req.Table)
+	fields, err := rawColumns(ctx, database, req.Table)
 	if err != nil {
 		return 0, err
 	}
@@ -591,9 +713,6 @@ func (a *App) StreamQuery(ctx context.Context, req QueryRequest, operation strin
 		return 0, err
 	}
 	defer tx.Rollback()
-	if err = tx.QueryRowContext(ctx, plan.countSQL, plan.countArgs...).Scan(&total); err != nil {
-		return 0, err
-	}
 	rows, err := tx.QueryContext(ctx, plan.querySQL, plan.queryArgs...)
 	if err != nil {
 		return 0, err
@@ -608,9 +727,9 @@ func (a *App) StreamQuery(ctx context.Context, req QueryRequest, operation strin
 			return 0, err
 		}
 	}
+	pointers := make([]any, len(resultFields))
 	for rows.Next() {
-		values := make([]any, len(resultFields))
-		pointers := make([]any, len(values))
+		values := newRow(len(resultFields))
 		for i := range values {
 			pointers[i] = &values[i]
 		}
@@ -625,6 +744,7 @@ func (a *App) StreamQuery(ctx context.Context, req QueryRequest, operation strin
 				return 0, err
 			}
 		}
+		total++
 	}
 	if err = rows.Err(); err != nil {
 		return 0, err
@@ -656,6 +776,10 @@ func filterColumns(filters ...Filter) []string {
 }
 
 func scanRows(rows *sql.Rows) ([]Field, []map[string]any, error) {
+	return scanRowsWithin(rows, 0)
+}
+
+func scanRowsWithin(rows *sql.Rows, byteLimit int) ([]Field, []map[string]any, error) {
 	fields, err := rowFields(rows)
 	if err != nil {
 		return nil, nil, err
@@ -665,18 +789,29 @@ func scanRows(rows *sql.Rows) ([]Field, []map[string]any, error) {
 		return nil, nil, err
 	}
 	result := make([]map[string]any, 0)
+	values := make([]any, len(columns))
+	pointers := make([]any, len(columns))
+	for i := range values {
+		pointers[i] = &values[i]
+	}
 	for rows.Next() {
-		values := make([]any, len(columns))
-		pointers := make([]any, len(columns))
-		for i := range values {
-			pointers[i] = &values[i]
-		}
 		if err := rows.Scan(pointers...); err != nil {
 			return nil, nil, err
 		}
 		row := make(map[string]any, len(columns))
 		for i, name := range columns {
 			row[name] = normalizeWireValue(values[i], fields[i].DataType)
+		}
+		if byteLimit > 0 {
+			encoded, err := json.Marshal(row)
+			if err != nil {
+				return nil, nil, err
+			}
+			cost := len(encoded) + 1
+			if cost >= byteLimit {
+				break
+			}
+			byteLimit -= cost
 		}
 		result = append(result, row)
 	}

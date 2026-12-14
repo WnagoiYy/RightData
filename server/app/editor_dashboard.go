@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"strings"
 )
@@ -76,6 +77,9 @@ func (a *App) validateDashboardEditor(ctx context.Context, body json.RawMessage)
 		return err
 	}
 	widgets, schemas := map[string]DashboardWidget{}, map[string][]Field{}
+	// A dashboard can have many widgets bound to the same physical table.
+	// Share its schema only for this validation, never across saves or DDL.
+	byTable := make(map[[2]string][]Field)
 	for _, widget := range config.Widgets {
 		if widget.ID == "" || len(widget.ID) > 100 {
 			return Error(400, "invalid_widget", "组件 ID 无效")
@@ -91,9 +95,18 @@ func (a *App) validateDashboardEditor(ctx context.Context, body json.RawMessage)
 		if widget.DefinitionID != "" {
 			return Error(400, "ambiguous_source", "组件只能保存一个数据来源")
 		}
-		_, fields, err := a.editorSchema(ctx, *widget.Source)
+		source, err := normalizedEditorSource(*widget.Source)
 		if err != nil {
 			return err
+		}
+		key := [2]string{source.DatasetID, source.Table}
+		fields, found := byTable[key]
+		if !found {
+			fields, err = a.Schema(ctx, source.DatasetID, source.Table)
+			if err != nil {
+				return err
+			}
+			byTable[key] = fields
 		}
 		if err = validateEditorWidget(widget, fields); err != nil {
 			return err
@@ -150,44 +163,9 @@ func (a *App) queryEditorDashboard(ctx context.Context, cfg *SharedConfig, req *
 	if err = RequireTableOperation(ctx, source.Table, "read"); err != nil {
 		return nil, err
 	}
-	relevant := map[string]bool{}
-	for _, filter := range config.Filters {
-		for _, mapping := range filter.Mappings {
-			if mapping.WidgetID == widget.ID {
-				relevant[filter.Key] = true
-			}
-		}
-	}
-	values, err := resolveResourceParameters(dashboardParameters(config), req.Params, "", relevant)
+	filters, err := dashboardWidgetFilters(config, &widget, req.Params)
 	if err != nil {
 		return nil, err
-	}
-	filters := []Filter{}
-	if widget.FilterQuery != nil {
-		filters = append(filters, *widget.FilterQuery)
-	}
-	for _, filter := range config.Filters {
-		value, exists := values[filter.Key]
-		if !exists {
-			continue
-		}
-		for _, mapping := range filter.Mappings {
-			if mapping.WidgetID != widget.ID {
-				continue
-			}
-			if mapping.Binding == "anchor" {
-				if parameterType(filter.ResourceParameter) != "date" || widget.Analysis == nil {
-					return nil, Error(400, "invalid_anchor", "日期基准绑定无效")
-				}
-				widget.Analysis.Time.Anchor, widget.Analysis.Time.AnchorDate = "fixed", value.(string)
-			} else {
-				mapped, err := parameterFilter(filter.ResourceParameter, mapping.Field, value)
-				if err != nil {
-					return nil, err
-				}
-				filters = append(filters, mapped)
-			}
-		}
 	}
 	database, err := a.DatasetDB(ctx, source.DatasetID)
 	if err != nil {
@@ -196,34 +174,44 @@ func (a *App) queryEditorDashboard(ctx context.Context, cfg *SharedConfig, req *
 	if err = lockDatabase(ctx, database); err != nil {
 		return nil, err
 	}
-	defer database.Mu.Unlock()
-	schema, err := a.rawSchema(ctx, database, source.Table)
+	var start int64
+	defer func() {
+		database.Mu.Unlock()
+		if start != 0 {
+			outcome := "success"
+			if err != nil {
+				outcome = "failed"
+			}
+			a.QueryAudit(ctx, source.DatasetID, source.Table, "dashboard", "configured dashboard query", outcome, since(start))
+		}
+	}()
+	schema, err := rawColumns(ctx, database, source.Table)
 	if err != nil {
 		return nil, err
 	}
 	if err = validateEditorWidget(widget, schema); err != nil {
 		return nil, err
 	}
-	where, args, err := editorWhere(filters, schema)
-	if err != nil {
-		return nil, err
-	}
-	start := nowUTC()
-	defer func() {
-		outcome := "success"
+	start = nowUTC()
+	// A scalar aggregate is a single statement, with no second count or
+	// offset. Tables, grouped charts and analyses still need a shared snapshot.
+	var tx *sql.Tx
+	selectRows := database.DB.QueryContext
+	if widget.Analysis != nil || widget.Type == "table" || widget.Type == "pie" {
+		tx, err = database.DB.BeginTx(ctx, nil)
 		if err != nil {
-			outcome = "failed"
+			return nil, err
 		}
-		a.QueryAudit(ctx, source.DatasetID, source.Table, "dashboard", "configured dashboard query", outcome, since(start))
-	}()
-	tx, err := database.DB.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
+		defer tx.Rollback()
+		selectRows = tx.QueryContext
 	}
-	defer tx.Rollback()
 	runtime := newEditorRuntime(tx, source, schema, source.Fields)
-	runtime.Where, runtime.WhereArgs = where, args
 	if widget.Analysis != nil {
+		where, args, err := editorWhere(filters, schema)
+		if err != nil {
+			return nil, err
+		}
+		runtime.Where, runtime.WhereArgs = where, args
 		data, queryErr := queryDashboardAnalysis(ctx, runtime, widget, where, args)
 		if queryErr != nil {
 			return nil, Error(400, "analysis_failed", queryErr.Error())
@@ -252,16 +240,20 @@ func (a *App) queryEditorDashboard(ctx context.Context, cfg *SharedConfig, req *
 			return nil, queryErr
 		}
 		result = &ResourceDataResult{}
-		if err = tx.QueryRowContext(ctx, plan.countSQL, plan.countArgs...).Scan(&result.Total); err != nil {
-			return nil, err
-		}
-		rows, queryErr := tx.QueryContext(ctx, plan.querySQL, plan.queryArgs...)
+		rows, queryErr := selectRows(ctx, plan.querySQL, plan.queryArgs...)
 		if queryErr != nil {
 			return nil, queryErr
 		}
 		result.Fields, result.Rows, err = scanRows(rows)
 		rows.Close()
 		if err != nil {
+			return nil, err
+		}
+		if tx == nil {
+			result.Total = int64(len(result.Rows))
+			return result, nil
+		}
+		if result.Total, err = plan.pageTotal(ctx, tx, len(result.Rows)); err != nil {
 			return nil, err
 		}
 		if widget.Type == "pie" {
@@ -292,4 +284,47 @@ func renameEditorColumn(result *QueryResult, from, to string) {
 			row[to] = value
 		}
 	}
+}
+
+func dashboardWidgetFilters(config DashboardConfig, widget *DashboardWidget, params map[string]any) ([]Filter, error) {
+	relevant := map[string]bool{}
+	for _, filter := range config.Filters {
+		for _, mapping := range filter.Mappings {
+			if mapping.WidgetID == widget.ID {
+				relevant[filter.Key] = true
+			}
+		}
+	}
+	values, err := resolveResourceParameters(dashboardParameters(config), params, "", relevant)
+	if err != nil {
+		return nil, err
+	}
+	filters := []Filter{}
+	if widget.FilterQuery != nil {
+		filters = append(filters, *widget.FilterQuery)
+	}
+	for _, filter := range config.Filters {
+		value, exists := values[filter.Key]
+		if !exists {
+			continue
+		}
+		for _, mapping := range filter.Mappings {
+			if mapping.WidgetID != widget.ID {
+				continue
+			}
+			if mapping.Binding == "anchor" {
+				if parameterType(filter.ResourceParameter) != "date" || widget.Analysis == nil {
+					return nil, Error(400, "invalid_anchor", "日期基准绑定无效")
+				}
+				widget.Analysis.Time.Anchor, widget.Analysis.Time.AnchorDate = "fixed", value.(string)
+			} else {
+				mapped, err := parameterFilter(filter.ResourceParameter, mapping.Field, value)
+				if err != nil {
+					return nil, err
+				}
+				filters = append(filters, mapped)
+			}
+		}
+	}
+	return filters, nil
 }

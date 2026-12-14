@@ -13,6 +13,8 @@ class StartupBoundary extends React.Component<React.PropsWithChildren, { failed:
   }
 }
 
+document.addEventListener("contextmenu", event => event.preventDefault(), true);
+
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>
     <StartupBoundary><App /></StartupBoundary>

@@ -1,0 +1,100 @@
+.rd-agent-launch.ant-btn {
+  position: fixed;
+  right: 30px;
+  bottom: 36px;
+  z-index: 100;
+}
+
+.rd-agent-panel {
+  width: clamp(330px, 30vw, 460px);
+  min-width: 0;
+  flex: 0 0 auto;
+  min-height: 0;
+  border-left: 1px solid #e1e7f0;
+  display: flex;
+  flex-direction: column;
+  background: #fff;
+}
+
+.rd-agent-panel:not(.is-embedded) {
+  position: fixed;
+  inset: 68px 22px 22px auto;
+  z-index: 950;
+  border: 1px solid #dce4ef;
+  border-radius: 12px;
+  box-shadow: 0 10px 38px #152a4d26;
+  overflow: hidden;
+}
+
+.rd-agent-header, .rd-agent-context, .rd-agent-extensions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.rd-agent-header {
+  padding: 9px 12px;
+  border-bottom: 1px solid #e1e7f0;
+}
+
+.rd-agent-thread.ant-btn {
+  flex: 1 1 auto;
+  min-width: 0;
+  justify-content: flex-start;
+}
+
+.rd-agent-thread > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rd-agent-history {
+  width: min(320px, 85vw);
+  max-height: min(400px, 65vh);
+  overflow: auto;
+  padding: 6px;
+  border-radius: 8px;
+  background: #fff;
+  box-shadow: 0 6px 24px #152a4d22;
+}
+
+.rd-agent-transcript {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 16px 14px;
+  overflow-wrap: anywhere;
+}
+
+.rd-agent-input { padding: 10px 12px 14px; }
+.rd-agent-turn, .rd-agent-report, .rd-agent-report-group { display: grid; gap: 6px; min-width: 0; }
+.rd-agent-activities { padding: 8px 10px; background: #f5f7fb; border-radius: 8px; }
+.rd-agent-activities > .ant-btn { margin-top: 8px; }
+.rd-agent-report-values { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; margin: 0; padding: 0; list-style: none; }
+.rd-agent-report-values .ant-btn { padding-inline: 0; height: auto; text-align: start; white-space: normal; }
+.rd-agent-context { margin-bottom: 8px; }
+.rd-agent-extensions { margin-bottom: 8px; }
+.rd-agent-extensions > .ant-select { flex: 1; min-width: 0; }
+
+.rd-agent-tool {
+  padding: 10px;
+  background: #f5f7fb;
+  border-radius: 8px;
+}
+
+.rd-agent-tool > pre {
+  max-height: 180px;
+  white-space: pre-wrap;
+  overflow: auto;
+  margin: 6px 0;
+}
+
+@media (max-width: 950px) {
+  .rd-agent-panel:not(.is-embedded) {
+    inset: 64px 10px 10px auto;
+    width: min(calc(100vw - 20px), 390px);
+  }
+}

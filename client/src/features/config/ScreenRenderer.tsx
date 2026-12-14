@@ -5,8 +5,12 @@ import { FilterOutlined } from '@ant-design/icons'
 import { native } from '../../lib/api'
 import { BulletinFrame } from './BulletinFrame'
 import { formatError, isAccessRevoked, resourcePath } from './core'
-import { parameterDefaults, ResourceParameterBar, type RendererProps } from './resource-ui'
+import { onDemand } from '../../components/onDemand'
+import { parameterDefaults } from './parameter-defaults'
+import type { RendererProps } from './resource-ui'
 import type { ScreenBody, SharedConfig } from './types'
+
+const ResourceParameterBar = onDemand(async () => (await import('./resource-ui')).ResourceParameterBar, <Skeleton.Input active />)
 
 type PreparedScreen = { resourceId: string; version: string; entryHtml: string; baseUrl: string; cacheHit: boolean; sha256: string }
 const release = (screen?: PreparedScreen) => { if (screen) void native('screen_release', { request: { baseUrl: screen.baseUrl } }).catch(() => {}) }

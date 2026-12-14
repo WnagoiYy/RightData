@@ -11,13 +11,14 @@ import (
 
 // Routes and capabilities belong to the application. Their saved menu records
 // supply the editable label, placement, visibility and role restrictions.
-func systemMenuCatalog() []menuRecord {
+var systemMenuCatalog = func() []menuRecord {
 	groups := []menuRecord{
-		{ID: "group:admin", Name: "系统管理"},
-		{ID: "group:config", Name: "配置管理"},
-		{ID: "group:resources", Name: "资源管理"},
+		{ID: "group:admin", Name: "权限管理"},
+		{ID: "group:config", Name: "应用配置"},
+		{ID: "group:resources", Name: "资源中心"},
 		{ID: "group:data-management", Name: "数据管理"},
 		{ID: "group:logs", Name: "系统日志"},
+		{ID: "group:collaboration", Name: "协作事务"},
 	}
 	for index := range groups {
 		groups[index].MenuPolicy = MenuPolicy{Enabled: true, System: true, Order: (index + 2) * 100, RoleIDs: []string{}}
@@ -31,10 +32,10 @@ func systemMenuCatalog() []menuRecord {
 		}})
 	}
 	return items
-}
+}()
 
 func systemMenuDefinition(id string) (menuRecord, bool) {
-	for _, item := range systemMenuCatalog() {
+	for _, item := range systemMenuCatalog {
 		if item.ID == id {
 			return item, true
 		}
@@ -54,18 +55,57 @@ func migrateSystemMenus(ctx context.Context, tx *sql.Tx, ownerID string) error {
 	if _, err := tx.ExecContext(ctx, `DELETE FROM configs WHERE id='group:home' AND kind='menu'`); err != nil {
 		return err
 	}
-	for _, item := range systemMenuCatalog() {
-		body, err := json.Marshal(item.MenuPolicy)
-		if err != nil {
+	// Rename only known defaults for each built-in ID. Keep customized labels.
+	legacyNames := map[string][]string{
+		"group:admin":          {"系统管理"},
+		"group:config":         {"配置管理"},
+		"group:resources":      {"资源管理"},
+		"page:system-settings": {"系统配置"},
+		"page:collector":       {"数据采集", "采集日志", "流程编排"},
+		"page:collector-log":   {"数据采集", "采集日志", "流程编排"},
+	}
+	ids := make([]any, len(systemMenuCatalog))
+	for i, item := range systemMenuCatalog {
+		ids[i] = item.ID
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,kind,name,body FROM configs WHERE id IN (SELECT unnest(?::VARCHAR[]))`, ids)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type storedMenu struct{ kind, name, body string }
+	existing := make(map[string]storedMenu, len(ids))
+	for rows.Next() {
+		var id string
+		var value storedMenu
+		if err = rows.Scan(&id, &value.kind, &value.name, &value.body); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO configs(id,kind,name,body,owner_id,version,updated_at) VALUES(?,'menu',?,?,?,1,?) ON CONFLICT(id) DO NOTHING`, item.ID, item.Name, string(body), ownerID, time.Now().UTC()); err != nil {
-			return err
+		existing[id] = value
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	if err = rows.Close(); err != nil {
+		return err
+	}
+	var missing, names, bodies []any
+	for _, item := range systemMenuCatalog {
+		value, found := existing[item.ID]
+		if !found {
+			body, err := json.Marshal(item.MenuPolicy)
+			if err != nil {
+				return err
+			}
+			if err = validateSystemMenuSave(item.ID, "menu", body); err != nil {
+				return err
+			}
+			missing = append(missing, item.ID)
+			names = append(names, item.Name)
+			bodies = append(bodies, string(body))
+			continue
 		}
-		var kind, saved string
-		if err = tx.QueryRowContext(ctx, `SELECT kind,body FROM configs WHERE id=?`, item.ID).Scan(&kind, &saved); err != nil {
-			return err
-		}
+		kind, saved := value.kind, value.body
 		if item.Page != "" && kind == "menu" {
 			var policy MenuPolicy
 			if err = json.Unmarshal([]byte(saved), &policy); err != nil {
@@ -80,7 +120,7 @@ func migrateSystemMenus(ctx context.Context, tx *sql.Tx, ownerID string) error {
 				if err != nil {
 					return err
 				}
-				body, err = json.Marshal(fields)
+				body, err := json.Marshal(fields)
 				if err != nil {
 					return err
 				}
@@ -93,14 +133,27 @@ func migrateSystemMenus(ctx context.Context, tx *sql.Tx, ownerID string) error {
 		if err = validateSystemMenuSave(item.ID, kind, json.RawMessage(saved)); err != nil {
 			return err
 		}
-		if item.ID == "page:collector" || item.ID == "page:collector-log" {
-			_, err = tx.ExecContext(ctx, `UPDATE configs SET name=? WHERE id=? AND name IN ('数据采集','采集日志','流程编排')`, item.Name, item.ID)
+		if slices.Contains(legacyNames[item.ID], value.name) {
+			_, err = tx.ExecContext(ctx, `UPDATE configs SET name=? WHERE id=?`, item.Name, item.ID)
 			if err != nil {
 				return err
 			}
 		}
 	}
-	return nil
+	// Upgrade only the unchanged built-in user role once. Preserve edited role selections.
+	if slices.Contains(missing, "group:collaboration") {
+		if _, err = tx.ExecContext(ctx, `UPDATE configs SET body=CAST(json_merge_patch(body,json_object('menuIds',list_concat(json_extract_string(body,'$.menuIds[*]'),['page:knowledge','page:tasks','page:feedback','page:menu-requests']))) AS VARCHAR),version=version+1,updated_at=?
+  WHERE id='role:user' AND kind='role' AND version=1 AND list_sort(json_extract_string(body,'$.menuIds[*]'))=list_sort(['page:overview','page:screens','page:data','menu:example-menu-sales-pulse','menu:example-menu-fulfillment-board'])`, time.Now().UTC()); err != nil {
+			return err
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO configs(id,kind,name,body,owner_id,version,updated_at)
+		SELECT unnest(?::VARCHAR[]),'menu',unnest(?::VARCHAR[]),unnest(?::VARCHAR[]),?,1,?`,
+		missing, names, bodies, ownerID, time.Now().UTC())
+	return err
 }
 
 // Reject changing a built-in route into arbitrary content. The frontend edits

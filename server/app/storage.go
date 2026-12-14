@@ -275,7 +275,7 @@ func Open(ctx context.Context, c Config) (*App, error) {
 		return nil, err
 	}
 	appCtx, cancel := context.WithCancel(context.Background())
-	a := &App{DB: db, Config: c, InstanceID: boot.InstanceID, systemPassword: boot.Password, handles: map[string]*Database{}, tasks: map[string]context.CancelFunc{}, taskSlots: make(chan struct{}, c.MaxConcurrentTasks), ctx: appCtx, cancel: cancel, unlock: unlock}
+	a := &App{DB: db, Config: c, InstanceID: boot.InstanceID, systemPassword: boot.Password, handles: map[string]*Database{}, taskSlots: make(chan struct{}, c.MaxConcurrentTasks), ctx: appCtx, cancel: cancel, unlock: unlock}
 	if err = a.migrate(ctx, !boot.Initialized); err != nil {
 		db.Close()
 		cancel()
@@ -326,7 +326,18 @@ func Open(ctx context.Context, c Config) (*App, error) {
 	}
 	db.SetMaxOpenConns(systemStoreConnections)
 	db.SetMaxIdleConns(systemStoreConnections)
+	if err = a.systemStatements.prepare(ctx, db); err != nil {
+		a.Close()
+		ok = true
+		return nil, err
+	}
+	if err = a.indexTableCatalog(ctx); err != nil {
+		a.Close()
+		ok = true
+		return nil, fmt.Errorf("数据表目录初始化失败: %w", err)
+	}
 	a.StartCleanup()
+	a.startOverviewRefresh()
 	ok = true
 	return a, nil
 }
@@ -338,6 +349,7 @@ func (a *App) migrate(ctx context.Context, firstStartup bool) error {
 	}
 	defer tx.Rollback()
 	statements := []string{
+		collaborationSchema, collaborationAttachments,
 		"CREATE TABLE IF NOT EXISTS _rd_pending_audit " + auditColumns,
 		`CREATE TABLE IF NOT EXISTS metadata (key VARCHAR PRIMARY KEY,value VARCHAR NOT NULL)`,
 		"CREATE TABLE IF NOT EXISTS users " + usersDefinition,
@@ -346,6 +358,7 @@ func (a *App) migrate(ctx context.Context, firstStartup bool) error {
 		`CREATE TABLE IF NOT EXISTS doc_tickets (hash VARCHAR PRIMARY KEY,session_id VARCHAR NOT NULL,expires_at TIMESTAMP NOT NULL,used BOOLEAN NOT NULL DEFAULT false)`,
 		`CREATE TABLE IF NOT EXISTS doc_sessions (hash VARCHAR PRIMARY KEY,session_id VARCHAR NOT NULL,expires_at TIMESTAMP NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS data_files (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,kind VARCHAR NOT NULL,source_id VARCHAR NOT NULL,path VARCHAR NOT NULL,password VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL)`,
+		tableCatalogDefinition,
 		`CREATE TABLE IF NOT EXISTS connections (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,file_id VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS grants (user_id VARCHAR NOT NULL,dataset_id VARCHAR NOT NULL,table_name VARCHAR NOT NULL,operations VARCHAR NOT NULL,columns_json VARCHAR NOT NULL,row_filter VARCHAR NOT NULL,PRIMARY KEY(user_id,dataset_id,table_name))`,
 		`CREATE TABLE IF NOT EXISTS configs (id VARCHAR PRIMARY KEY,kind VARCHAR NOT NULL,name VARCHAR NOT NULL,body VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,version BIGINT NOT NULL,updated_at TIMESTAMP NOT NULL)`,
@@ -505,10 +518,15 @@ func migrateClientEventOccurredAt(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-// AuthorizationRevision invalidates immutable exports after any grant change.
+// Every mutation of an existing assignment, role or menu advances this value
+// in the same transaction. Exports and resolved grants use the same revision.
 func (a *App) AuthorizationRevision(ctx context.Context) (string, error) {
 	var revision string
-	err := a.DB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='authz_revision'`).Scan(&revision)
+	if a.revision == nil {
+		err := a.DB.QueryRowContext(ctx, readAuthzRevision).Scan(&revision)
+		return revision, err
+	}
+	err := a.revision.QueryRowContext(ctx).Scan(&revision)
 	return revision, err
 }
 func bumpAuthorization(ctx context.Context, tx *sql.Tx) error {
@@ -557,6 +575,7 @@ func (a *App) Close() error {
 	a.mu.Unlock()
 	a.cancel()
 	a.wg.Wait()
+	a.logWrites.drain()
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, d := range a.handles {

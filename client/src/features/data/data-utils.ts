@@ -193,10 +193,16 @@ export function normalizeParsedRows(name: string, sheetName: string, matrix: unk
   if (headers.some((header) => !header)) throw new Error('表头不能为空')
   const keys = headers.map((header) => header.toLocaleLowerCase())
   if (new Set(keys).size !== keys.length) throw new Error('表头不能重复')
-  const rows = matrix.slice(1).filter((row) => row.some((value) => value !== null && value !== undefined && value !== ''))
-    .map((row) => headers.map((_header, index) => row[index] ?? null))
+  const rows: unknown[][] = []
+  for (let i = 1; i < matrix.length; i++) {
+    const row = matrix[i]
+    if (row?.some(value => value !== null && value !== undefined && value !== '')) {
+      rows.push(headers.map((_header, index) => row[index] ?? null))
+    }
+  }
   if (!rows.length) throw new Error('文件只有表头，没有数据行')
-  const inferredTypes = headers.map((_header, index) => inferColumnType(rows.slice(0, 200).map((row) => row[index])))
+  const sample = rows.slice(0, 200)
+  const inferredTypes = headers.map((_header, index) => inferColumnType(sample.map((row) => row[index])))
   return { name, sheetName, headers, rows, inferredTypes }
 }
 
@@ -217,13 +223,28 @@ export function createImportCsv(parsed: ParsedDataFile, mappings: ImportMapping[
   if (new Set(targets.map((target) => target.toLocaleLowerCase())).size !== targets.length) {
     throw new Error('映射后的字段名不能重复')
   }
-  const sourceIndexes = selected.map((mapping) => parsed.headers.indexOf(mapping.source))
+  const positions = new Map(parsed.headers.map((header, index) => [header, index]))
+  const sourceIndexes = selected.map((mapping) => positions.get(mapping.source) ?? -1)
+  const parts: BlobPart[] = []
   const lines = [targets.map(csvValue).join(',')]
+  const cells = new Array<string>(sourceIndexes.length)
+  let length = lines[0].length
   for (const row of parsed.rows) {
-    lines.push(sourceIndexes.map((index) => csvValue(row[index])).join(','))
+    for (let i = 0; i < sourceIndexes.length; i++) cells[i] = csvValue(row[sourceIndexes[i]])
+    const line = cells.join(',')
+    length += line.length + 1
+    lines.push(line)
+    if (length >= 256 * 1024) {
+      parts.push(new Blob([lines.join('\n')]))
+      // Keep exactly one separator before the next record, even across parts.
+      lines.length = 0
+      lines.push('')
+      length = 0
+    }
   }
+  if (lines.length > 1 || !parts.length) parts.push(lines.join('\n'))
   const baseName = parsed.name.replace(/\.[^.]+$/, '') || 'import'
-  return new File([lines.join('\n')], `${baseName}.csv`, { type: 'application/vnd.rightdata.import+csv' })
+  return new File(parts, `${baseName}.csv`, { type: 'application/vnd.rightdata.import+csv' })
 }
 
 export function parseJobProgress(progress: unknown): { phase: string; percent?: number } {

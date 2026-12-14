@@ -1,12 +1,15 @@
 param(
   [string]$BackendSessionFile = (Join-Path $PSScriptRoot '../runtime/client-integration-session.json'),
-  [string]$OutputSessionFile = (Join-Path $PSScriptRoot '../runtime/client-native-session.json')
+  [string]$OutputSessionFile = (Join-Path $PSScriptRoot '../runtime/client-native-session.json'),
+  [string]$ClientBinary,
+  [int]$DebugPort = 9225
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $binary = Join-Path $projectRoot 'test/runtime/client-native/bin/client.exe'
+if ($ClientBinary) { $binary = (Resolve-Path -LiteralPath $ClientBinary).Path }
 if (-not (Test-Path -LiteralPath $binary)) { throw 'Build the debug Tauri client first.' }
-if (Get-NetTCPConnection -LocalPort 9225 -State Listen -ErrorAction SilentlyContinue) { throw 'Test debug port 9225 is already in use.' }
+if (Get-NetTCPConnection -LocalPort $DebugPort -State Listen -ErrorAction SilentlyContinue) { throw "Test debug port $DebugPort is already in use." }
 $runtime = Join-Path $projectRoot ('test/runtime/client-native-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $runtime | Out-Null
 $runtimeBinary = Join-Path $runtime 'client.exe'
@@ -30,8 +33,8 @@ for ($attempt = 0; $attempt -lt 100; $attempt++) {
 if (-not $ready) { throw 'Isolated network service did not create its control pipe.' }
 $env:RIGHTDATA_CLIENT_DATA_DIR = Join-Path $runtime 'state'
 $env:WEBVIEW2_USER_DATA_FOLDER = Join-Path $runtime 'webview'
-$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = '--remote-debugging-port=9225'
-$env:RIGHTDATA_TEST_DEBUG_PORT = '9225'
+$env:WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$DebugPort"
+$env:RIGHTDATA_TEST_DEBUG_PORT = "$DebugPort"
 $process = Start-Process -FilePath $runtimeBinary -WorkingDirectory (Join-Path $projectRoot 'client') -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $runtime 'client.stdout.log') -RedirectStandardError (Join-Path $runtime 'client.stderr.log')
-@{ pid = $process.Id; executable = $runtimeBinary; runtime = $runtime; port = 9225; servicePid = $serviceProcess.Id; serviceExecutable = $serviceBinary; pipe = $env:RIGHTDATA_NETWORK_PIPE } | ConvertTo-Json | Set-Content -LiteralPath $OutputSessionFile -Encoding utf8
+@{ pid = $process.Id; executable = $runtimeBinary; runtime = $runtime; port = $DebugPort; servicePid = $serviceProcess.Id; serviceExecutable = $serviceBinary; pipe = $env:RIGHTDATA_NETWORK_PIPE } | ConvertTo-Json | Set-Content -LiteralPath $OutputSessionFile -Encoding utf8
 Write-Output "Isolated native client started; PID $($process.Id)."

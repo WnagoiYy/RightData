@@ -1,5 +1,22 @@
 import { expect, test } from './cdp-test.mjs';
 import { installNativeMock } from './mock-native.mjs';
+import { fileURLToPath } from 'node:url';
+
+test('在线网页滚动和跳转后左上角仍只有一个返回按钮', async ({ page }) => {
+  await page.addInitScript({ path: fileURLToPath(new URL('../../client/src-tauri/src/online-link-navigation.js', import.meta.url)) });
+  await page.route('**/*', route => route.fulfill({ contentType: 'text/html', body: '<body style="height:3000px"><iframe srcdoc="frame"></iframe></body>' }));
+  const back = page.getByRole('button', { name: '返回在线链接' });
+  for (const path of ['first', 'second']) {
+    await page.goto('https://example.invalid/' + path);
+    await page.evaluate(() => window.scrollTo(0, 500));
+    await expect(back).toBeVisible();
+    expect(await back.boundingBox()).toMatchObject({ x: 12, y: 12 });
+    await expect(page.frameLocator('iframe').getByRole('button')).toHaveCount(0);
+  }
+  const request = page.waitForRequest('https://rightdata.invalid/online-link-back');
+  await back.click();
+  await request;
+});
 
 for (const viewport of [{ width: 1440, height: 900 }, { width: 980, height: 640 }]) {
   test(`访问大屏再切回在线链接保留四周留白 ${viewport.width}`, async ({ page }) => {
@@ -29,7 +46,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 980, height: 640 
   });
 }
 
-test('在线链接列表支持筛选、编辑入口和子WebView返回', async ({ page }) => {
+test('在线链接可直接点击网址打开并返回列表', async ({ page }) => {
   const control = await installNativeMock(page);
   await page.goto('/#online-links');
 
@@ -48,15 +65,40 @@ test('在线链接列表支持筛选、编辑入口和子WebView返回', async (
   await page.getByRole('button', { name: '取消' }).click();
 
   await page.getByLabel('查找在线链接').fill('');
-  await page.getByRole('button', { name: '打开' }).first().click();
+  const firstItem = control.onlineLinks[0];
+  await page.getByRole('row').filter({ hasText: firstItem.name }).getByRole('link', { name: firstItem.url, exact: true }).click();
   await expect(page.getByLabel(/内容区$/)).toBeVisible();
   await expect.poll(() => control.requests.filter(item => item.command === 'online_link_open').length).toBe(1);
-  expect(control.onlineLinkOpen.url).toContain('http');
+  expect(control.onlineLinkOpen).toMatchObject({ id: firstItem.id, url: firstItem.url });
+  await expect(page).toHaveURL(/#online-links$/);
+  const content = page.locator('.app-content');
+  await expect(content).toHaveCSS('padding', '0px');
+  expect(await page.locator('.online-link-embed-host').boundingBox()).toEqual(await content.boundingBox());
+  await expect(page.locator('.app-header')).toHaveCount(0);
+  expect((await content.boundingBox()).y).toBe(0);
+  const back = page.locator('.online-link-embed-host').getByRole('button', { name: '返回在线链接' });
+  await expect(back).toBeVisible();
+  await expect(back).toHaveText('');
   await page.setViewportSize({ width: 1100, height: 700 });
   await expect.poll(() => control.requests.filter(item => item.command === 'online_link_resize').length).toBeGreaterThan(0);
-  await page.getByRole('button', { name: '返回在线链接' }).click();
+  expect(await page.locator('.online-link-embed-host').boundingBox()).toEqual(await content.boundingBox());
+  const visible = () => control.requests.filter(item => item.command === 'online_link_set_visible').at(-1)?.visible;
+  await expect.poll(visible).toBe(true);
+  await page.evaluate(() => { location.hash = '#overview'; });
+  await expect.poll(visible).toBe(false);
+  await page.evaluate(() => { location.hash = '#online-links'; });
+  await expect.poll(visible).toBe(true);
+  expect(control.requests.filter(item => item.command === 'online_link_open')).toHaveLength(1);
+  const resets = control.requests.filter(item => item.command === 'online_link_reset').length;
+  await page.setViewportSize({ width: 800, height: 700 });
+  await expect(page.locator('.app-sider')).toBeVisible();
+  await expect(page.locator('.embed-side-actions, .rd-agent-launch, .header-menu-toggle')).toHaveCount(0);
+  expect((await back.boundingBox()).x).toBe((await content.boundingBox()).x + 12);
+  expect((await back.boundingBox()).y).toBe(12);
+  await back.click();
   await expect(page.getByRole('button', { name: '新建' })).toBeVisible();
-  expect(control.requests.filter(item => item.command === 'online_link_close').length).toBeGreaterThan(0);
+  await expect(content).toHaveCSS('padding', '16px 20px');
+  await expect.poll(() => control.requests.filter(item => item.command === 'online_link_reset').length).toBeGreaterThan(resets);
 });
 
 test('打开失败关闭残留子页面，列表可继续搜索和编辑', async ({ page }) => {
@@ -65,7 +107,7 @@ test('打开失败关闭残留子页面，列表可继续搜索和编辑', async
   await page.goto('/#online-links');
   const previousCloses = control.requests.filter(item => item.command === 'online_link_close').length;
   await page.getByRole('button', { name: '打开', exact: true }).first().click();
-  await expect(page.locator('.ant-notification-notice')).toContainText('测试创建失败');
+  await expect(page.getByRole('alert').filter({ hasText: '测试创建失败' })).toBeVisible();
   await expect.poll(() => control.requests.filter(item => item.command === 'online_link_close').length).toBeGreaterThan(previousCloses);
   await page.getByLabel('查找在线链接').fill('腾讯文档');
   await page.getByRole('button', { name: /编辑/ }).first().click();
@@ -87,4 +129,11 @@ test('打开过程中切换页面，迟到的子页面也会关闭', async ({ pa
   await page.getByRole('button', { name: '新建用户' }).click();
   await expect(page.getByRole('dialog', { name: '新建用户' })).toBeVisible();
   await expect(page.locator('.ant-notification-notice')).toHaveCount(0);
+});
+
+test('后台预热不访问站点', async ({ page }) => {
+  const control = await installNativeMock(page);
+  await page.goto('/#overview');
+  await expect.poll(() => control.requests.filter(r => r.command === 'embed_prewarm').map(r => r.online)).toEqual([false, true]);
+  expect(control.requests.some(r => ['online_link_open', 'dacp_open'].includes(r.command))).toBe(false);
 });

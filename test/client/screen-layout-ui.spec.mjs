@@ -103,7 +103,7 @@ test('全屏内切换大屏保持全屏，退出恢复贴满布局，单个大�
   await expect(page.getByRole('button', { name: '切换大屏' })).toHaveCount(0);
 });
 
-test('配置管理启用标签与用户管理的正常标签使用相同浅色背景', async ({ page }) => {
+test('应用配置启用标签与用户管理的正常标签使用相同浅色背景', async ({ page }) => {
   await installNativeMock(page);
   await page.goto('/#users');
   const normal = page.locator('.ant-tag').filter({ hasText: /^正常$/ }).first();

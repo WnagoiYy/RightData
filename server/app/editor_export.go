@@ -90,5 +90,5 @@ func (c *ResourceController) CreateExport(ctx context.Context, req *ResourceExpo
 		return nil, safePublicError(err, "创建报表导出任务失败")
 	}
 	c.App.Audit(ctx, user.ID, "job", "submit_report_export", job.ID, "success", 0)
-	return &CreateExportJobRes{JobID: job.ID, State: job.State}, nil
+	return &CreateExportJobRes{JobID: job.ID, State: job.State, CanWait: c.App.Config.MaxConcurrentRequests >= 8}, nil
 }

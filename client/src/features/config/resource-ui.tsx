@@ -1,128 +1,32 @@
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
-import { Button, DatePicker, Empty, Input, InputNumber, message, Select, Space, Table } from 'antd'
+import { useMemo } from 'react'
+import { Button, DatePicker, Empty, Input, InputNumber, Select, Space, Table } from 'antd'
 import dayjs from 'dayjs'
-import { FullscreenExitOutlined, FullscreenOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
-import { toJpeg, toPng } from 'html-to-image'
-import { saveLocalFile } from '../../lib/api'
-import { formatError } from './core'
 import { ReportFilterBar } from './ReportFilterBar'
+import { parameterDefaults } from './parameter-defaults'
+export { parameterDefaults } from './parameter-defaults'
 import type { ConfigApi, ExecuteOptions, QueryResult, ReportColumn, ResourceFilter, ResourceParameter, SharedConfig } from './types'
 
 export type Execute = (definitionId: string, params: Record<string, unknown>, options?: ExecuteOptions) => Promise<QueryResult>
+export type MetricBatch = {
+  size: number
+  execute: (widgetIds: string[], params: Record<string, unknown>) => Promise<Record<string, QueryResult>>
+}
 export type ImageFormat = 'png' | 'jpeg'
 export type RendererProps = {
   resource: SharedConfig
   params: Record<string, unknown>
   onParamsChange: (params: Record<string, unknown>) => void
   execute: Execute
+  metricBatch?: MetricBatch
   loading?: boolean
   api?: ConfigApi
   permissions?: string[]
   preview?: boolean
   initialFilters?: ResourceFilter[]
+  analysisFilters?: ResourceFilter[]
+  initialOrderBy?: ExecuteOptions['orderBy']
   onDrill?: (resourceId: string, params: Record<string, unknown>, filters?: ResourceFilter[]) => void
-}
-
-function exportFileName(name: string, format: ImageFormat): string {
-  const safeName = name.trim().replace(/[<>:"/\\|?*\u0000-\u001f]/g, '-').replace(/[. ]+$/g, '').slice(0, 80) || 'rightdata'
-  return `${safeName}.${format === 'jpeg' ? 'jpg' : 'png'}`
-}
-
-function dataUrlBytes(dataUrl: string): Uint8Array {
-  const separator = dataUrl.indexOf(',')
-  if (separator < 0) throw new Error('图片数据无效')
-  const metadata = dataUrl.slice(0, separator)
-  const payload = dataUrl.slice(separator + 1)
-  if (!metadata.includes(';base64')) return new TextEncoder().encode(decodeURIComponent(payload))
-  const binary = atob(payload)
-  const bytes = new Uint8Array(binary.length)
-  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index)
-  return bytes
-}
-
-export function ImageExportButtons({ name, capture }: { name: string; capture: (format: ImageFormat) => Promise<string> }) {
-  const [exporting, setExporting] = useState<ImageFormat>()
-  const save = async (format: ImageFormat) => {
-    setExporting(format)
-    try {
-      const dataUrl = await capture(format)
-      await saveLocalFile(exportFileName(name, format), dataUrlBytes(dataUrl))
-      message.success('图片已保存')
-    } catch (cause) {
-      message.error(formatError(cause, '图片导出失败'))
-    } finally {
-      setExporting(undefined)
-    }
-  }
-  return <>
-    <Button loading={exporting === 'png'} disabled={!!exporting && exporting !== 'png'} onClick={() => void save('png')}>导出 PNG</Button>
-    <Button loading={exporting === 'jpeg'} disabled={!!exporting && exporting !== 'jpeg'} onClick={() => void save('jpeg')}>导出 JPEG</Button>
-  </>
-}
-
-const ScreenPresentation = createContext(false)
-export function useScreenPresentation() { return useContext(ScreenPresentation) }
-const FullscreenAction = createContext<React.ReactNode>(null)
-
-export function ResourceViewActions({ children }: { children: React.ReactNode }) {
-  const fullscreen = useContext(FullscreenAction)
-  return <div className="rd-resource-toolbar-actions">{children}{fullscreen}</div>
-}
-
-export function ResourceFullscreen({ children, screen = false, actions }: { children: React.ReactNode; screen?: boolean; actions?: React.ReactNode }) {
-  const root = useRef<HTMLDivElement>(null)
-  const [fullscreen, setFullscreen] = useState(false)
-  useEffect(() => {
-    const update = () => setFullscreen(document.fullscreenElement === root.current)
-    document.addEventListener('fullscreenchange', update)
-    return () => document.removeEventListener('fullscreenchange', update)
-  }, [])
-  useEffect(() => {
-    if (!fullscreen) return
-    const leaveOnEscape = (event: KeyboardEvent) => {
-      if (event.key === 'Escape' && document.fullscreenElement === root.current) void document.exitFullscreen().catch(() => undefined)
-    }
-    window.addEventListener('keydown', leaveOnEscape)
-    return () => window.removeEventListener('keydown', leaveOnEscape)
-  }, [fullscreen])
-  const toggle = async () => {
-    try {
-      if (document.fullscreenElement === root.current) await document.exitFullscreen()
-      else {
-        if (!root.current?.requestFullscreen) throw new Error('当前环境不支持全屏')
-        await root.current.requestFullscreen()
-      }
-    } catch (cause) {
-      message.error(formatError(cause, '全屏切换失败'))
-    }
-  }
-  const fullscreenButton = <Button size={screen ? 'small' : 'middle'} title={fullscreen ? '退出全屏' : '进入全屏'} aria-label={fullscreen ? '退出全屏' : '进入全屏'} icon={fullscreen ? <FullscreenExitOutlined /> : <FullscreenOutlined />} onClick={() => void toggle()}>{screen ? null : fullscreen ? '退出全屏' : '进入全屏'}</Button>
-  return <div ref={root} className={`rd-resource-fullscreen${screen ? ' rd-screen-presentation' : ''}`}>
-    {screen && <div className="rd-resource-fullscreen-actions">
-      {actions}
-      {fullscreenButton}
-    </div>}
-    <FullscreenAction.Provider value={screen ? null : fullscreenButton}><ScreenPresentation.Provider value={screen}>{children}</ScreenPresentation.Provider></FullscreenAction.Provider>
-  </div>
-}
-
-export async function captureElement(element: HTMLElement | null, format: ImageFormat, backgroundColor: string): Promise<string> {
-  if (!element) throw new Error('图片内容尚未就绪')
-  const options = { cacheBust: true, pixelRatio: Math.min(window.devicePixelRatio || 1, 2), backgroundColor }
-  return format === 'jpeg' ? toJpeg(element, { ...options, quality: 0.92 }) : toPng(element, options)
-}
-
-export function parameterDefaults(parameters: ResourceParameter[]): Record<string, unknown> {
-  const parts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
-  const part = (type: string) => parts.find(item => item.type === type)?.value ?? ''
-  const today = `${part('year')}-${part('month')}-${part('day')}`
-  return Object.fromEntries(parameters.map(parameter => {
-    let value = parameter.defaultValue ?? (parameter.type === 'multiSelect' || parameter.type === 'dateRange' ? [] : '')
-    if (parameter.defaultMode === 'today') value = parameter.type === 'dateRange' ? [today, today] : parameter.type === 'month' ? today.slice(0, 7) : today
-    if (parameter.defaultMode === 'currentMonth') value = parameter.type === 'dateRange' ? [`${today.slice(0, 7)}-01`, dayjs(today).endOf('month').format('YYYY-MM-DD')] : parameter.type === 'month' ? today.slice(0, 7) : `${today.slice(0, 7)}-01`
-    return [parameter.key, value]
-  }))
 }
 
 export function ResourceParameterBar({

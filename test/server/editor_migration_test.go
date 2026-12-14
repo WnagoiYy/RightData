@@ -57,6 +57,55 @@ func editorReport() app.ReportConfig {
 	}}
 }
 
+func TestEditorReportAnalysisUsesVisibleColumnsFiltersAndPermissions(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "editor-db")
+	report := editorReport()
+	report.CanDownload = false
+	report.Fields[2].LabelName = "订单金额"
+	editorSave(t, a, "analysis-report", "report", report, 0)
+	editorMenu(t, a, "analysis-menu", "analysis-report", "report")
+	controller := &app.ResourceController{App: a}
+	user := &app.User{ID: "analysis-user", Permissions: []string{"agent.use", "data.read", "resources.read"}, MenuIDs: []string{"page:agent", "menu:analysis-menu"}}
+	request := &app.ResourceAnalysisReq{ID: "analysis-report", Version: 1, Filters: []app.Filter{{Field: "amount", Op: "gte", Value: "10"}}}
+	result, err := controller.AnalysisRows(userContext(t, user), request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.Total != 1 || len(result.Rows) != 1 || len(result.Rows[0]) != 2 || result.Rows[0]["region"] != "north" || result.Rows[0]["amount"] != "10.25" || result.Fields[1].Label != "订单金额" || !result.HasFilters {
+		t.Fatalf("incorrect report analysis: %#v", result)
+	}
+	user.MenuIDs = []string{"menu:analysis-menu"}
+	if _, err = controller.AnalysisRows(userContext(t, user), request); err == nil {
+		t.Fatal("analysis available without AI assistant menu access")
+	}
+	user.MenuIDs = []string{"page:agent"}
+	if _, err = controller.AnalysisRows(userContext(t, user), request); err == nil {
+		t.Fatal("analysis available without report menu access")
+	}
+	user.MenuIDs = append(user.MenuIDs, "menu:analysis-menu")
+	request.Version = 2
+	if _, err = controller.AnalysisRows(userContext(t, user), request); err == nil {
+		t.Fatal("analysis accepted a stale report version")
+	}
+
+	insertResourceConfig(t, a, "legacy-analysis-query", "query", "legacy-analysis-query", map[string]any{
+		"query": app.QueryRequest{DatasetID: "editor-db", Table: "sales", Limit: 1},
+	})
+	editorSave(t, a, "legacy-analysis-report", "report", map[string]any{
+		"enabled": true, "definitionIds": []string{"legacy-analysis-query"},
+		"columns": []map[string]any{{"key": "amount", "title": "订单金额"}, {"key": "secret", "visible": false}},
+	}, 0)
+	editorMenu(t, a, "legacy-analysis-menu", "legacy-analysis-report", "report")
+	user.MenuIDs = append(user.MenuIDs, "menu:legacy-analysis-menu")
+	legacy, err := controller.AnalysisRows(userContext(t, user), &app.ResourceAnalysisReq{
+		ID: "legacy-analysis-report", Version: 1, DefinitionID: "legacy-analysis-query",
+	})
+	if err != nil || legacy.Total <= 1 || len(legacy.Rows) != 1 || len(legacy.Rows[0]) != 1 || len(legacy.Fields) != 1 || legacy.Fields[0].Name != "amount" {
+		t.Fatalf("legacy report did not preserve the query limit and displayed columns: %#v %v", legacy, err)
+	}
+}
+
 func TestEditorReportScopeSummaryMaintenanceAndTokens(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "editor-db")
@@ -90,6 +139,14 @@ func TestEditorReportScopeSummaryMaintenanceAndTokens(t *testing.T) {
 	filtered, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "editor-report", Params: map[string]any{"amount": []any{"20", "40"}}})
 	if err != nil || filtered.Total != 1 || fmt.Sprint(filtered.Summary["amount"]) != "30" {
 		t.Fatalf("range filter failed: %#v %v", filtered, err)
+	}
+	pastEnd, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "editor-report", Offset: 99, Limit: 1})
+	if err != nil || pastEnd.Total != 2 || len(pastEnd.Rows) != 0 || fmt.Sprint(pastEnd.Summary["amount"]) != "40.25" {
+		t.Fatalf("off-page totals: %#v %v", pastEnd, err)
+	}
+	empty, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "editor-report", Params: map[string]any{"amount": []any{"50", "70"}}})
+	if err != nil || empty.Total != 0 || len(empty.Rows) != 0 || len(empty.Summary) != 1 || empty.Summary["amount"] != nil {
+		t.Fatalf("empty result must retain SQL NULL: %#v %v", empty, err)
 	}
 	mutate := func(key, token string, values map[string]any) (*app.MutationResult, error) {
 		return c.MutateRecords(ctx, &app.ResourceMutateReq{ID: "editor-report", Version: 1, IdempotencyKey: key, Operations: []app.ResourceRecordOperation{{Action: "update", RowToken: token, Values: values}}})

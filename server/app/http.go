@@ -74,11 +74,15 @@ type rateWindow struct {
 // Successful navigation and status polls do not need individual access records.
 func auditSuccessfulAccess(method, path string) bool {
 	if method != http.MethodGet && method != http.MethodHead {
-		return path != "/api/v1/client-events" && path != "/api/v1/collector/runs/log"
+		switch path {
+		case "/api/v1/client-events", "/api/v1/collector/runs/log", "/api/v1/auth/refresh", "/api/v1/auth/login":
+			return false
+		}
+		return true
 	}
 	path = strings.TrimSuffix(path, "/")
 	switch path {
-	case "/api/v1/users", "/api/v1/logs", "/api/v1/query-logs", "/api/v1/client-events":
+	case "/api/v1/overview", "/api/v1/users", "/api/v1/collaboration/file":
 		return true
 	}
 	return strings.HasPrefix(path, "/api/v1/users/") || strings.HasSuffix(path, "/password") || strings.HasSuffix(path, "/download")
@@ -174,7 +178,7 @@ func (a *App) middleware() ghttp.HandlerFunc {
 			var err error
 			auth := r.Header.Get("Authorization")
 			if strings.HasPrefix(auth, "Bearer ") {
-				ctx, err = a.authenticate(r.Context(), strings.TrimPrefix(auth, "Bearer "))
+				ctx, err = a.authenticate(r.Context(), strings.TrimPrefix(auth, "Bearer "), path == "/api/v1/auth/me")
 			} else if docs {
 				cookie, e := r.Cookie.Get("rd_docs").String(), error(nil)
 				if cookie == "" {
@@ -245,7 +249,7 @@ func NewServer(a *App) *ghttp.Server {
 	})
 	s.Group("/", func(group *ghttp.RouterGroup) {
 		group.Middleware(responseMiddleware)
-		group.Bind(&SystemController{App: a}, &AuthController{App: a}, &ConfigController{App: a}, &OnlineLinkController{App: a}, &DataController{App: a}, &FilesController{App: a}, &JobsController{App: a}, &ResourceController{App: a}, &ScreensController{App: a}, &UpdatesController{App: a}, &CollectorController{App: a})
+		group.Bind(&CollaborationController{App: a}, &SystemController{App: a}, &AuthController{App: a}, &ConfigController{App: a}, &OnlineLinkController{App: a}, &DataController{App: a}, &FilesController{App: a}, &JobsController{App: a}, &ResourceController{App: a}, &ScreensController{App: a}, &UpdatesController{App: a}, &CollectorController{App: a})
 	})
 	return s
 }

@@ -1,5 +1,5 @@
 import {dateValues,defaultDate,expandDates} from './dates';
-import {AuthenticationError,execute,type NativeResponse,type NativeResult} from './engine';
+import {AuthenticationError,executeOnMarket,type NativeResponse,type NativeResult} from './engine';
 import {checkOptions,defaults} from './listagg';
 import {DEFAULT_QUERY_LIMIT,queryLimit} from './query-limit';
 import {mountShell} from './shell';
@@ -317,7 +317,7 @@ export async function startPage(){
     nextMode=mode;
     try{return originalExec.apply(app,args);}finally{nextMode='normal';}
   }
-  const defaultExec=(...args:unknown[])=>runQuery('normal',args);
+  const defaultExec=(...args:unknown[])=>runQuery('listagg',args);
   app.exec=defaultExec;
   cleanups.push(()=>{if(app.exec===defaultExec)app.exec=originalExec;});
   function updateBars(){
@@ -328,11 +328,11 @@ export async function startPage(){
       if(v.resultSql.textContent!==oneLine)v.resultSql.textContent=oneLine;v.resultSql.title=resultSql;
       const result=currentTable();v.copy.forEach(b=>b.disabled=!result);
       const busy=active()?.execShow===false,mode=runningQueries.get(app.tabActiveIndex)?.mode||'listagg';
-      for(const [control,kind,label] of [[v.primary,'listagg','不限行查询(单SQL)'],[v.native,'normal','执行查询']] as const){
+      for(const [control,kind,label] of [[v.primary,'listagg','LISTAGG 查询'],[v.native,'normal','执行查询']] as const){
         const stopping=busy&&mode===kind,text=stopping?'中断查询':label;
         if(control.textContent!==text)control.textContent=text;
         control.disabled=(busy&&!stopping)||ai.busy(active());control.classList.toggle('dplus-query-stop',stopping);
-        control.title=stopping?'中断当前查询':kind==='listagg'?'单条 SQL，按查询条数获取结果':'执行查询（F8），最多 20 条';
+        control.title=stopping?'中断当前查询':kind==='listagg'?'单条 SQL（F8），按查询条数获取结果':'原生执行，最多 20 条';
       }
       const dateText=selectedDate?selectedDate.slice(5):'日期变量';if(v.date.textContent!==dateText)v.date.textContent=dateText;
     }
@@ -349,9 +349,9 @@ export async function startPage(){
     for(const form of document.querySelectorAll<HTMLElement>('.toolbar > form')){
       const mounted=toolbarMap.get(form);if(mounted&&form.contains(mounted.bar)&&form.contains(mounted.nativeItem))continue;mounted?.bar.remove();mounted?.nativeItem.remove();form.classList.add('dplus-actions-host');
       const control=(text:string,action:()=>void|Promise<void>)=>button(text,action,'el-button el-button--default');
-      const bar=element('div','dplus-bar'),primary=control('不限行查询(单SQL)',()=>queryButton('listagg')),native=control('执行查询',()=>queryButton('normal')),date=control('日期变量',dateDialog),state=element('span','dplus-status');state.setAttribute('role','status');native.classList.add('dplus-query-primary');
+      const bar=element('div','dplus-bar'),primary=control('LISTAGG 查询',()=>queryButton('listagg')),native=control('执行查询',()=>queryButton('normal')),date=control('日期变量',dateDialog),state=element('span','dplus-status');state.setAttribute('role','status');primary.classList.add('dplus-query-primary');
       const copyData=control('复制数据',()=>copy('data')),copyAll=control('复制数据（含表头）',()=>copy('all')),exportButton=control('导出 Excel',exportExcel);
-      const nativeItem=element('div','el-form-item dplus-native-item'),nativeContent=element('div','el-form-item__content');nativeContent.append(native,primary);nativeItem.append(nativeContent);
+      const nativeItem=element('div','el-form-item dplus-native-item'),nativeContent=element('div','el-form-item__content');nativeContent.append(primary,native);nativeItem.append(nativeContent);
       const originalItem=form.querySelector('button.exec')?.closest('.el-form-item');originalItem?.before(nativeItem);
       for(const b of form.querySelectorAll('button'))if(b!==primary&&b!==native&&(b.matches('.exec')||['中断查询','sql格式化','执行计划'].includes(b.textContent?.trim()||'')))b.closest('.el-form-item')?.classList.add('dplus-native-hidden');
       const resultSql=element('span','dplus-result-sql');resultSql.setAttribute('aria-label','当前结果 SQL');
@@ -385,18 +385,24 @@ export async function startPage(){
         if(authExpired)throw new AuthenticationError('DACP 登录已失效，请重新登录后刷新页面');
         if(!data.dsName||!data.dsSchema)throw new Error('请先选择数据源和模式名');
         const cap=queryLimit(data.limit,mode),options={...listaggOptions,limit:cap};
-        const result=await execute({sql:source,date:selectedDate,mode,limit:cap,listagg:options},async(runSql,limit)=>{
+        const result=await executeOnMarket({sql:source,date:selectedDate,mode,limit:cap,listagg:options},historyEntry.context,async(runSql,limit,route)=>{
           if(run.cancelled)throw new Error('查询已中断');
-          const response=await originalPost.call(win.axios,url,{...data,runSql,limit},config) as NativeResponse;
+          const response=await originalPost.call(win.axios,url,{...data,dsName:route.dsName,env:route.env,runSql,limit},config) as NativeResponse;
           if(run.cancelled)throw new Error('查询已中断');
+          return response;
+        },async()=>{
+          if(run.cancelled||!resultTabs.current(tab,resultRun))throw new Error('查询已中断');
+          const response=await win.axios.get('/dacp/dataps/user/member',{timeout:12000});
+          if(run.cancelled||!resultTabs.current(tab,resultRun))throw new Error('查询已中断');
           return response;
         });
         if(run.cancelled||!resultTabs.current(tab,resultRun))throw new Error('查询已中断');
         const view=resultTabs.present(result.response,tab,resultRun,result.expanded);
         resultCache.set(name,{tables:result.tables,results:view.results||[],sql:result.expanded,mode,limit:cap});
         const rowCount=result.tables.reduce((n,t)=>n+(t?.rows.length||0),0);
-        void rpc('history',{...historyEntry,rows:rowCount}).catch(()=>status('查询完成，但执行历史保存失败',true,name));
-        status(`${rowCount.toLocaleString()} 行 · ${((Date.now()-started)/1000).toFixed(2)} 秒${rowCount===cap?' · 已达行数上限':''}`,false,name);
+        void rpc('history',{...historyEntry,context:result.route,rows:rowCount}).catch(()=>status('查询完成，但执行历史保存失败',true,name));
+        const routeText=result.switched?`${result.route.dsName}（${result.route.env==='prod'?'生产':'开发'}） · `:'';
+        status(`${routeText}${rowCount.toLocaleString()} 行 · ${((Date.now()-started)/1000).toFixed(2)} 秒${rowCount===cap?' · 已达行数上限':''}`,false,name);
         return view.response;
       }catch(e){
         if(run.cancelled||!resultTabs.current(tab,resultRun)){
@@ -436,11 +442,11 @@ export async function startPage(){
           const entries=['search_saved_sql','list_skills','load_skill'].includes(call.function.name)||(call.function.name==='read_sql'&&JSON.parse(call.function.arguments).source==='saved')?await getSaved():[];
           return executeAiTool(call,{history:state.history,saved:entries,context:ctx,signal,columns:async source=>{
             if(authExpired)throw new AuthenticationError('登录已失效，请重新登录');
-            const result=await execute({sql:source,date:selectedDate,mode:'listagg',limit:10000,listagg:{...listaggOptions,limit:10000}},async(runSql,limit)=>{
+            const result=await executeOnMarket({sql:source,date:selectedDate,mode:'listagg',limit:10000,listagg:{...listaggOptions,limit:10000}},ctx,async(runSql,limit,route)=>{
               signal.throwIfAborted();
-              try{return await originalPost.call(win.axios,'/dacp/dataquery/runsqls',{...ctx,runSql,limit,reqKey:Date.now(),dimcode:win.dimcode,isExplain:false,hasRemote:win.hasRemote},{signal,timeout:55000});}
+              try{return await originalPost.call(win.axios,'/dacp/dataquery/runsqls',{...route,runSql,limit,reqKey:Date.now(),dimcode:win.dimcode,isExplain:false,hasRemote:win.hasRemote},{signal,timeout:55000});}
               catch(e){signal.throwIfAborted();throw e;}
-            });
+            },()=>win.axios.get('/dacp/dataps/user/member',{signal,timeout:12000}));
             signal.throwIfAborted();return result.tables[0]!;
           }}).catch(e=>{if(e instanceof AuthenticationError)authExpired=true;throw e;});
         },

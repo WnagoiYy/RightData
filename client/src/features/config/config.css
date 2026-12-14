@@ -93,16 +93,12 @@
   vertical-align: middle;
 }
 
-.rd-config-table .ant-table-thead > tr > th {
-  font-size: 13px;
-}
-
 .rd-config-name-button {
   display: inline-flex;
   max-width: 100%;
   align-items: center;
   gap: 8px;
-  vertical-align: middle;
+  vertical-align: top;
   padding: 0;
   color: inherit;
   font: inherit;
@@ -117,7 +113,6 @@
 
 .rd-config-name-button strong {
   overflow: hidden;
-  font-size: 14px;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -696,33 +691,27 @@
   padding: 8px;
 }
 
-.rd-resource-toolbar {
-  display: flex;
-  flex: 0 0 auto;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 8px 16px;
-}
-
 .rd-resource-toolbar-actions {
+  position: relative;
   display: flex;
-  flex-wrap: wrap;
+  flex: none;
   align-items: center;
-  margin-left: auto;
-  gap: 8px;
+  align-self: flex-end;
+  gap: 4px;
 }
 
-.rd-resource-toolbar > .rd-config-querybar,
-.rd-resource-toolbar > .dashboard-filterbar {
+.resource-action-filters {
+  max-width: min(600px, calc(100vw - 48px));
+  max-height: 65vh;
+  overflow: auto;
+}
+.resource-action-filters .dashboard-filterbar,
+.resource-action-filters .rd-config-querybar {
   display: flex;
-  flex: 1 1 auto;
-  min-width: 0;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: flex-start;
   gap: 8px;
   padding: 0;
-  background: transparent;
   border: 0;
 }
 
@@ -1145,8 +1134,8 @@
 .rd-report-fields .report-align-control { display: flex; }
 .rd-report-fields .report-align-control .ant-radio-button-wrapper { padding: 0 9px; }
 .rd-report-drill-target { max-width: 500px; margin-bottom: 16px; }
-.rd-report-query-settings { display: grid; gap: 20px; margin-top: 20px; }
-.rd-report-query-settings section > strong { display: block; margin-bottom: 12px; font-size: 13px; }
+.rd-report-sort-filter:not([hidden]) { display: grid; gap: 20px; }
+.rd-report-sort-filter > section > strong { display: block; margin-bottom: 12px; }
 .rd-filter-editor { display: grid; gap: 8px; }
 .rd-filter-row { display: flex; gap: 8px; align-items: start; }
 .rd-filter-row > .ant-select { min-width: 140px; }
@@ -1172,14 +1161,27 @@
   .rd-config-param { width: 100%; }
   .rd-config-param > :is(.ant-input, .ant-input-affix-wrapper, .ant-input-number, .ant-select, .ant-picker, .rd-number-range) { flex: 1; width: 0; }
 }
-.rd-report-runtime > .rd-report-querybar {
-  --rd-report-more-width: 34px;
+.rd-report-querybar-slot {
+  --rd-report-control-height: 34px;
+  --rd-report-filter-padding: 10px;
   position: relative;
-  flex: 0 0 auto;
-  flex-flow: row nowrap;
+  flex: 0 0 calc(var(--rd-report-control-height) + 2 * var(--rd-report-filter-padding) + 2px);
+}
+.rd-report-querybar-slot > .rd-report-querybar {
+  position: absolute;
+  inset: 0 0 auto;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--rd-report-filter-padding);
+  overflow-x: auto;
+  padding-block: var(--rd-report-filter-padding);
+}
+.rd-report-querybar[data-expanded="true"] { z-index: 4; }
+.rd-report-filter-row {
+  display: flex;
   align-items: center;
   gap: 8px;
-  overflow-x: auto;
+  min-height: var(--rd-report-control-height);
 }
 .rd-report-filter-inline {
   display: flex;
@@ -1189,8 +1191,8 @@
 }
 .rd-report-filter-actions { display: flex; flex: none; gap: 8px; white-space: nowrap; }
 .rd-report-querybar .rd-report-filter-more {
-  flex: 0 0 var(--rd-report-more-width);
-  width: var(--rd-report-more-width);
+  flex: 0 0 var(--rd-report-control-height);
+  width: var(--rd-report-control-height);
 }
 .rd-report-filter-measure {
   position: absolute;
@@ -1204,13 +1206,11 @@
 .rd-report-filter-measure .rd-config-param::after { content: ''; width: var(--rd-param-width); }
 .rd-report-filter-panel {
   display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 10px;
-  width: min(520px, calc(100vw - 48px));
-  max-height: min(360px, 50vh);
-  overflow: auto;
-  padding: 2px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 20px;
+  max-height: min(360px, 40vh);
+  overflow-y: auto;
 }
 :is(.rd-report-filter-inline, .rd-report-filter-panel) .rd-config-param { width: auto; }
 :is(.rd-report-filter-inline, .rd-report-filter-panel) .rd-config-param > span:first-child {

@@ -27,7 +27,7 @@ export function ReportExportButtons({ name, result, configuredColumns }: { name:
     setExporting(true)
     try {
       const columns = reportExportColumns(result, configuredColumns)
-      const bytes = reportXlsxBytes(result, columns, name)
+      const bytes = await reportXlsxBytes(result, columns, name)
       await saveLocalFile(reportExportFileName(name, 'xlsx'), bytes)
       notification.success({ title: 'Excel 已保存' })
     } catch (cause) {

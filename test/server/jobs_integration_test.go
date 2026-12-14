@@ -111,13 +111,18 @@ func storeImportCSV(t *testing.T, a *app.App, owner, contents string) string {
 
 func createImportAndWait(t *testing.T, a *app.App, user *app.User, key string, spec app.ImportJobSpec) app.Job {
 	t.Helper()
+	return waitForImport(t, a, user, key, spec, 15*time.Second)
+}
+
+func waitForImport(t *testing.T, a *app.App, user *app.User, key string, spec app.ImportJobSpec, timeout time.Duration) app.Job {
+	t.Helper()
 	controller := &app.JobsController{App: a}
 	ctx := userContext(t, user)
 	created, err := controller.CreateImportJob(ctx, &app.CreateImportJobReq{ImportJobSpec: spec, IdempotencyKey: key})
 	if err != nil {
 		t.Fatalf("create import %s: %v", key, err)
 	}
-	deadline := time.Now().Add(15 * time.Second)
+	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		got, readErr := controller.GetJob(ctx, &app.GetJobReq{ID: created.JobID})
 		if readErr != nil {
@@ -199,6 +204,51 @@ func TestCSVImportDistinguishesQuotedNullAndSupportsAllModes(t *testing.T) {
 	}
 }
 
+func TestCSVBatchNullsTypesAndRollback(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareImportDataset(t, a, "batch")
+	user := persistedUser(t, a, "batch-user", "*")
+	db, err := a.DatasetDB(testContext(t), "batch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.Exec(`CREATE TABLE typed(id BIGINT PRIMARY KEY, amount DECIMAL(20,2), day DATE, note VARCHAR, empty_col VARCHAR)`); err != nil {
+		t.Fatal(err)
+	}
+	var csv strings.Builder
+	csv.WriteString("note,day,id,amount,empty_col\n")
+	for i := 1; i <= 2050; i++ {
+		note := `"\N"`
+		if i%2 == 0 {
+			note = `\N`
+		}
+		fmt.Fprintf(&csv, "%s,2026-01-02,%d,9007199254740993.25,\\N\n", note, i)
+	}
+	spec := app.ImportJobSpec{DatasetID: "batch", Table: "typed", Mode: "append", UploadID: storeImportCSV(t, a, user.ID, csv.String())}
+	job := createImportAndWait(t, a, user, app.NewID(), spec)
+	requireJobSucceeded(t, job)
+	var matched int
+	if err = db.DB.QueryRow(`SELECT count(*) FROM typed WHERE amount=9007199254740993.25 AND day=DATE '2026-01-02'
+		AND empty_col IS NULL AND ((id%2=0 AND note IS NULL) OR (id%2=1 AND note='\N'))`).Scan(&matched); err != nil || matched != 2050 {
+		t.Fatalf("typed batch: %d %v", matched, err)
+	}
+	// A failure after a successful batch must also undo the initial deletion.
+	if _, err = db.DB.Exec(`UPDATE typed SET empty_col='untouched' WHERE id=1`); err != nil {
+		t.Fatal(err)
+	}
+	csv.WriteString("bad,2026-01-02,1,1,wrong\n")
+	spec.Mode = "replace_all"
+	spec.UploadID = storeImportCSV(t, a, user.ID, csv.String())
+	job = waitForImport(t, a, user, app.NewID(), spec, 90*time.Second)
+	if job.State != "failed" || !strings.Contains(job.Error, "2052") {
+		t.Fatalf("expected failing logical row 2052, got %s %s", job.State, job.Error)
+	}
+	if err = db.DB.QueryRow(`SELECT count(*) FROM typed WHERE (id=1 AND empty_col='untouched')
+		OR (id<>1 AND empty_col IS NULL)`).Scan(&matched); err != nil || matched != 2050 {
+		t.Fatalf("rollback: %d %v", matched, err)
+	}
+}
+
 func TestCSVImportRejectsMoreThan1024Columns(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "imports-db")
@@ -216,6 +266,83 @@ func TestCSVImportRejectsMoreThan1024Columns(t *testing.T) {
 	})
 	if job.State != "failed" || !strings.Contains(job.Error, "1024") {
 		t.Fatalf("wide CSV did not fail at the documented column limit: state=%s error=%q", job.State, job.Error)
+	}
+}
+
+func TestCSVKeyedBatchCountsAndOrderedFallback(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareImportDataset(t, a, "key-batch")
+	user := persistedUser(t, a, "key-batch-user", "*")
+	db, err := a.DatasetDB(testContext(t), "key-batch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.Exec(`CREATE TABLE parts(region VARCHAR, id INTEGER, amount DECIMAL(20,2), PRIMARY KEY(region,id));
+		INSERT INTO parts SELECT '京',i,10.12 FROM range(1,33) r(i);
+		CREATE TABLE ids(id BIGINT PRIMARY KEY);
+		INSERT INTO ids VALUES(1),(2)`); err != nil {
+		t.Fatal(err)
+	}
+	run := func(table, mode, csv string, keys ...string) app.Job {
+		t.Helper()
+		spec := app.ImportJobSpec{DatasetID: "key-batch", Table: table, Mode: mode, KeyFields: keys, UploadID: storeImportCSV(t, a, user.ID, csv)}
+		return waitForImport(t, a, user, app.NewID(), spec, time.Minute)
+	}
+	check := func(job app.Job, inserted, updated, skipped int) {
+		t.Helper()
+		requireJobSucceeded(t, job)
+		var stats struct{ InsertedRows, UpdatedRows, SkippedRows int }
+		if err := json.Unmarshal(job.Result, &stats); err != nil || stats.InsertedRows != inserted || stats.UpdatedRows != updated || stats.SkippedRows != skipped {
+			t.Fatalf("unexpected counts %+v (%v), want %d %d %d", stats, err, inserted, updated, skipped)
+		}
+	}
+	var csv strings.Builder
+	csv.WriteString("amount,id,region\n")
+	for i := 1; i <= 2050; i++ {
+		fmt.Fprintf(&csv, "9007199254740993.25,%d,京\n", i)
+	}
+	check(run("parts", "merge", csv.String(), "ID", "region"), 2018, 32, 0)
+	var count int
+	if err := db.DB.QueryRow("SELECT count(*) FROM parts WHERE region='京' AND amount=9007199254740993.25").Scan(&count); err != nil || count != 2050 {
+		t.Fatalf("composite merge %d: %v", count, err)
+	}
+	// Matched rows are skipped even if their other values cannot be cast.
+	csv.Reset()
+	csv.WriteString("region,id,amount\n")
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&csv, "京,%d,invalid\n", i)
+	}
+	csv.WriteString("沪,1,\\N\n")
+	check(run("parts", "skip_existing", csv.String(), "region", "id"), 1, 0, 40)
+	if err := db.DB.QueryRow("SELECT count(*) FROM parts WHERE (region='沪' AND amount IS NULL) OR (region='京' AND amount=9007199254740993.25)").Scan(&count); err != nil || count != 2051 {
+		t.Fatalf("skipped rows changed: %d %v", count, err)
+	}
+	csv.Reset()
+	csv.WriteString("id\n")
+	for i := 1; i <= 32; i++ {
+		fmt.Fprintf(&csv, "%d\n", i)
+	}
+	check(run("ids", "merge", csv.String(), "id"), 30, 2, 0)
+	check(run("ids", "skip_existing", csv.String(), "id"), 0, 0, 32)
+	csv.Reset()
+	csv.WriteString("id,segment,note\n")
+	for i := 1; i <= 20; i++ {
+		fmt.Fprintf(&csv, "%d,华北,%d\n", i, i)
+	}
+	check(run("imports", "merge", csv.String()+"01,华南,last\n", "id"), 18, 3, 0)
+	for _, bad := range []struct{ suffix, message string }{
+		{"1,other,invalid\n", "重复键"},
+		{"\\N,other,invalid\n", "键值不能为空"},
+		{"21,\\N,invalid\n", "校验或写入失败"},
+	} {
+		job := run("imports", "merge", csv.String()+bad.suffix, "id")
+		if job.State != "failed" || !strings.Contains(job.Error, "第 22 条") || !strings.Contains(job.Error, bad.message) {
+			t.Fatalf("wrong error: %s %q", job.State, job.Error)
+		}
+		var note string
+		if err := db.DB.QueryRow("SELECT note FROM imports WHERE id=1").Scan(&note); err != nil || note != "last" {
+			t.Fatalf("transaction did not roll back: %q %v", note, err)
+		}
 	}
 }
 
@@ -638,4 +765,129 @@ func TestExportJobRequiresCapabilityAndIgnoresLegacyScopedGrant(t *testing.T) {
 	conflict.Fields = []string{"id"}
 	_, err = controller.CreateExportJob(ctx, &conflict)
 	requireAPIError(t, err, 409, "idempotency_key_reused")
+}
+
+func TestStreamRowsStayIndependentAfterReturn(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareImportDataset(t, a, "rows-db")
+	user := persistedUser(t, a, "stream-owner", "*")
+	ctx := userContext(t, user)
+	db, err := a.DatasetDB(ctx, "rows-db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.ExecContext(ctx, "CREATE TABLE wide_ids AS SELECT 9007199254740993::BIGINT+i AS id, 18446744073709551615::UBIGINT-i::UBIGINT AS uid, (i%2=0) AS active, i::HUGEINT AS huge, i::DECIMAL(30,2) AS amount FROM range(2037) r(i)"); err != nil {
+		t.Fatal(err)
+	}
+	rows := make([][]any, 0, 2037)
+	spec := app.QueryRequest{DatasetID: "rows-db", Table: "wide_ids", Fields: []string{"id", "uid", "active", "huge", "amount"}, OrderBy: []app.Order{{Field: "id"}}}
+	count, err := a.StreamQuery(ctx, spec, "export", nil, func(row []any) error {
+		rows = append(rows, row)
+		return nil
+	})
+	if err != nil || count != 2037 || len(rows) != 2037 {
+		t.Fatalf("stream count %d, stored %d: %v", count, len(rows), err)
+	}
+	for i, row := range rows {
+		if row[0] != fmt.Sprint(9007199254740993+int64(i)) || row[1] != fmt.Sprint(^uint64(0)-uint64(i)) || row[2] != (i%2 == 0) || row[3] != fmt.Sprint(i) || strings.TrimSuffix(fmt.Sprint(row[4]), ".00") != fmt.Sprint(i) {
+			t.Fatalf("row %d changed: %v", i, row)
+		}
+	}
+}
+
+func TestFirstExportStatusWaitIsBoundedAndCancelable(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareImportDataset(t, a, "status-db")
+	owner := persistedUser(t, a, "waiting-owner", "*")
+	ctx := userContext(t, owner)
+	db, err := a.DatasetDB(ctx, "status-db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	controller := &app.JobsController{App: a}
+	// The application lock holds the worker before its first business read.
+	// A status request must still finish at its own deadline.
+	db.Mu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			db.Mu.Unlock()
+		}
+	}()
+	created, err := controller.CreateExportJob(ctx, &app.CreateExportJobReq{
+		ExportJobSpec:  app.ExportJobSpec{DatasetID: "status-db", Table: "imports", Fields: []string{"id"}},
+		IdempotencyKey: "bounded-status",
+	})
+	if err != nil || !created.CanWait {
+		t.Fatalf("receipt %v: %v", created, err)
+	}
+	wait := &app.GetJobReq{ID: created.JobID, WaitMS: 55}
+	start := time.Now()
+	pending, err := controller.GetJob(ctx, wait)
+	if err != nil || time.Since(start) < 50*time.Millisecond || (pending.State != "queued" && pending.State != "running") {
+		t.Fatalf("expected a bounded wait on a pending job: %v, %v", pending, err)
+	}
+	expiring, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+	defer stop()
+	if _, err = controller.GetJob(expiring, &app.GetJobReq{ID: created.JobID, WaitMS: 60000}); err != context.DeadlineExceeded {
+		t.Fatalf("status request ignored caller deadline: %v", err)
+	}
+	db.Mu.Unlock()
+	locked = false
+	for range 20 {
+		got, err := controller.GetJob(ctx, &app.GetJobReq{ID: created.JobID, WaitMS: 1400})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != "running" && got.State != "queued" {
+			requireJobSucceeded(t, got.Job)
+			return
+		}
+	}
+	t.Fatal("worker did not finish after the waiting request was canceled")
+}
+
+func TestCSVKeyedImportBatchesPreserveCountsAndLateError(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareImportDataset(t, a, "batch-counts")
+	user := persistedUser(t, a, "batch-counts-owner", "*")
+	db, err := a.DatasetDB(userContext(t, user), "batch-counts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.Exec("CREATE TABLE priced(id BIGINT PRIMARY KEY, amount DECIMAL(24,4))"); err != nil {
+		t.Fatal(err)
+	}
+	var csv strings.Builder
+	csv.WriteString("id,amount\n")
+	for i := 1; i <= 2051; i++ {
+		fmt.Fprintf(&csv, "%d,%d.8750\n", i, i)
+	}
+	for _, mode := range []string{"merge", "skip_existing"} {
+		if _, err = db.DB.Exec("DELETE FROM priced; INSERT INTO priced SELECT i,0 FROM range(1,2052,2) r(i)"); err != nil {
+			t.Fatal(err)
+		}
+		spec := app.ImportJobSpec{DatasetID: "batch-counts", Table: "priced", Mode: mode, KeyFields: []string{"id"}, UploadID: storeImportCSV(t, a, user.ID, csv.String())}
+		job := waitForImport(t, a, user, app.NewID(), spec, time.Minute)
+		requireJobSucceeded(t, job)
+		var stats struct{ InsertedRows, UpdatedRows, SkippedRows int }
+		if err = json.Unmarshal(job.Result, &stats); err != nil || stats.InsertedRows != 1025 || stats.UpdatedRows+stats.SkippedRows != 1026 ||
+			(mode == "merge" && stats.SkippedRows != 0) || (mode == "skip_existing" && stats.UpdatedRows != 0) {
+			t.Fatalf("incorrect %s stats: %+v, %v", mode, stats, err)
+		}
+		// Bad non-key value at the end must roll back changes to previous batches.
+		_, err = db.DB.Exec("DELETE FROM priced; INSERT INTO priced VALUES (1,9007199254740993.1250)")
+		if err != nil {
+			t.Fatal(err)
+		}
+		spec.UploadID = storeImportCSV(t, a, user.ID, csv.String()+"2052,not-a-number\n")
+		job = waitForImport(t, a, user, app.NewID(), spec, 2*time.Minute)
+		if job.State != "failed" || !strings.Contains(job.Error, "2053") {
+			t.Fatalf("bad %s failure: %s %q", mode, job.State, job.Error)
+		}
+		var total, kept int
+		if err = db.DB.QueryRow("SELECT count(*),countif(id=1 AND amount=9007199254740993.1250) FROM priced").Scan(&total, &kept); err != nil || total != 1 || kept != 1 {
+			t.Fatalf("%s rollback: total=%d kept=%d err=%v", mode, total, kept, err)
+		}
+	}
 }

@@ -11,7 +11,7 @@ for (const datasets of [null, []]) {
     control.datasets = datasets;
     await page.goto('/#overview');
     await expect(page.locator('.overview-workspace')).toBeVisible();
-    await expect(page.getByText('暂无可访问的数据集', { exact: true })).toBeVisible();
+    await expect(page.getByText('暂无上新', { exact: true })).toBeVisible();
     await expect(page.getByText('页面加载失败', { exact: true })).toHaveCount(0);
 
     for (const route of ['data', 'import']) {

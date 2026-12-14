@@ -9,9 +9,9 @@ test('all menu layouts keep labeled filters left and scroll records beneath fixe
   const listRoutes = ['users', 'roles', 'menus', 'connections', 'queries', 'reports', 'dashboards', 'bulletins', 'screen-resources', 'files', 'access-log', 'relay-log', 'query-log', 'import-log', 'export-log'];
   for (const route of listRoutes) {
     await page.goto(`/#${route}`);
-    const toolbar = page.locator('.app-content .toolbar');
+    const toolbar = page.locator('.keep-alive-page:not([hidden]) .toolbar');
     await expect(toolbar).toBeVisible();
-    await expect(page.locator('.app-content .workspace-table')).toBeVisible();
+    await expect(page.locator('.keep-alive-page:not([hidden]) .workspace-table')).toBeVisible();
     await expect(page.locator('.app-content .ant-alert-error')).toHaveCount(0);
     const filter = toolbar.locator('.filter-field').first();
     await expect(filter).toBeVisible();
@@ -26,7 +26,7 @@ test('all menu layouts keep labeled filters left and scroll records beneath fixe
     await page.screenshot({ path: `../test/results/layout-${route}.png` });
   }
   await page.goto('/#access-log');
-  const table = page.locator('.workspace-table');
+  const table = page.locator('.keep-alive-page:not([hidden]) .workspace-table');
   const headerBefore = await table.locator('.ant-table-header').boundingBox();
   const body = table.locator('.ant-table-body');
   expect(await body.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true);
@@ -38,7 +38,7 @@ test('all menu layouts keep labeled filters left and scroll records beneath fixe
     await expect(page.locator('.app-content')).toBeVisible();
     if (route === 'data') await expect(page.getByRole('button', { name: /查询$/ })).toBeEnabled();
     if (route === 'import') await expect(page.getByRole('button', { name: '导入记录', exact: true })).toBeVisible();
-    if (route === 'databases') await expect(page.locator('.workspace-table')).toBeVisible();
+    if (route === 'databases') await expect(page.locator('.keep-alive-page:not([hidden]) .workspace-table')).toBeVisible();
     await expect(page.getByPlaceholder('任务 ID')).toHaveCount(0);
     await page.screenshot({ path: `../test/results/layout-${route}.png` });
   }
@@ -87,7 +87,7 @@ test('放弃草稿后切换菜单不再重复提示', async ({ page }) => {
   await create.click();
   await page.getByLabel('通报名称', { exact: true }).fill('后台保留的草稿');
   await page.evaluate(() => { location.hash = '#overview'; });
-  await expect(page.getByText('我的报表与看板', { exact: true })).toBeVisible();
+  await expect(page.getByText('最近七天访问用户数', { exact: true })).toBeVisible();
   await report.click();
   await expect(page.getByRole('navigation').getByText('权益日常明细', { exact: true })).toBeVisible();
   await expect(warning).toHaveCount(0);
@@ -134,7 +134,14 @@ test('compact layouts keep fields and actions reachable', async ({ page }) => {
         const stage = await page.locator('.rd-import-stage').boundingBox();
         if (size.width < 960) expect(stage.y).toBeGreaterThan(form.y + form.height);
       }
-      else await expect(page.locator('.workspace-table')).toBeVisible();
+      else {
+        const table = page.locator('.keep-alive-page:not([hidden]) .workspace-table');
+        await expect(table).toBeVisible();
+        if (route === 'databases') {
+          await expect(table.locator('.ant-table-row').first()).toBeVisible();
+          expect((await table.boundingBox()).height).toBeGreaterThan(100);
+        }
+      }
       expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth), `${route}/${size.width}`).toBeLessThanOrEqual(2);
       await page.screenshot({ path: `../test/results/layout-${route}-${size.width}.png` });
     }

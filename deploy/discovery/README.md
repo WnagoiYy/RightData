@@ -27,13 +27,12 @@ Registration uses `PUT /v1/instances/{instanceId}/nodes/{endpointId}`:
   "protocol": "rightdata/relay/1",
   "endpointId": "<64 lowercase hex characters>",
   "directAddresses": ["192.168.1.20:4433", "[2001:db8::20]:4433"],
-  "relayUrl": "https://relay.example.com",
   "expiresAt": 1790000000000,
   "signature": "<standard padded Base64>"
 }
 ```
 
-Direct addresses must be sorted, unique numeric IP socket strings. Loopback and private addresses are valid. Hostnames are rejected and the service never resolves DNS for direct addresses. `relayUrl` is optional and must be HTTPS without embedded credentials or a fragment.
+Direct addresses must be sorted, unique numeric IP socket strings. Loopback and private addresses are valid. Hostnames are rejected and the service never resolves DNS for direct addresses. The registry rejects `relayUrl` and does not relay business traffic.
 
 Unregister with `DELETE` on the same endpoint path and body:
 
@@ -66,7 +65,6 @@ Canonical JSON sorts object keys by Unicode code point, preserves array order, u
       "protocol": "rightdata/relay/1",
       "endpointId": "<endpoint id>",
       "directAddresses": ["192.168.1.20:4433"],
-      "relayUrl": "https://relay.example.com/",
       "expiresAt": 1790000060000
     }
   ]
@@ -79,7 +77,7 @@ Nodes are sorted by endpoint ID. Signatures are never returned. `GET /healthz` i
 
 发现服务只返回短租约节点，不发布健康度或负载。客户端网络服务在本机内存中维护每个节点的连接质量：成功建立后端隧道会更新连接延迟 EWMA，活动隧道计入当前 in-flight 负载，连接失败会触发从 250 毫秒开始、最长 8 秒的指数退避。
 
-每次需要 peer 路径时，客户端从未处于退避期的节点中选择“延迟 EWMA + in-flight 负载惩罚”最低者；同分时按 endpoint ID 稳定排序。单次请求最多尝试 3 个不同节点，并继续受 8 秒总连接截止时间约束。失败节点在退避期结束后会重新参与选择，成功后清除连续失败状态。统计不写入发现协议、不跨进程持久化，也不改变 `allowPublicRelay`：关闭公网 relay 时仍只使用发现结果中的直连地址。
+每次需要 peer 路径时，客户端从未处于退避期的节点中选择“延迟 EWMA + in-flight 负载惩罚”最低者；同分时按 endpoint ID 稳定排序。单次请求最多尝试 3 个不同节点，并继续受 8 秒总连接截止时间约束。失败节点在退避期结束后会重新参与选择，成功后清除连续失败状态。统计不写入发现协议，也不跨进程持久化。客户端只连接发现结果中的内网节点，旧配置中的 `allowPublicRelay` 不再生效。
 
 桌面客户端发往本机代理的业务请求使用 HTTP/1，并且不保留空闲连接。单个请求及流式响应在同一条隧道上完成；下一个独立请求会新建代理隧道，让网络服务重新按当前健康、延迟和负载评分选择节点。
 

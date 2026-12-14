@@ -18,18 +18,21 @@ test('login has no preset credentials, defaults to remember, and handles invalid
   expect(control.requests.filter(request => request.command === 'auth_login')).toHaveLength(1);
   await page.getByLabel('密码', { exact: true }).fill('correct-test-password');
   await login.click();
-  await expect(page.getByText('我的报表与看板', { exact: true })).toBeVisible();
+  await expect(page.getByText('最近七天访问用户数', { exact: true })).toBeVisible();
   expect(control.requests.filter(request => request.command === 'auth_login')[1]).toMatchObject({ username: 'admin', password: 'correct-test-password', remember: false });
   const storage = await page.evaluate(() => ({ local: { ...localStorage }, session: { ...sessionStorage } }));
   expect(JSON.stringify(storage)).not.toContain('password');
   await page.screenshot({ path: '../test/results/client-overview.png', fullPage: true });
 });
 
-test('connection settings available before login; public business relay is opt-in', async ({ page }) => {
+test('connection settings are available after login only; public relay is disabled', async ({ page }) => {
   const control = await installNativeMock(page, { authenticated: false });
   await page.goto('/');
-  await page.getByRole('button', { name: '连接设置', exact: true }).click();
-  await expect(page.getByRole('checkbox', { name: '允许公网业务中继' })).not.toBeChecked();
+  await expect(page.getByRole('button', { name: '连接设置', exact: true })).toHaveCount(0);
+  control.authenticated = true;
+  await page.reload();
+  await page.locator('.connection-button').click();
+  await expect(page.getByRole('checkbox', { name: '允许公网业务中继' })).toHaveCount(0);
   await expect(page.getByLabel('节点发现地址')).toHaveValue('rd1:' + Buffer.from('https://39.106.128.14').toString('base64url'));
   await expect(page.getByLabel('服务端地址')).toHaveValue('rd1:aHR0cDovLzEyNy4wLjAuMTo4MDAz');
   await page.getByLabel('服务端地址').fill('http://127.0.0.1:18003');
@@ -37,7 +40,7 @@ test('connection settings available before login; public business relay is opt-i
   await expect(page.getByRole('dialog')).not.toBeVisible();
   expect(control.settings.serverUrl).toBe('http://127.0.0.1:18003');
   expect(control.settings.allowPublicRelay).toBe(false);
-  await page.getByRole('button', { name: '连接设置', exact: true }).click();
+  await page.locator('.connection-button').click();
   await expect(page.getByLabel('服务端地址')).toHaveValue('rd1:' + Buffer.from('http://127.0.0.1:18003').toString('base64url'));
   await page.getByLabel('服务端地址').fill('rd1:%%%');
   await page.getByRole('button', { name: '保存并连接' }).click();
@@ -53,9 +56,10 @@ test('connection settings available before login; public business relay is opt-i
 
 test('connection dialog uses the native release address', async ({ page }) => {
   const control = await installNativeMock(page, { authenticated: false });
+  control.authenticated = true;
   control.settings.serverUrl = 'http://192.168.3.30:8003';
   await page.goto('/');
-  await page.getByRole('button', { name: '连接设置', exact: true }).click();
+  await page.locator('.connection-button').click();
   await expect(page.getByLabel('服务端地址')).toHaveValue('rd1:' + Buffer.from(control.settings.serverUrl).toString('base64url'));
   await expect(page.getByLabel('节点发现地址')).toHaveValue('rd1:' + Buffer.from(control.settings.discoveryUrl).toString('base64url'));
   expect(control.requests.some(request => request.command === 'transport_configure')).toBe(false);
@@ -108,7 +112,7 @@ test('logged-out startup shows login while connection warms and reuses that prob
   expect(control.requests.filter(request => request.command === 'auth_login')).toHaveLength(0);
 
   releaseProbe();
-  await expect(page.getByText('我的报表与看板', { exact: true })).toBeVisible();
+  await expect(page.getByText('最近七天访问用户数', { exact: true })).toBeVisible();
   expect(control.requests.filter(request => request.command === 'transport_probe')).toHaveLength(1);
   expect(control.requests.filter(request => request.command === 'auth_login')).toHaveLength(1);
 });
@@ -180,10 +184,85 @@ test('small viewport keeps navigation and content reachable without page overflo
   await installNativeMock(page);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto('/');
-  await expect(page.getByText('我的报表与看板', { exact: true })).toBeVisible();
+  await expect(page.getByText('最近七天访问用户数', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: '打开菜单' }).click();
   await expect(page.getByRole('dialog')).toBeVisible();
+  const group = page.getByRole('menuitem', { name: /数据管理$/ });
+  if (await group.getAttribute('aria-expanded') !== 'true') await group.click();
   await expect(page.getByRole('menuitem', { name: '数据查询' })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
   await page.screenshot({ path: '../test/results/client-compact.png', fullPage: true });
+});
+
+test('修改密码按需打开，校验失败不提交，取消后清空并在成功后退出', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const path = '/api/v1/auth/password';
+  control.requestHandlers = new Map([[path, () => ({})]]);
+  const submissions = () => control.requests.filter(request => request.path === path);
+  await page.goto('/');
+  const open = async () => {
+    await page.getByRole('button', { name: /联调管理员/ }).hover();
+    await page.getByRole('menuitem', { name: '修改密码' }).click();
+  };
+  const dialog = page.getByRole('dialog', { name: '修改密码' });
+  const current = dialog.getByLabel('当前密码', { exact: true });
+  const password = dialog.getByLabel('新密码', { exact: true });
+  const repeat = dialog.getByLabel('确认新密码', { exact: true });
+  const confirm = dialog.getByRole('button', { name: /确\s*定/ });
+  await open();
+  await current.fill('old-test-only');
+  await password.fill('new-test-only');
+  await repeat.fill('different-test');
+  await confirm.click();
+  await expect(dialog.getByText('两次密码不一致')).toBeVisible();
+  expect(submissions()).toHaveLength(0);
+  await dialog.getByRole('button', { name: /取\s*消/ }).click();
+  await open();
+  await expect(current).toHaveValue('');
+  await expect(password).toHaveValue('');
+  await expect(repeat).toHaveValue('');
+  await current.fill('old-test-only');
+  await password.fill('new-test-only');
+  await repeat.fill('new-test-only');
+  await confirm.click();
+  await expect(page.getByRole('heading', { name: '用户登录' })).toBeVisible();
+  expect(submissions()).toHaveLength(1);
+  expect(submissions()[0]).toMatchObject({ method: 'PUT', body: { oldPassword: 'old-test-only', newPassword: 'new-test-only' } });
+  expect(submissions()[0].body).not.toHaveProperty('confirmPassword');
+  expect(control.requests.filter(request => request.command === 'auth_logout')).toHaveLength(1);
+});
+
+test('菜单悬停和键盘聚焦预热本地模块，进入页面后才读业务数据', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const paths = [];
+  page.on('request', request => paths.push(new URL(request.url()).pathname));
+  const count = name => paths.filter(path => new RegExp('/' + name + '(?:-.*\\.js|\\.tsx)$').test(path)).length;
+  await page.goto('/#overview');
+  await expect(page.locator('.overview-workspace')).toBeVisible();
+  await page.getByRole('menuitem', { name: /数据管理$/ }).click();
+  const flow = page.getByRole('menuitem', { name: '流程开发', exact: true });
+  await expect(flow).toBeVisible();
+  await expect(page.locator('.side-menu .ant-motion-collapse')).toHaveCount(0);
+  await Promise.all([
+    page.waitForRequest(request => /\/CollectorWorkspace(?:-.*\.js|\.tsx)$/.test(new URL(request.url()).pathname)),
+    flow.hover(),
+  ]);
+  expect(count('CollectorWorkspace')).toBe(1);
+  expect(control.requests.some(request => request.path === '/api/v1/data-connections')).toBe(false);
+  await flow.click();
+  await expect(page.getByRole('button', { name: '新建流程' })).toBeVisible();
+  expect(count('CollectorWorkspace')).toBe(1);
+  await page.getByRole('menuitem', { name: /应用配置$/ }).click();
+  const board = page.getByRole('menuitem', { name: '看板管理', exact: true });
+  await Promise.all([
+    page.waitForRequest(request => /\/ConfigWorkspace(?:-.*\.js|\.tsx)$/.test(new URL(request.url()).pathname)),
+    board.focus(),
+  ]);
+  expect(count('ConfigWorkspace')).toBe(1);
+  expect(control.requests.some(request => request.path?.startsWith('/api/v1/configs'))).toBe(false);
+  await board.press('Enter');
+  await expect(page.locator('.rd-config-name-button').first()).toBeVisible();
+  await expect.poll(() => count('DashboardStudio')).toBe(1);
+  expect(count('ConfigWorkspace')).toBe(1);
+  expect(control.requests.filter(request => request.path === '/api/v1/configs?kind=dashboard')).toHaveLength(1);
 });

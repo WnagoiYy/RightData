@@ -19,6 +19,7 @@ if ($MirrorOnly) {
     & "$PSScriptRoot/github/mirror-release.ps1" -Version $version -WaitMinutes $CiWaitMinutes
     return
 }
+& "$PSScriptRoot/server/prepare-https.ps1" -SshConfig $SshConfig
 $output = Join-Path $project "test/artifacts/release-$version"
 New-Item -ItemType Directory -Force $output | Out-Null
 

@@ -1,19 +1,29 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, Empty, Progress, Skeleton, Table, Tooltip } from 'antd'
-import { BarChart, GaugeChart, LineChart, PieChart } from 'echarts/charts'
-import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
-import { init, use as registerECharts, type EChartsCoreOption } from 'echarts/core'
-import { CanvasRenderer } from 'echarts/renderers'
-import { LabelLayout } from 'echarts/features'
+import { onDemand } from '../../components/onDemand'
+import { memo } from 'react'
+import { Alert, Empty, Progress, Skeleton, Tooltip } from 'antd'
 import type { DashboardWidget, DashboardWidgetResult } from './dashboard-types'
-import { dashboardColumnFormat, dashboardColumnWidths, formatDashboardMetric, formatDashboardValue, interpolateDashboardText } from './dashboard-utils'
-import { dashboardAnalysisOption } from './dashboard-chart-options'
+import { formatDashboardMetric, formatDashboardValue, interpolateDashboardText } from './dashboard-utils'
 import { dashboardChartPalette } from './dashboard-chart-theme'
 import { dashboardShelfPlans, dashboardShelves, metricNames } from './dashboard-shelves'
-import { LegacyDashboardWidgetView } from './DashboardRenderer'
 import type { DashboardWidget as LegacyWidget } from './types'
 
-registerECharts([BarChart, LineChart, PieChart, GaugeChart, GridComponent, LegendComponent, TooltipComponent, LabelLayout, CanvasRenderer])
+const placeholder = <Skeleton active paragraph={{ rows: 3 }} title={false} />
+const DashboardChart = onDemand(async () => (await import('./DashboardChart')).default, placeholder)
+const TableWidget = onDemand(async () => (await import('./DashboardTableWidget')).DashboardTableWidget, placeholder)
+const LegacyDashboardWidgetView = onDemand(async () => (await import('./DashboardRenderer')).LegacyDashboardWidgetView, placeholder)
+
+// Load the renderers used by this dashboard alongside its data. Capturing
+// an image waits for all visible widget types, including older definitions.
+export function dashboardWidgetPreload(widgets: DashboardWidget[]) {
+  const loaders = new Set<() => Promise<unknown>>()
+  for (const widget of widgets) {
+    if (!widget.source && widget.definitionId) loaders.add(LegacyDashboardWidgetView.preload)
+    else if (widget.type === 'table') loaders.add(TableWidget.preload)
+    else if (widget.type === 'pie' || widget.type === 'gauge' ||
+      ((widget.type === 'bar' || widget.type === 'line') && widget.analysis?.version === 2)) loaders.add(DashboardChart.preload)
+  }
+  if (loaders.size) return () => Promise.all(Array.from(loaders, preload => preload()))
+}
 
 type Props = {
   widget: DashboardWidget
@@ -30,105 +40,6 @@ function rowsFrom(result?: DashboardWidgetResult) {
 function numericValue(value: unknown) {
   const numeric = Number(value)
   return Number.isFinite(numeric) ? numeric : 0
-}
-
-type ChartSize = { width: number; height: number }
-
-function EChart({ optionFactory }: { optionFactory: (size: ChartSize) => EChartsCoreOption }) {
-  const ref = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<ReturnType<typeof init>>(null)
-  const optionFactoryRef = useRef(optionFactory)
-  optionFactoryRef.current = optionFactory
-
-  useEffect(() => {
-    if (!ref.current) return
-    const chart = init(ref.current, undefined, {
-      renderer: 'canvas',
-      devicePixelRatio: Math.min(3, Math.max(2, window.devicePixelRatio || 1)),
-    })
-    chartRef.current = chart
-    const element = ref.current
-    const render = () => {
-      chart.resize()
-      chart.setOption(optionFactoryRef.current({ width: element.clientWidth, height: element.clientHeight }), { notMerge: true, lazyUpdate: true })
-    }
-    render()
-    const observer = new ResizeObserver(render)
-    observer.observe(element)
-    return () => {
-      observer.disconnect()
-      chart.dispose()
-      chartRef.current = null
-    }
-  }, [])
-
-  useEffect(() => {
-    const element = ref.current
-    const chart = chartRef.current
-    if (!element || !chart) return
-    chart.setOption(optionFactory({ width: element.clientWidth, height: element.clientHeight }), { notMerge: true, lazyUpdate: true })
-  }, [optionFactory])
-
-  return <div ref={ref} className="dashboard-chart" />
-}
-
-function ChartWidget({ widget, result }: { widget: DashboardWidget; result?: DashboardWidgetResult }) {
-  const labels = useMemo(() => rowsFrom(result).map((row) => String(row.dimension ?? '--')), [result])
-  const values = useMemo(() => rowsFrom(result).map((row) => numericValue(row.value)), [result])
-  const optionFactory = useCallback((size: ChartSize): EChartsCoreOption => {
-    const compact = size.width < 520 || size.height < 260
-    const textColor = '#526079'
-    if (widget.type === 'pie') {
-      return {
-        tooltip: { trigger: 'item', confine: true },
-        series: [{
-          type: 'pie',
-          radius: compact ? ['38%', '66%'] : ['42%', '72%'],
-          center: ['50%', '50%'],
-          itemStyle: { borderColor: '#fff', borderWidth: 2 }, label: { show: false },
-          data: labels.map((name, index) => ({ name, value: values[index] })),
-        }],
-        color: dashboardChartPalette(widget),
-      }
-    }
-    if (widget.type === 'gauge') {
-      const value = values[0] ?? 0
-      return {
-        series: [{
-          type: 'gauge', min: 0, max: widget.gaugeMax && widget.gaugeMax > 0 ? widget.gaugeMax : 100,
-          radius: '88%', center: ['50%', '56%'],
-          axisLine: { lineStyle: { width: 12, color: [[1, '#e8eef8']] } },
-          progress: { show: true, width: 12, itemStyle: { color: widget.color } },
-          axisTick: { show: false }, splitLine: { show: false }, axisLabel: { show: false }, pointer: { show: false },
-          detail: { valueAnimation: true, offsetCenter: [0, '8%'], formatter: formatDashboardValue(value, widget.valueFormat), color: '#172554', fontSize: compact ? 22 : 26, fontWeight: 700 },
-          title: { show: true, offsetCenter: [0, '48%'], color: textColor, fontSize: compact ? 11 : 13 },
-          data: [{ value, name: labels[0] || widget.title }],
-        }],
-      }
-    }
-    return {}
-  }, [labels, values, widget])
-  const chart = <div className="dashboard-pie-chart-area"><EChart optionFactory={optionFactory} /></div>
-  if (widget.type !== 'pie' || !widget.showLegend) return chart
-
-  const legendPosition = widget.legendPosition ?? 'bottom'
-  const legend = (
-    <div className="dashboard-pie-legend">
-      {labels.map((label, index) => (
-        <span className="dashboard-pie-legend-item" key={`${label}-${index}`} title={label}>
-          <i style={{ backgroundColor: dashboardChartPalette(widget)[index % dashboardChartPalette(widget).length] }} />
-          <b>{label}</b>
-        </span>
-      ))}
-    </div>
-  )
-  return (
-    <div className={`dashboard-pie-layout legend-${legendPosition}`}>
-      {(legendPosition === 'top' || legendPosition === 'left') && legend}
-      {chart}
-      {(legendPosition === 'bottom' || legendPosition === 'right') && legend}
-    </div>
-  )
 }
 
 function ProgressWidget({ widget, result }: { widget: DashboardWidget; result?: DashboardWidgetResult }) {
@@ -162,9 +73,8 @@ function AnalysisMeta({ meta }: { meta: DashboardWidgetResult['meta'] }) {
 }
 
 function AnalysisWidget({ widget, result, showMeta = true }: { widget: DashboardWidget; result: DashboardWidgetResult; showMeta?: boolean }) {
-  const optionFactory = useCallback((size: ChartSize) => dashboardAnalysisOption(widget, result, size), [widget, result])
   return <div className="dashboard-analysis-widget">
-    <div className="dashboard-analysis-plot">{!result.categories?.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="所选周期暂无数据" /> : widget.type === 'progress' ? <ProgressWidget widget={widget} result={result} /> : <EChart optionFactory={optionFactory} />}</div>
+    <div className="dashboard-analysis-plot">{!result.categories?.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="所选周期暂无数据" /> : widget.type === 'progress' ? <ProgressWidget widget={widget} result={result} /> : <DashboardChart widget={widget} result={result} />}</div>
     {showMeta && <AnalysisMeta meta={result.meta} />}
   </div>
 }
@@ -203,34 +113,7 @@ function ShelfAnalysisWidget({ widget, result }: { widget: DashboardWidget; resu
   return <div className="dashboard-shelf-plots"><div className="dashboard-metric-columns">{plans.filter(plan => plan.shelf === 'columns').map(plan => group(plan.metric.id))}</div><div className="dashboard-metric-rows">{plans.filter(plan => plan.shelf === 'rows').map(plan => group(plan.metric.id))}</div><AnalysisMeta meta={meta} /></div>
 }
 
-function TableWidget({ widget, result }: { widget: DashboardWidget; result?: DashboardWidgetResult }) {
-  const containerRef = useRef<HTMLDivElement>(null)
-  const [bodyHeight, setBodyHeight] = useState(120)
-  const rows = rowsFrom(result)
-  const dataSource = rows.map((row, index) => ({ ...row, __dashboardRowKey: String(index) }))
-  const widths = dashboardColumnWidths(widget, (result?.columns ?? []).map((column) => column.name))
-  const totalWidth = Object.values(widths).reduce((sum, width) => sum + width, 0)
-  const columns = (result?.columns ?? []).map((column) => ({
-    title: column.label || column.name,
-    dataIndex: column.name,
-    key: column.name,
-    width: `${(widths[column.name] / (totalWidth || 100)) * 100}%`,
-    ellipsis: true,
-    render: (value: unknown) => formatDashboardValue(value, dashboardColumnFormat(widget, column.name)),
-  }))
-  useEffect(() => {
-    const element = containerRef.current
-    if (!element) return
-    const update = () => setBodyHeight(Math.max(40, Math.floor(element.clientHeight - 38)))
-    update()
-    const observer = new ResizeObserver(update)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [])
-  return <div ref={containerRef} className="dashboard-table-widget"><Table style={{ width: `${totalWidth}%` }} tableLayout="fixed" size="small" rowKey="__dashboardRowKey" columns={columns} dataSource={dataSource} pagination={false} scroll={{ y: bodyHeight }} /></div>
-}
-
-export function DashboardWidgetView({ widget, result, loading, preview, filterValues = {} }: Props) {
+export const DashboardWidgetView = memo(function DashboardWidgetView({ widget, result, loading, preview, filterValues = {} }: Props) {
   if (!widget.source && widget.definitionId) {
     const legacy = { ...widget, type: widget.type === 'kpi' ? 'metric' : widget.type, valueFormat: widget.valueFormat === 'decimal' ? 'number' : widget.valueFormat === 'auto' ? 'compact' : widget.valueFormat } as unknown as LegacyWidget
     return <div className="rd-dashboard-legacy-widget"><LegacyDashboardWidgetView widget={legacy} result={result?.legacyResult} loading={!!loading} style={{ height: '100%', minHeight: 0 }} /></div>
@@ -270,7 +153,5 @@ export function DashboardWidgetView({ widget, result, loading, preview, filterVa
     )
   }
   if (widget.type === 'table') return <TableWidget widget={widget} result={result} />
-  return <ChartWidget widget={widget} result={result} />
-}
-
-
+  return <DashboardChart widget={widget} result={result} />
+})

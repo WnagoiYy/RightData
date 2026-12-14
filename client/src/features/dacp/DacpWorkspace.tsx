@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { AccountOverlay } from '../../lib/page-visibility';
 import { App } from 'antd';
 import { errorMessage, native } from '../../lib/api';
 import './dacp.css';
@@ -7,7 +8,9 @@ type DacpBounds = { x: number; y: number; width: number; height: number };
 
 export default function DacpWorkspace({ active = true }: { active?: boolean }) {
   const { notification } = App.useApp();
+  const [credentialVersion, setCredentialVersion] = useState(0);
   const [embedded, setEmbedded] = useState(false);
+  const covered = useContext(AccountOverlay);
   const hostRef = useRef<HTMLDivElement>(null);
   const embeddedRef = useRef(false);
   const openingRef = useRef(false);
@@ -57,21 +60,16 @@ export default function DacpWorkspace({ active = true }: { active?: boolean }) {
   }, [resize]);
 
   useEffect(() => {
-    if (!active) {
-      embeddedRef.current = false;
-      lastBounds.current = undefined;
-      setEmbedded(false);
-      void native('dacp_close').catch(() => {});
-      return;
-    }
-    if (!embeddedRef.current) return;
+    if (!embedded) return;
+    const visible = active && !covered;
+    void native('dacp_set_visible', { visible }).catch(() => {});
+    if (!visible) return;
     lastBounds.current = undefined;
-    void native('dacp_set_visible', { visible: true }).catch(() => {});
     void resize();
-  }, [active, resize]);
+  }, [active, covered, embedded, resize]);
 
   useEffect(() => {
-    if (!active || openingRef.current || embeddedRef.current) return;
+    if (!active || embedded || openingRef.current || embeddedRef.current) return;
     let alive = true;
     let frame: number | undefined;
     openingRef.current = true;
@@ -104,9 +102,20 @@ export default function DacpWorkspace({ active = true }: { active?: boolean }) {
       openingRef.current = false;
       if (frame !== undefined) window.cancelAnimationFrame(frame);
     };
-  }, [active, notification, readBounds, resize]);
+  }, [active, embedded, credentialVersion, notification, readBounds, resize]);
+
+  useEffect(() => {
+    const reset = () => {
+      embeddedRef.current = false;
+      setEmbedded(false);
+      setCredentialVersion(value => value + 1);
+    };
+    window.addEventListener('rightdata:dacp-credential', reset);
+    return () => window.removeEventListener('rightdata:dacp-credential', reset);
+  }, []);
 
   useEffect(() => () => {
+    if (!embeddedRef.current) return;
     embeddedRef.current = false;
     if (resizeFrame.current !== undefined) window.cancelAnimationFrame(resizeFrame.current);
     void native('dacp_close').catch(() => {});

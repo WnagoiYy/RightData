@@ -56,6 +56,18 @@ func TestLogNamesResolveExistingReferencesWithoutManagementPermissions(t *testin
 	if len(logs.Items) != 4 {
 		t.Fatalf("unexpected log count: %d", len(logs.Items))
 	}
+	for _, kind := range []string{"import", "export"} {
+		for offset := 0; offset < 2; offset++ {
+			page, err := controller.Logs(readerCtx, &app.AuditReq{Category: "job", JobKind: kind, Limit: 1, Offset: offset})
+			if err != nil || len(page.Items) != 1 {
+				t.Fatalf("%s log page %d: %#v, %v", kind, offset, page, err)
+			}
+			action := page.Items[0].Action
+			if action != "submit_"+kind && !(kind == "export" && action == "download") {
+				t.Fatalf("unexpected action on %s log page %d: %s", kind, offset, action)
+			}
+		}
+	}
 	for _, item := range logs.Items {
 		if item.Target == "removed-job" {
 			if item.TargetName != "任务详情不可用" || item.ActorID != "deleted-user" {

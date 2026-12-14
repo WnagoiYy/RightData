@@ -48,7 +48,7 @@ try {
     window.__TAURI_INTERNALS__.invoke = (command, args) => {
       if (command === 'api_request') return window.__fixRequest(args.request);
       if (command === 'api_download_read') return window.__fixDownload(args.request);
-      if (command === 'desktop_save_file') return window.__fixSave(args.request);
+      if (command === 'desktop_save_file') return window.__fixSave(window.__rightdataFileRequest(args));
       if (command === 'export_event_enqueue') return window.__fixEvent(args.request);
       return original(command, args);
     };

@@ -10,6 +10,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"hash/maphash"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -58,16 +60,21 @@ func (a *App) UserByID(ctx context.Context, id string) (*User, error) {
 }
 
 type sessionContextKey struct{}
+type meContextKey struct{}
 
-func (a *App) authenticate(ctx context.Context, token string) (context.Context, error) {
-	var id, user string
-	err := a.DB.QueryRowContext(ctx, "SELECT id,user_id FROM sessions WHERE access_hash=? AND NOT revoked AND access_expires>?", tokenHash(token), time.Now().UTC()).Scan(&id, &user)
-	if err != nil {
+func (a *App) authenticate(ctx context.Context, token string, includeRevision bool) (context.Context, error) {
+	a.authMu.RLock()
+	defer a.authMu.RUnlock()
+	var id, revision string
+	u, err := scanUser(a.sessionUser.QueryRowContext(ctx, tokenHash(token), time.Now().UTC()), &id, &revision)
+	if err != nil || u.Disabled {
 		return ctx, Error(401, "unauthenticated", "登录已失效")
 	}
-	u, err := a.UserByID(ctx, user)
-	if err != nil {
+	if err = a.resolveVersionedGrants(ctx, revision, []*User{u}, u.ID); err != nil {
 		return ctx, err
+	}
+	if includeRevision {
+		ctx = context.WithValue(ctx, meContextKey{}, &MeRes{User: u, AuthzRevision: revision})
 	}
 	return context.WithValue(WithUser(ctx, u), sessionContextKey{}, id), nil
 }
@@ -161,11 +168,13 @@ func (c *AuthController) Logout(ctx context.Context, r *LogoutReq) (*Empty, erro
 }
 
 type MeReq struct {
-	g.Meta `path:"/api/v1/auth/me" method:"get" tags:"认证" summary:"当前用户"`
+	g.Meta       `path:"/api/v1/auth/me" method:"get" tags:"认证" summary:"当前用户"`
+	IncludeMenus bool `json:"includeMenus" in:"query"`
 }
 type MeRes struct {
 	*User
-	AuthzRevision string `json:"authzRevision"`
+	AuthzRevision string       `json:"authzRevision"`
+	Navigation    *MenuListRes `json:"navigation,omitempty"`
 }
 
 func (c *AuthController) Me(ctx context.Context, r *MeReq) (*MeRes, error) {
@@ -173,13 +182,34 @@ func (c *AuthController) Me(ctx context.Context, r *MeReq) (*MeRes, error) {
 	if current == nil {
 		return nil, Error(401, "unauthenticated", "请先登录")
 	}
-	c.App.authMu.Lock()
-	defer c.App.authMu.Unlock()
-	user, err := c.App.UserByID(ctx, current.ID)
+	me, ok := ctx.Value(meContextKey{}).(*MeRes)
+	if !ok || current != me.User {
+		var err error
+		me, err = c.App.currentIdentity(ctx, current.ID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if !r.IncludeMenus {
+		return me, nil
+	}
+	// Use exactly the menu controller's visibility and publication checks.
+	// Keep the authenticated identity in context free of response-only data.
+	nav, err := (&ResourceController{App: c.App}).Menus(WithUser(ctx, me.User), &MenuListReq{})
 	if err != nil {
 		return nil, err
 	}
-	revision, err := c.App.AuthorizationRevision(ctx)
+	return &MeRes{User: me.User, AuthzRevision: me.AuthzRevision, Navigation: nav}, nil
+}
+
+func (a *App) currentIdentity(ctx context.Context, id string) (*MeRes, error) {
+	a.authMu.RLock()
+	defer a.authMu.RUnlock()
+	user, err := a.UserByID(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	revision, err := a.AuthorizationRevision(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -223,14 +253,14 @@ func (c *AuthController) ChangePassword(ctx context.Context, r *ChangePasswordRe
 }
 
 type UsersReq struct {
-	g.Meta `path:"/api/v1/users" method:"get" tags:"系统管理" summary:"用户列表"`
+	g.Meta `path:"/api/v1/users" method:"get" tags:"权限管理" summary:"用户列表"`
 }
 type UsersRes struct {
 	Items []*User `json:"items"`
 }
 
 type GetUserReq struct {
-	g.Meta `path:"/api/v1/users/{id}" method:"get" tags:"系统管理" summary:"用户详情"`
+	g.Meta `path:"/api/v1/users/{id}" method:"get" tags:"权限管理" summary:"用户详情"`
 	ID     string `json:"id" in:"path" v:"required"`
 }
 
@@ -261,14 +291,17 @@ func (c *AuthController) Users(ctx context.Context, r *UsersReq) (*UsersRes, err
 	if _, err := RequirePage(ctx, "users.manage", "users", "user-roles"); err != nil {
 		return nil, err
 	}
-	rows, err := c.App.DB.QueryContext(ctx, `SELECT `+userSelectColumns+` FROM users ORDER BY username`)
+	c.App.authMu.RLock()
+	defer c.App.authMu.RUnlock()
+	rows, err := c.App.listUsers.QueryContext(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	res := &UsersRes{Items: []*User{}}
+	var revision string
 	for rows.Next() {
-		u, scanErr := scanUser(rows)
+		u, scanErr := scanUser(rows, &revision)
 		if scanErr != nil {
 			return nil, scanErr
 		}
@@ -278,14 +311,23 @@ func (c *AuthController) Users(ctx context.Context, r *UsersReq) (*UsersRes, err
 		return nil, err
 	}
 	rows.Close()
-	if err = resolveRoles(ctx, c.App.DB, res.Items, ""); err != nil {
+	if len(res.Items) == 0 {
+		// A missing authorization version must not masquerade as an empty list.
+		if _, err = c.App.AuthorizationRevision(ctx); err != nil {
+			return nil, err
+		}
+	}
+	// Usernames are unique and use binary collation. Sort the returned pointers
+	// after releasing the connection instead of sorting all projected columns.
+	slices.SortFunc(res.Items, func(a, b *User) int { return strings.Compare(a.Username, b.Username) })
+	if err = c.App.resolveVersionedGrants(ctx, revision, res.Items, ""); err != nil {
 		return nil, err
 	}
 	return res, nil
 }
 
 type SaveUserReq struct {
-	g.Meta      `path:"/api/v1/users" method:"post" tags:"系统管理" summary:"创建用户"`
+	g.Meta      `path:"/api/v1/users" method:"post" tags:"权限管理" summary:"创建用户"`
 	Username    string   `json:"username" v:"required|length:1,100"`
 	Password    string   `json:"password" v:"required|length:12,256"`
 	Permissions []string `json:"permissions"`
@@ -358,7 +400,7 @@ func (c *AuthController) CreateUser(ctx context.Context, r *SaveUserReq) (*User,
 }
 
 type UpdateUserReq struct {
-	g.Meta      `path:"/api/v1/users/{id}" method:"put" tags:"系统管理" summary:"更新用户授权及启用状态"`
+	g.Meta      `path:"/api/v1/users/{id}" method:"put" tags:"权限管理" summary:"更新用户授权及启用状态"`
 	ID          string   `json:"id" in:"path"`
 	Permissions []string `json:"permissions"`
 	RoleIDs     []string `json:"roleIds"`
@@ -407,7 +449,7 @@ func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Emp
 }
 
 type PatchUserReq struct {
-	g.Meta      `path:"/api/v1/users/{id}" method:"patch" tags:"系统管理" summary:"按字段更新用户"`
+	g.Meta      `path:"/api/v1/users/{id}" method:"patch" tags:"权限管理" summary:"按字段更新用户"`
 	ID          string    `json:"id" in:"path" v:"required"`
 	Permissions *[]string `json:"permissions"`
 	RoleIDs     *[]string `json:"roleIds"`
@@ -420,6 +462,8 @@ type PatchUserReq struct {
 	Section     *string   `json:"section"`
 	Position    *string   `json:"position"`
 }
+
+var profileLockSeed = maphash.MakeSeed()
 
 func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User, error) {
 	current := CurrentUser(ctx)
@@ -441,8 +485,18 @@ func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User,
 	}
 	patch := userProfilePatch{DisplayName: r.DisplayName, Phone: r.Phone, Email: r.Email, Company: r.Company, Department: r.Department, Section: r.Section, Position: r.Position}
 	a := c.App
-	a.authMu.Lock()
-	defer a.authMu.Unlock()
+	// Contacts share a uniqueness constraint across all users. For ordinary
+	// profile edits only competing edits of the same row need to serialize.
+	if authChanged || r.Email != nil || r.Phone != nil {
+		a.authMu.Lock()
+		defer a.authMu.Unlock()
+	} else {
+		lock := &a.profileLocks[maphash.String(profileLockSeed, r.ID)%uint64(len(a.profileLocks))]
+		lock.Lock()
+		defer lock.Unlock()
+		a.authMu.RLock()
+		defer a.authMu.RUnlock()
+	}
 	existing, err := a.loadUser(ctx, r.ID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, Error(404, "user_not_found", "用户不存在")
@@ -457,6 +511,26 @@ func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User,
 	}
 	if err = a.ensureUniqueUserContact(ctx, r.ID, profile.Phone, profile.Email); err != nil {
 		return nil, err
+	}
+	// A profile-only edit is a single atomic update. Don't rewrite permissions
+	// or read the same row again after committing.
+	if !authChanged {
+		revision, err := a.AuthorizationRevision(ctx)
+		if err != nil {
+			return nil, err
+		}
+		updated, err := scanUser(a.updateProfile.QueryRowContext(ctx, profile.DisplayName, profile.Phone, profile.Email,
+			profile.Company, profile.Department, profile.Section, profile.Position, time.Now().UTC(), r.ID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, Error(404, "user_not_found", "用户不存在")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err = a.resolveVersionedGrants(ctx, revision, []*User{updated}, updated.ID); err != nil {
+			return nil, err
+		}
+		return updated, nil
 	}
 	permissions := existing.Permissions
 	if r.Permissions != nil {
@@ -489,10 +563,8 @@ func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User,
 			return nil, err
 		}
 	}
-	if authChanged {
-		if err = bumpAuthorization(ctx, tx); err != nil {
-			return nil, err
-		}
+	if err = bumpAuthorization(ctx, tx); err != nil {
+		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
 		return nil, err

@@ -139,7 +139,7 @@ export function useRecoverableJob({
     replaceReferences(referencesRef.current.filter((item) => item.jobId !== jobId))
   }, [replaceReferences])
 
-  const requestJob = useCallback(async (jobId: string, label: string | undefined, mode: 'select' | 'restore' | 'poll') => {
+  const requestJob = useCallback(async (jobId: string, label: string | undefined, mode: 'select' | 'restore' | 'poll', waitMs = 0) => {
     const id = jobId.trim()
     if (!id || !canReadJobs) return
     if (id.length > 128) {
@@ -163,7 +163,7 @@ export function useRecoverableJob({
       setRecovering(true)
     }
     try {
-      const current = await api.request<DataJob>(`/api/v1/jobs/${encodePath(id)}`)
+      const current = await api.request<DataJob>(`/api/v1/jobs/${encodePath(id)}`, waitMs ? { query: { waitMs: String(waitMs) } } : undefined)
       if (scopeRef.current !== requestScope || requestSequenceRef.current !== requestSequence || activeIdRef.current !== id) return
       if (current.kind !== kind) {
         setJob(null)
@@ -206,7 +206,6 @@ export function useRecoverableJob({
   }, [api, canReadJobs, fallbackLabel, forgetReference, kind, onError, rememberReference, taskScope])
 
   const recover = useCallback((jobId: string, label?: string) => requestJob(jobId, label, 'select'), [requestJob])
-  const poll = useCallback((jobId: string) => requestJob(jobId, undefined, 'poll'), [requestJob])
 
   useEffect(() => {
     requestSequenceRef.current += 1
@@ -227,12 +226,13 @@ export function useRecoverableJob({
 
   useEffect(() => {
     if (!job || ['succeeded', 'failed', 'canceled', 'expired'].includes(job.state) || !canReadJobs) return
-    const jobId = job.id
+    const interval = document.hidden ? 5000 : 1400
+    const waitMs = job.canWait && !document.hidden ? interval : 0
     const timer = window.setTimeout(() => {
-      if (activeIdRef.current === jobId) void poll(jobId)
-    }, document.hidden ? 5000 : 1400)
+      if (activeIdRef.current === job.id) void requestJob(job.id, undefined, 'poll', waitMs)
+    }, waitMs ? 0 : interval)
     return () => window.clearTimeout(timer)
-  }, [canReadJobs, job, poll])
+  }, [canReadJobs, job, requestJob])
 
   const rememberSubmitted = useCallback((submitted: DataJob, label: string) => {
     requestSequenceRef.current += 1

@@ -1,6 +1,6 @@
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { FilterField } from '../../components/FilterField';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Button, Descriptions, Input, Select, Space, Spin, Tag } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { native, type Api } from '../../lib/api';
@@ -48,7 +48,8 @@ export function LogsWorkspace({ api, category, permissions = [] }: { api: Api; c
   const load = useCallback(async () => { const version = ++generation.current; setBusy(true); setError(undefined); setItems([]); try {
     const isTaskLog = category === 'import' || category === 'export' && exportStage === 'server';
     const path = category === 'query' ? '/api/v1/query-logs' : `/api/v1/logs?category=${isTaskLog ? 'job' : category}`;
-    const result = category === 'relay' ? await native<{ items: Log[] }>('transport_get_logs', { request: { limit: 50, offset: page * 50 } }) : category === 'export' && exportStage === 'client' ? { items: (await api.request<{ items: ClientEvent[] }>(`/api/v1/client-events?category=client_export&limit=50&offset=${page * 50}`)).items.map(item => ({ ...item, id: item.eventId, createdAt: item.occurredAt, target: item.targetId })) } : await api.request<{ items: Log[] }>(`${path}${path.includes('?') ? '&' : '?'}limit=50&offset=${page * 50}`);
+    const jobFilter = isTaskLog ? `&jobKind=${category}` : '';
+    const result = category === 'relay' ? await native<{ items: Log[] }>('transport_get_logs', { request: { limit: 50, offset: page * 50 } }) : category === 'export' && exportStage === 'client' ? { items: (await api.request<{ items: ClientEvent[] }>(`/api/v1/client-events?category=client_export&limit=50&offset=${page * 50}`)).items.map(item => ({ ...item, id: item.eventId, createdAt: item.occurredAt, target: item.targetId })) } : await api.request<{ items: Log[] }>(`${path}${path.includes('?') ? '&' : '?'}limit=50&offset=${page * 50}${jobFilter}`);
     if (version === generation.current) {
       setHasNext(result.items.length === 50);
       setItems(isTaskLog ? result.items.filter(item => category === 'import' ? item.action === 'submit_import' : item.action === 'submit_export' || item.action === 'download') : result.items);
@@ -56,7 +57,12 @@ export function LogsWorkspace({ api, category, permissions = [] }: { api: Api; c
     if (category === 'export') { const status = await native<QueueStatus>('export_event_status'); if (version === generation.current) setQueue(status); }
   } catch (cause) { if (version === generation.current) setError(cause); } finally { if (version === generation.current) setBusy(false); } }, [api, category, page, exportStage]);
   useEffect(() => { void load(); return () => { generation.current++; }; }, [load]);
-  const filtered = items.filter(item => (!outcome || (outcome === 'success' ? ['success', 'ok'].includes(item.outcome) : !['success', 'ok'].includes(item.outcome))) && (!filter || JSON.stringify(item).toLowerCase().includes(filter.toLowerCase())));
+  const searching = !!filter;
+  const searchRows = useMemo(() => searching ? items.map(item => JSON.stringify(item).toLowerCase()) : [], [items, searching]);
+  const keyword = filter.toLowerCase();
+  const filtered = useMemo(() => items.filter((item, index) =>
+    (!outcome || (outcome === 'success') === ['success', 'ok'].includes(item.outcome))
+    && (!keyword || searchRows[index].includes(keyword))), [items, keyword, outcome, searchRows]);
   return <div className="workspace-stack">
     <div className="toolbar">{category === 'export' && <FilterField label="导出阶段"><Select aria-label="导出阶段" value={exportStage} onChange={value => { setExportStage(value); setPage(0); }} options={[{ value: 'server', label: '服务端取数' }, { value: 'client', label: '本地文件生成' }]} style={{ width: 150 }} /></FilterField>}<FilterField label="关键词"><Input.Search allowClear placeholder="筛选当前页日志" aria-label="筛选当前页日志" value={filter} onChange={event => setFilter(event.target.value)} className="search-input" /></FilterField><FilterField label="结果"><Select aria-label="执行结果" placeholder="全部结果" allowClear value={outcome} onChange={setOutcome} options={[{ value: 'success', label: '成功' }, { value: 'failed', label: '异常' }]} style={{ width: 120 }} /></FilterField><div className="toolbar-spacer" /><Button icon={<ReloadOutlined />} loading={busy} onClick={() => void load()}>刷新</Button></div>
     <Notice type={queue?.rejected || queue?.lastError ? 'warning' : 'info'} title={category === 'export' && queue ? [queue.pending ? `${queue.pending} 条导出结果待补报` : '', queue.rejected ? `${queue.rejected} 条补报被拒绝` : '', queue.lastError || ''].filter(Boolean).join('；') : ''} />

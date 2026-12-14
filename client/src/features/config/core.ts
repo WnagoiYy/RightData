@@ -1,4 +1,5 @@
 import { bulletinRuntime } from './bulletin-runtime'
+import type { DashboardFilter } from './dashboard-types'
 import type {
   BulletinBody,
   DashboardBody,
@@ -50,6 +51,23 @@ export function resourcePath(id: string): string {
 
 export function resourceExecutePath(id: string): string {
   return `${resourcePath(id)}/execute`
+}
+
+// A direct dashboard preview executes one widget and echoes its input body.
+// Retain the complete parameter definitions and policy, including definitionIds.
+// Saving, opening a draft and legacy definition queries still use the full body.
+export function dashboardPreviewBody(body: Record<string, unknown>, widgetId?: string) {
+  if (!widgetId || body.editorVersion !== 2 || !Array.isArray(body.widgets) || body.widgets.length < 2) return body
+  const widget = body.widgets.find(item => item?.id === widgetId)
+  if (!widget?.source) return body
+  const filters = body.filters as DashboardFilter[] | undefined
+  return {
+    ...body,
+    widgets: [widget],
+    filters: Array.isArray(filters) ? filters.map(filter => Array.isArray(filter?.mappings)
+      ? { ...filter, mappings: filter.mappings.filter(mapping => mapping?.widgetId === widgetId) }
+      : filter) : filters,
+  }
 }
 
 export function createId(prefix: string): string {

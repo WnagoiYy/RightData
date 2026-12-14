@@ -24,12 +24,23 @@ test('主内容区报表配置读取字段、保存能力并预览精确整数',
   await editor.getByRole('checkbox', { name: '金额 可编辑', exact: true }).check();
   await editor.getByLabel('地市 查询类型', { exact: true }).click();
   await page.getByText('文本精确匹配', { exact: true }).click();
+  await expect(editor.getByText('固定过滤', { exact: true })).toBeHidden();
+  await expect(editor.getByLabel('默认排序', { exact: true })).toBeHidden();
+  const sortFilter = editor.getByRole('tab', { name: '排序与过滤', exact: true });
+  await sortFilter.click();
+  await expect(editor.getByLabel('地市 查询类型', { exact: true })).toBeHidden();
+  await editor.getByRole('button', { name: '添加条件', exact: true }).click();
+  await editor.getByLabel('过滤值', { exact: true }).fill('9007199254740993');
+  await editor.getByLabel('默认排序', { exact: true }).click();
+  await page.locator('.ant-select-item-option-content').getByText('金额 ↓', { exact: true }).click();
   await editor.getByRole('button', { name: '保存', exact: true }).click();
   await expect.poll(() => [...control.configs.values()].find(item => item.name === '迁移报表')?.version).toBe(1);
   const saved = [...control.configs.values()].find(item => item.name === '迁移报表');
   expect(saved.body.source).toEqual({ datasetId: 'rights-db', table: '权益明细' });
   expect(saved.body.fields.find(field => field.fieldName === '金额').canEdit).toBe(true);
   expect(saved.body.fields.find(field => field.fieldName === '地市').searchType).toBe('文本精确匹配');
+  expect(saved.body.fixedFilters).toEqual([{ field: '编号', op: 'eq', value: '9007199254740993' }]);
+  expect(saved.body.sortRules).toEqual(['金额 desc']);
   await editor.getByRole('button', { name: '预览', exact: true }).click();
   await expect(editor.getByRole('cell', { name: '9007199254740993', exact: true })).toBeVisible();
   await editor.getByRole('textbox', { name: '地市', exact: true }).fill('贵阳');
@@ -37,6 +48,11 @@ test('主内容区报表配置读取字段、保存能力并预览精确整数',
   await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/preview').at(-1)?.body.filters).toEqual([{ field: '地市', op: 'eq', value: '贵阳' }]);
   await expect(editor.getByRole('button', { name: '编辑', exact: true })).toHaveCount(0);
   await page.screenshot({ path: fileURLToPath(new URL('../results/report-migration-preview.png', import.meta.url)) });
+  await page.reload();
+  await page.locator('.rd-config-name-button').filter({ hasText: '迁移报表' }).click();
+  await sortFilter.click();
+  await expect(editor.getByLabel('过滤值', { exact: true })).toHaveValue('9007199254740993');
+  await expect(editor.getByText('金额 ↓', { exact: true })).toBeVisible();
 });
 
 test('资源维护使用记录令牌和字段白名单，分页向服务端读取', async ({ page }) => {

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 type reportRowIdentity struct {
@@ -150,7 +151,19 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 	if err = lockDatabase(ctx, database); err != nil {
 		return nil, err
 	}
-	defer database.Mu.Unlock()
+	var started int64
+	var query string
+	unlock := sync.OnceFunc(database.Mu.Unlock)
+	defer func() {
+		unlock()
+		if started != 0 {
+			outcome := "success"
+			if err != nil {
+				outcome = "failed"
+			}
+			a.QueryAudit(ctx, source.DatasetID, source.Table, "report", query, outcome, since(started))
+		}
+	}()
 	schema, err := a.rawSchema(ctx, database, source.Table)
 	if err != nil {
 		return nil, err
@@ -176,40 +189,49 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 			limit = 50
 		}
 	}
-	plan, err := a.prepareQuery(QueryRequest{DatasetID: source.DatasetID, Table: source.Table, Filters: filters, OrderBy: orders, Limit: limit, Offset: req.Offset}, schema, true)
+	queryRequest := QueryRequest{DatasetID: source.DatasetID, Table: source.Table, Filters: filters, OrderBy: orders, Limit: limit, Offset: req.Offset}
+	var analysisFields []Field
+	if req.analysis {
+		shapes := fieldMap(schema)
+		for _, column := range report.Fields {
+			if field, ok := shapes[strings.ToLower(column.FieldName)]; ok && column.IsShow {
+				analysisFields = append(analysisFields, field)
+				queryRequest.Fields = append(queryRequest.Fields, field.Name)
+			}
+		}
+		if len(analysisFields) == 0 {
+			return nil, Error(400, "report_analysis_fields_required", "该报表没有可分析的显示列")
+		}
+		queryRequest.allowHiddenOrder = true
+	}
+	plan, err := a.prepareQuery(queryRequest, schema, true)
 	if err != nil {
 		return nil, err
 	}
-	identity, identityErr := reportIdentity(schema, source.Table)
-	if identityErr != nil && (report.CanEdit || report.CanDelete || report.CanDrillDown) {
-		return nil, identityErr
+	var identity reportRowIdentity
+	var identityErr error
+	if !req.analysis {
+		identity, identityErr = reportIdentity(schema, source.Table)
+		if identityErr != nil && (report.CanEdit || report.CanDelete || report.CanDrillDown) {
+			return nil, identityErr
+		}
 	}
-	query := plan.querySQL
+	query = plan.querySQL
 	if identity.RowIDAlias != "" {
 		query = "SELECT rowid AS " + quoteIdentifier(identity.RowIDAlias) + "," + strings.TrimPrefix(query, "SELECT ")
 	}
-	started := nowUTC()
-	defer func() {
-		outcome := "success"
-		if err != nil {
-			outcome = "failed"
-		}
-		a.QueryAudit(ctx, source.DatasetID, source.Table, "report", query, outcome, since(started))
-	}()
-	tx, err := database.DB.BeginTx(ctx, nil)
+	started = nowUTC()
+	tx, rows, err := database.openPage(ctx, query, plan.queryArgs)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	result = &ResourceDataResult{QueryResult: QueryResult{Rows: []map[string]any{}}}
-	if err = tx.QueryRowContext(ctx, plan.countSQL, plan.countArgs...).Scan(&result.Total); err != nil {
-		return nil, err
+	byteLimit := 0
+	if req.analysis {
+		byteLimit = reportAnalysisBytes
 	}
-	rows, err := tx.QueryContext(ctx, query, plan.queryArgs...)
-	if err != nil {
-		return nil, err
-	}
-	_, fullRows, scanErr := scanRows(rows)
+	_, fullRows, scanErr := scanRowsWithin(rows, byteLimit)
 	closeErr := rows.Close()
 	if scanErr != nil {
 		return nil, scanErr
@@ -217,8 +239,29 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 	if closeErr != nil {
 		return nil, closeErr
 	}
+	if req.analysis {
+		if err = tx.QueryRowContext(ctx, plan.countSQL, plan.countArgs...).Scan(&result.Total); err != nil {
+			return nil, err
+		}
+		result.Fields, result.Rows = analysisFields, fullRows
+		return result, tx.Commit()
+	}
+	result.Total, result.Summary, err = queryEditorTotals(ctx, tx, source, report, schema, filters, plan, len(fullRows))
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	// The page and totals belong to one completed snapshot. Projection and
+	// signing use only the copied rows and must not block the next query.
+	unlock()
 	var projection []string
 	result.Fields, projection = reportProjection(report, schema)
+	result.Rows = make([]map[string]any, 0, len(fullRows))
+	if identityErr == nil {
+		result.RowTokens = make([]string, 0, len(fullRows))
+	}
 	for _, full := range fullRows {
 		var rowID *int64
 		if identity.RowIDAlias != "" {
@@ -229,7 +272,7 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 			rowID = &value
 			delete(full, identity.RowIDAlias)
 		}
-		item := map[string]any{}
+		item := make(map[string]any, len(projection))
 		for _, name := range projection {
 			item[name] = full[name]
 		}
@@ -242,44 +285,61 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 			result.RowTokens = append(result.RowTokens, token)
 		}
 	}
-	if report.UseSummary {
-		result.Summary, err = queryEditorSummary(ctx, tx, source, report, schema, filters)
-		if err != nil {
-			return nil, err
-		}
-	}
-	if err = tx.Commit(); err != nil {
-		return nil, err
-	}
 	return result, nil
 }
 
-func queryEditorSummary(ctx context.Context, tx *sql.Tx, source EditorSource, report ReportConfig, schema []Field, filters []Filter) (map[string]any, error) {
-	columns := []string{}
-	actual := fieldMap(schema)
-	for _, field := range report.Fields {
-		if field.CanSummary {
-			name := actual[strings.ToLower(field.FieldName)].Name
-			columns = append(columns, "SUM("+quoteIdentifier(name)+") AS "+quoteIdentifier(name))
+// Count and sums use the same authorized predicates. Scan by position so a
+// business column cannot collide with the generated count column.
+func queryEditorTotals(ctx context.Context, tx *sql.Tx, source EditorSource, report ReportConfig, schema []Field, filters []Filter, plan queryPlan, size int) (int64, map[string]any, error) {
+	columns := []string{"COUNT(*)"}
+	var names []string
+	if report.UseSummary {
+		actual := fieldMap(schema)
+		for _, field := range report.Fields {
+			if field.CanSummary {
+				name := actual[strings.ToLower(field.FieldName)].Name
+				columns = append(columns, "SUM("+quoteIdentifier(name)+")")
+				names = append(names, name)
+			}
 		}
 	}
-	if len(columns) == 0 {
-		return nil, nil
+	if len(names) == 0 {
+		total, err := plan.pageTotal(ctx, tx, size)
+		return total, nil, err
 	}
 	where, args, err := editorWhere(filters, schema)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	rows, err := tx.QueryContext(ctx, "SELECT "+strings.Join(columns, ",")+" FROM "+qualifiedTable(source.Table)+where, args...)
 	if err != nil {
-		return nil, err
+		return 0, nil, err
 	}
 	defer rows.Close()
-	_, values, err := scanRows(rows)
-	if err != nil || len(values) == 0 {
-		return nil, err
+	fields, err := rowFields(rows)
+	if err != nil {
+		return 0, nil, err
 	}
-	return values[0], nil
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return 0, nil, err
+		}
+		return 0, nil, sql.ErrNoRows
+	}
+	var total int64
+	values := make([]any, len(names))
+	dest := []any{&total}
+	for i := range values {
+		dest = append(dest, &values[i])
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return 0, nil, err
+	}
+	summary := make(map[string]any, len(names))
+	for i, name := range names {
+		summary[name] = normalizeWireValue(values[i], fields[i+1].DataType)
+	}
+	return total, summary, rows.Close()
 }
 
 func reportDrillMappings(source, target ReportConfig) (map[string]string, error) {

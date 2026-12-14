@@ -1,7 +1,9 @@
 package server_test
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -10,6 +12,137 @@ import (
 
 	"server/app"
 )
+
+func TestPreparedCatalogReflectsDDLAndNewConstraints(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "live-catalog")
+	ctx := userContext(t, persistedUser(t, a, "schema-reader", "*"))
+	db, err := a.DatasetDB(ctx, "live-catalog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(sql string) {
+		t.Helper()
+		if _, err := db.DB.ExecContext(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run("CREATE TABLE moving(id INTEGER PRIMARY KEY, amount DOUBLE)")
+	fields, err := a.Schema(ctx, "live-catalog", "moving")
+	if err != nil || len(fields) != 2 || !fields[0].PrimaryKey {
+		t.Fatalf("initial schema: %+v %v", fields, err)
+	}
+	run("ALTER TABLE moving ADD COLUMN added DATE")
+	fields, err = a.Schema(ctx, "live-catalog", "moving")
+	if err != nil || len(fields) != 3 || fields[2].Name != "added" {
+		t.Fatalf("stale columns: %+v %v", fields, err)
+	}
+	run("DROP TABLE moving")
+	_, err = a.Schema(ctx, "live-catalog", "moving")
+	requireAPIError(t, err, 404, "table_not_found")
+	run("CREATE TABLE moving(id VARCHAR UNIQUE, other BIGINT PRIMARY KEY)")
+	fields, err = a.Schema(ctx, "live-catalog", "moving")
+	if err != nil || len(fields) != 2 || !fields[0].Unique || fields[0].PrimaryKey || !fields[1].PrimaryKey || fields[0].DataType != "VARCHAR" {
+		t.Fatalf("stale constraints: %+v %v", fields, err)
+	}
+}
+
+func TestRepeatedPageReadsLiveBindingsSchemaAndPermissions(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "page-plan")
+	ctx := userContext(t, persistedUser(t, a, "page-reader", "*"))
+	db, err := a.DatasetDB(ctx, "page-plan")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exec := func(query string) {
+		t.Helper()
+		if _, err := db.DB.ExecContext(ctx, query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exec(`CREATE TABLE mutable(id INTEGER, region VARCHAR, amount VARCHAR);
+		INSERT INTO mutable VALUES (1,'east','001'),(2,'east','002'),(3,'west','003')`)
+	req := app.QueryRequest{DatasetID: "page-plan", Table: "mutable", Fields: []string{"id", "amount"},
+		Filters: []app.Filter{{Field: "region", Op: "eq", Value: "east"}}, OrderBy: []app.Order{{Field: "id"}}, Limit: 1}
+	check := func(region string, offset int, total int64, kind, expected string) {
+		t.Helper()
+		req.Filters[0].Value, req.Offset = region, offset
+		got, err := a.Query(ctx, req)
+		if err != nil || got.Total != total || len(got.Fields) != 2 || got.Fields[1].DataType != kind ||
+			len(got.Rows) != 1 || got.Rows[0]["amount"] != expected {
+			t.Fatalf("region=%s offset=%d: %+v, %v", region, offset, got, err)
+		}
+	}
+	check("east", 0, 2, "VARCHAR", "001")
+	check("east", 1, 2, "VARCHAR", "002")
+	check("west", 0, 1, "VARCHAR", "003")
+	exec("UPDATE mutable SET amount='004' WHERE id=3")
+	check("west", 0, 1, "VARCHAR", "004")
+	exec("ALTER TABLE mutable ALTER COLUMN amount TYPE BIGINT")
+	check("west", 0, 1, "BIGINT", "4")
+	exec(`DROP TABLE mutable; CREATE TABLE mutable(id INTEGER, region VARCHAR, amount VARCHAR);
+		INSERT INTO mutable VALUES (4,'east','replacement')`)
+	check("east", 0, 1, "VARCHAR", "replacement")
+	if _, err := a.Query(userContext(t, &app.User{ID: "denied"}), req); err == nil {
+		t.Fatal("a prepared query must still require read access")
+	}
+	req.Filters[0].Value = strings.Repeat("x", 5000)
+	if got, err := a.Query(ctx, req); err != nil || got.Total != 0 || len(got.Rows) != 0 {
+		t.Fatalf("large binding: %+v, %v", got, err)
+	}
+	check("east", 0, 1, "VARCHAR", "replacement")
+}
+
+func TestDatabaseLockCancellationAndHandoff(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "handoff")
+	ctx := userContext(t, persistedUser(t, a, "waiting-reader", "*"))
+	db, err := a.DatasetDB(ctx, "handoff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Mu.Lock()
+	waiting, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := a.Schema(waiting, "handoff", "sales")
+		done <- err
+	}()
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			db.Mu.Unlock()
+			t.Fatalf("canceled wait returned %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		db.Mu.Unlock()
+		t.Fatal("canceled waiter blocked on database")
+	}
+	if db.Mu.TryLock() {
+		db.Mu.Unlock()
+		t.Fatal("canceled waiter released another owner's lock")
+	}
+	go func() {
+		_, err := a.Schema(ctx, "handoff", "sales")
+		done <- err
+	}()
+	db.Mu.Unlock()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("database was not handed off")
+	}
+	if !db.Mu.TryLock() {
+		t.Fatal("reader did not release lock")
+	}
+	db.Mu.Unlock()
+}
 
 func prepareBusinessDataset(t *testing.T, a *app.App, id string) string {
 	t.Helper()
@@ -71,6 +204,20 @@ func menuReaderWithLegacyGrant(t *testing.T, a *app.App, userID, datasetID strin
 	}
 }
 
+func TestPageTotalIncludesRowsBeforeAndBeyondPage(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "pages")
+	ctx := userContext(t, &app.User{ID: "reader", Permissions: []string{"*"}})
+	for _, tc := range []struct{ limit, offset, size int }{
+		{1, 0, 1}, {2, 0, 2}, {3, 0, 2}, {3, 1, 1}, {3, 2, 0}, {3, 99, 0},
+	} {
+		result, err := a.Query(ctx, app.QueryRequest{DatasetID: "pages", Table: "sales", Fields: []string{"region"}, GroupBy: []string{"region"}, Limit: tc.limit, Offset: tc.offset})
+		if err != nil || result.Total != 2 || len(result.Rows) != tc.size {
+			t.Fatalf("page %+v: got %+v, %v", tc, result, err)
+		}
+	}
+}
+
 func TestMenuAuthorizedReaderIgnoresLegacyPersonalGrant(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "sales-db")
@@ -109,6 +256,25 @@ func TestMenuAuthorizedReaderIgnoresLegacyPersonalGrant(t *testing.T) {
 	}
 	if secrets.Total != 2 || len(secrets.Rows) != 2 || secrets.Rows[0]["secret"] != "north-secret" || secrets.Rows[1]["secret"] != "south-secret" {
 		t.Fatalf("legacy column or row grant still restricted data: %#v", secrets)
+	}
+}
+
+func TestAggregateExportCountsResultRows(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "sales-db")
+	ctx := userContext(t, &app.User{ID: "exporter", Permissions: []string{"data.read", "data.export"}})
+	for _, filters := range [][]app.Filter{nil, {{Field: "region", Op: "eq", Value: "missing"}}} {
+		req := app.QueryRequest{DatasetID: "sales-db", Table: "sales", Filters: filters,
+			Aggregates: []app.Aggregate{{Function: "count", Alias: "row_count"}}}
+		result, err := a.Query(ctx, req)
+		if err != nil || result.Total != 1 || len(result.Rows) != 1 {
+			t.Fatalf("aggregate result total=%d rows=%v err=%v", result.Total, result.Rows, err)
+		}
+		var written int64
+		total, err := a.StreamQuery(ctx, req, "export", nil, func(row []any) error { written++; return nil })
+		if err != nil || total != written || total != 1 {
+			t.Fatalf("aggregate export total=%d written=%d err=%v", total, written, err)
+		}
 	}
 }
 
@@ -366,5 +532,57 @@ func TestUnicodeSchemaDefaultsConstraintsAndTimestampSemantics(t *testing.T) {
 	}
 	if _, err = a.Schema(ctx, "sales-db", "订单"); err != nil {
 		t.Fatalf("unsafe default damaged the table: %v", err)
+	}
+}
+
+func TestDatasetSelectionUsesIdleLiveSchemaOnly(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	const id = "000-selection"
+	prepareImportDataset(t, a, id)
+	ctx := userContext(t, persistedUser(t, a, "selection-owner", "*"))
+	c := app.DataController{App: a}
+	open := func() *app.DatasetsAPIResponse {
+		t.Helper()
+		r, err := c.Datasets(ctx, &app.DatasetsAPIRequest{IncludeFirst: true})
+		if err != nil || len(r.Datasets) == 0 || r.Datasets[0].ID != id {
+			t.Fatalf("directory %v: %v", r, err)
+		}
+		return r
+	}
+	if open().First != nil {
+		t.Fatal("preview opened cold file")
+	}
+	db, err := a.DatasetDB(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := open().First
+	if first == nil || first.Selected != "imports" || len(first.Fields) != 3 || !first.Fields[0].PrimaryKey {
+		t.Fatalf("bad initial selection %+v", first)
+	}
+	func() {
+		db.Mu.Lock()
+		defer db.Mu.Unlock()
+		if open().First != nil {
+			t.Fatal("preview used busy file")
+		}
+	}()
+	if _, err = db.DB.Exec("ALTER TABLE imports ADD COLUMN extra INTEGER; CREATE TABLE other_table(code VARCHAR)"); err != nil {
+		t.Fatal(err)
+	}
+	if next := open().First; next == nil || len(next.Fields) != 4 {
+		t.Fatalf("stale field list %+v", next)
+	}
+	tables, err := c.Tables(ctx, &app.TablesAPIRequest{DatasetID: id, IncludeSchema: true, Preferred: "other_table"})
+	if err != nil || tables.Selected != "other_table" || len(tables.Fields) != 1 || tables.Fields[0].Name != "code" {
+		t.Fatalf("selection %+v %v", tables, err)
+	}
+	legacy, err := c.Tables(ctx, &app.TablesAPIRequest{DatasetID: id})
+	if err != nil || legacy.Fields != nil || len(legacy.Tables) != 2 {
+		t.Fatalf("legacy response %+v %v", legacy, err)
+	}
+	denied := userContext(t, &app.User{ID: "no-reader"})
+	if _, err = c.Datasets(denied, &app.DatasetsAPIRequest{IncludeFirst: true}); err == nil {
+		t.Fatal("unauthorized directory")
 	}
 }

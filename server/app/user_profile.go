@@ -98,15 +98,18 @@ func migrateUserProfiles(ctx context.Context, tx *sql.Tx) error {
 	return nil
 }
 
-func scanUser(scanner userScanner) (*User, error) {
+func scanUser(scanner userScanner, extra ...any) (*User, error) {
 	var (
 		u           User
 		permissions string
 		updatedAt   sql.NullTime
 	)
-	if err := scanner.Scan(
+	// Reserve the trailing revision and session columns in the same scan slice.
+	dest := make([]any, 0, 14+len(extra))
+	dest = append(dest,
 		&u.ID, &u.Username, &u.DisplayName, &u.Phone, &u.Email, &u.Company, &u.Department, &u.Section, &u.Position, &u.Builtin, &u.CreatedAt, &updatedAt, &permissions, &u.Disabled,
-	); err != nil {
+	)
+	if err := scanner.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
 	}
 	if json.Unmarshal([]byte(permissions), &u.Permissions) != nil {
@@ -121,8 +124,11 @@ func scanUser(scanner userScanner) (*User, error) {
 }
 
 func (a *App) loadUser(ctx context.Context, id string) (*User, error) {
-	return scanUser(a.DB.QueryRowContext(ctx, `SELECT `+userSelectColumns+` FROM users WHERE id=?`, id))
+	return scanUser(a.userByID.QueryRowContext(ctx, id))
 }
+
+const updateUserProfile = `UPDATE users SET nickname=?,phone=?,email=?,company=?,department=?,section=?,position=?,updated_at=?
+	WHERE id=? RETURNING ` + userSelectColumns
 
 func normalizedProfile(values userProfileValues) (userProfileValues, error) {
 	fields := []struct {

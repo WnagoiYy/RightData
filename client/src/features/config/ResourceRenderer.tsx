@@ -1,39 +1,21 @@
-import { useEffect, useRef, useState } from 'react'
 import { Empty, Skeleton } from 'antd'
-import { Failure } from '../../components/Feedback'
-import { useBulletinParameters } from './useBulletinParameters'
-import { BulletinFrame, type BulletinFrameHandle } from './BulletinFrame'
-import { ReportRenderer } from './ReportRenderer'
-import { SourceReportRenderer } from './SourceReportRenderer'
-import { DashboardRenderer } from './DashboardRenderer'
-import { StudioDashboardRenderer } from './StudioDashboardRenderer'
-import { ScreenRenderer } from './ScreenRenderer'
-import { ImageExportButtons, ResourceFullscreen, ResourceViewActions, useScreenPresentation, parameterDefaults, ResourceParameterBar, type RendererProps } from './resource-ui'
+import { onDemand } from '../../components/onDemand'
+import { ResourceFullscreen, useScreenPresentation } from './ResourcePresentation'
+import type { RendererProps } from './resource-ui'
 import type { BulletinBody, DashboardBody, ReportBody, ScreenBody } from './types'
 import './config.css'
-export { ResourceParameterBar, ResultTable } from './resource-ui'
 
-function BulletinRenderer({ resource, body, params, onParamsChange, execute }: RendererProps & { body: BulletinBody }) {
-  const frame = useRef<BulletinFrameHandle>(null)
-  const [revision, setRevision] = useState(0)
-  const dynamic = useBulletinParameters(body, params, execute)
-  useEffect(() => {
-    const parameters = body.parameters ?? []
-    if (parameters.length && Object.keys(params).length === 0) onParamsChange(parameterDefaults(parameters))
-  }, [body.parameters, onParamsChange, params])
-  return <div className="rd-config-runtime rd-bulletin-runtime">
-    <Failure error={dynamic.error} />
-    <div className="rd-resource-toolbar">
-      {dynamic.parameters.length ? <ResourceParameterBar parameters={dynamic.parameters} value={params} onChange={onParamsChange} onSubmit={() => setRevision(current => current + 1)} /> : null}
-      <ResourceViewActions><ImageExportButtons name={resource.name} capture={(format) => frame.current?.capture(format) ?? Promise.reject(new Error('通报内容尚未就绪'))} /></ResourceViewActions>
-    </div>
-    <BulletinFrame key={revision} ref={frame} body={body} params={params} execute={execute} />
-  </div>
-}
+const loading = <div className="rd-config-loading"><Skeleton active /></div>
+const ReportRenderer = onDemand(async () => (await import('./ReportRenderer')).ReportRenderer, loading)
+const SourceReportRenderer = onDemand(async () => (await import('./SourceReportRenderer')).SourceReportRenderer, loading)
+const DashboardRenderer = onDemand(async () => (await import('./DashboardRenderer')).DashboardRenderer, loading)
+const StudioDashboardRenderer = onDemand(async () => (await import('./StudioDashboardRenderer')).StudioDashboardRenderer, loading)
+const ScreenRenderer = onDemand(async () => (await import('./ScreenRenderer')).ScreenRenderer, loading)
+const BulletinRenderer = onDemand(async () => (await import('./BulletinRenderer')).BulletinRenderer, loading)
 
 export function ResourceRenderer(props: RendererProps) {
   const screenPresentation = useScreenPresentation()
-  if (props.loading) return <div className="rd-config-loading"><Skeleton active /></div>
+  if (props.loading) return loading
   if (props.resource.kind === 'report') return (props.resource.body as ReportBody).source ? <SourceReportRenderer {...props} body={props.resource.body as ReportBody} /> : <ReportRenderer {...props} body={props.resource.body as ReportBody} />
   if (props.resource.kind === 'dashboard') return <ResourceFullscreen>{props.resource.body.editorVersion === 2 ? <StudioDashboardRenderer {...props} /> : <DashboardRenderer {...props} body={props.resource.body as DashboardBody} />}</ResourceFullscreen>
   if (props.resource.kind === 'screen') {

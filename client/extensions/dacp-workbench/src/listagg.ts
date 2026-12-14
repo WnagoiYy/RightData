@@ -1,10 +1,11 @@
+import {DEFAULT_QUERY_LIMIT} from './query-limit';
 import {identifier,literal,ordering,parseQuery,type Query} from './sql';
 import type {QueryTable} from './types';
 export const MAX_LENGTH=32_000_000;
 export const FORMAT='ordinal-mask-v1';
 export const ENVELOPE=['__dacp_payload','__dacp_format','__dacp_rows','__dacp_bytes','__dacp_collisions','__dacp_oversize'];
 export interface ListaggOptions {limit:number;rowSeparator:string;columnSeparator:string;maxLength:number}
-export const defaults:ListaggOptions={limit:100000,rowSeparator:'|',columnSeparator:'`',maxLength:MAX_LENGTH};
+export const defaults:ListaggOptions={limit:DEFAULT_QUERY_LIMIT,rowSeparator:'\x1e',columnSeparator:'\x1f',maxLength:MAX_LENGTH};
 export const bytes=(s:string)=>new TextEncoder().encode(s).length;
 export function checkOptions(o:ListaggOptions){
   if(!Number.isSafeInteger(o.limit)||o.limit<1||o.limit>1000000)throw new Error('查询行数应为 1–1000000');
@@ -12,10 +13,10 @@ export function checkOptions(o:ListaggOptions){
   if([...r].length!==1||[...c].length!==1||r===c||/[\d\0\\]/.test(r+c))throw new Error('行、列分隔符须是不同的单个字符，不能使用数字、反斜杠或空字符');
   if(!Number.isInteger(o.maxLength)||o.maxLength<1||o.maxLength>MAX_LENGTH)throw new Error('聚合最大长度超出范围');
 }
-export function metadataSql(q:Query){return `SELECT * FROM (\n${q.source}\n) AS __dacp_metadata LIMIT 1`;}
+export function metadataSql(q:Query){return `SELECT * FROM (\n${q.source}\n) AS __dacp_metadata LIMIT 0`;}
 export function aggregateSql(q:Query,columns:string[],options:ListaggOptions=defaults){
   checkOptions(options);
-  if(!columns.length||new Set(columns).size!==columns.length)throw new Error('查询需要唯一的输出列名，请增加别名');
+  if(!columns.length||new Set(columns.map(c=>c.toLowerCase())).size!==columns.length)throw new Error('查询需要唯一的输出列名，请增加别名');
   const o=ordering(q,columns);let ordinal='__dacp_jdbc_ordinal';while(columns.includes(ordinal))ordinal+='_';
   const ranked=`SELECT src.*, ROW_NUMBER() OVER (${o.window?'ORDER BY '+o.window:''}) AS ${identifier(ordinal)} FROM (\n${q.source}\n) AS src${o.query?' ORDER BY '+o.query:''} LIMIT ${options.limit}`;
   const values:string[]=[],nulls:string[]=[],lengths:string[]=[],conflicts:string[]=[],oversize:string[]=[];
@@ -47,14 +48,14 @@ export function decode(table:QueryTable,columns:string[],options:ListaggOptions=
   if(!count){if(length!==0||(payload!=null&&payload!==''))throw corrupt('空结果长度不一致');return {columns,rows:[]};}
   if(payload==null||bytes(payload)!==length)throw corrupt('UTF-8 字节长度不一致');
   const records=payload.split(options.rowSeparator);if(records.length!==count)throw corrupt('行数不一致');
-  const ordered=new Map<number,(string|null)[]>();
+  const ordered=new Array<(string|null)[]>(count);
   for(const record of records){
     const cells=record.split(options.columnSeparator);
     if(cells.length!==columns.length+3||cells[1]!.length!==columns.length||cells.at(-1)!=='0')throw corrupt('列数或结束标记不一致');
-    const n=Number(cells[0]);if(!/^\d+$/.test(cells[0]!)||!Number.isSafeInteger(n)||n<1||n>count||ordered.has(n))throw corrupt('行序号不完整');
+    const n=Number(cells[0]);if(!/^\d+$/.test(cells[0]!)||!Number.isSafeInteger(n)||n<1||n>count||ordered[n-1]!==undefined)throw corrupt('行序号不完整');
     const values=columns.map((_,i)=>{const flag=cells[1]![i];if(flag!=='0'&&flag!=='1')throw corrupt('NULL 标记无效');if(flag==='1'&&cells[i+2]!=='')throw corrupt('NULL 标记与值冲突');return flag==='1'?null:cells[i+2]!;});
-    ordered.set(n,values);
-  }return {columns,rows:[...ordered].sort((a,b)=>a[0]-b[0]).map(([,r])=>r)};
+    ordered[n-1]=values;
+  }return {columns,rows:ordered};
 }
 export async function runListagg(sql:string,send:(sql:string,limit:number)=>Promise<QueryTable>,options:ListaggOptions=defaults){
   checkOptions(options);const query=parseQuery(sql),metadata=await send(metadataSql(query),1);

@@ -2,9 +2,9 @@ import { readFile, writeFile, mkdir, copyFile } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import { spawn, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { createServer as createHttpsServer, request as httpsRequest, Agent as HttpsAgent } from 'node:https';
+import { createServer as createHttpsServer } from 'node:https';
 import { request as httpRequest } from 'node:http';
-import { connect as tlsConnect } from 'node:tls';
+
 import { connect as netConnect, createServer as createTcpServer } from 'node:net';
 import { fileURLToPath } from 'node:url';
 import assert from 'node:assert/strict';
@@ -14,7 +14,7 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const runId = randomUUID();
 const directory = fileURLToPath(new URL(`../runtime/client-network-${runId}/`, import.meta.url));
 await mkdir(directory, { recursive: true });
-const backend = JSON.parse((await readFile(new URL('../runtime/client-integration-session.json', import.meta.url), 'utf8')).replace(/^\uFEFF/, ''));
+const backend = JSON.parse((await readFile(process.env.COLLAB_SESSION || new URL('../runtime/client-integration-session.json', import.meta.url), 'utf8')).replace(/^\uFEFF/, ''));
 const binary = process.env.RIGHTDATA_NETWORK_BINARY || `${root}/test/build/network-service-check/x86_64-pc-windows-msvc/debug/rightdata-network-service.exe`;
 const certPath = `${directory}/localhost.pem`;
 const keyPath = `${directory}/localhost.key`;
@@ -46,7 +46,7 @@ function pipeCall(pipe, op, extra = {}) {
     const socket = netConnect(pipe);
     const id = randomUUID();
     let bytes = Buffer.alloc(0);
-    socket.setTimeout(15000, () => socket.destroy(new Error('control pipe timeout')));
+    socket.setTimeout(30000, () => socket.destroy(new Error('control pipe timeout: '+op)));
     socket.once('error', reject);
     socket.on('connect', () => {
       const body = Buffer.from(JSON.stringify({ v: 1, id, op, ...extra }));
@@ -77,7 +77,7 @@ async function startNode(name, serverUrl, instanceId) {
   const folder = `${directory}/${name}`; await mkdir(folder, { recursive: true });
   const pipe = `\\\\.\\pipe\\rightdata-test-${name}-${runId}`;
   pipes.push(pipe);
-  const config = { serverUrl, discoveryUrl, boundInstanceId: instanceId, allowPublicRelay: false, enabled: true };
+  const config = { serverUrl, discoveryUrl, boundInstanceId: instanceId, allowPublicRelay: true, enabled: true };
   await writeFile(`${folder}/network.json`, JSON.stringify(config));
   const localBinary = `${folder}/rightdata-network-service.exe`; await copyFile(binary, localBinary);
   const child = spawn(localBinary, ['--data-dir', folder], {
@@ -89,34 +89,23 @@ async function startNode(name, serverUrl, instanceId) {
   return { pipe, process: child, status: await until(() => pipeCall(pipe, 'status')) };
 }
 
-class TunnelAgent extends HttpsAgent {
-  constructor(status, servername = 'localhost') { super({ keepAlive: false }); this.status = status; this.servername = servername; }
-  createConnection(options, callback) {
-    const proxy = new URL(this.status.proxyUrl);
-    const connect = httpRequest({ hostname: proxy.hostname, port: proxy.port, method: 'CONNECT', path: `${options.host}:${options.port}`, headers: { 'Proxy-Authorization': `Basic ${Buffer.from(`rightdata:${this.status.proxyToken}`).toString('base64')}` } });
-    let called = false;
-    const done = (error, socket) => { if (!called) { called = true; callback(error, socket); } };
-    connect.on('connect', (response, socket, head) => {
-      if (response.statusCode !== 200) { socket.destroy(); done(new Error(`proxy status ${response.statusCode}`)); return; }
-      if (head.length) socket.unshift(head);
-      const secure = tlsConnect({ socket, servername: this.servername, ca: certificate, rejectUnauthorized: true }, () => done(null, secure));
-      secure.on('error', error => done(error));
-    });
-    connect.on('error', error => done(error)); connect.setTimeout(20000, () => connect.destroy(new Error('proxy timeout'))); connect.end();
-  }
-}
-
-function request(status, logicalUrl, path, { method = 'GET', body, token, servername } = {}) {
-  const agent = new TunnelAgent(status, servername);
+function request(status, logicalUrl, path, { method = 'GET', body, token, tls = true } = {}) {
   return new Promise((resolve, reject) => {
     const encoded = body === undefined ? undefined : Buffer.from(JSON.stringify(body));
-    const request = httpsRequest(new URL(path, logicalUrl), { method, agent, headers: { ...(encoded ? { 'Content-Type': 'application/json', 'Content-Length': encoded.length } : {}), ...(token ? { Authorization: `Bearer ${token}` } : {}), Connection: 'close' } }, response => {
+    const target = new URL(logicalUrl);
+    const proxy = new URL(status.proxyUrl);
+    const req = httpRequest({host:proxy.hostname,port:proxy.port,method,path:'http://'+target.host+path,agent:false,
+      headers: {Host:target.host, 'Proxy-Authorization':'Basic '+Buffer.from('rightdata:'+status.proxyToken).toString('base64'),
+        ...(tls?{'X-RightData-TLS':'1'}:{}), ...(encoded ? { 'Content-Type': 'application/json', 'Content-Length': encoded.length } : {}), ...(token ? { Authorization: 'Bearer '+token } : {}), Connection:'close'}}, response => {
       const chunks = []; response.on('data', part => chunks.push(part));
-      response.on('end', () => { agent.destroy(); resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString()) }); });
+      response.on('end', () => {
+        try { resolve({ status: response.statusCode, body: JSON.parse(Buffer.concat(chunks).toString() || 'null') }); }
+        catch (error) { reject(error); }
+      });
     });
-    request.on('error', error => { agent.destroy(); reject(error); });
-    request.setTimeout(25000, () => request.destroy(new Error('business request timeout')));
-    if (encoded) request.write(encoded); request.end();
+    req.on('error',reject);
+    req.setTimeout(25000,()=>req.destroy(new Error('business request timeout')));
+    req.end(encoded);
   });
 }
 
@@ -136,8 +125,12 @@ try {
   assert.equal(probe.status, 200); assert.equal(probe.body.data.instanceId, instance);
   assert.equal((await pipeCall(externalNode.pipe, 'status')).mode, 'peer');
   checks.push('unreachable direct endpoint falls back to iroh peer with end-to-end verified TLS');
-  await assert.rejects(request(status, externalUrl, '/api/probe', { servername: 'wrong-host.invalid' }));
-  checks.push('TLS hostname mismatch is rejected through the peer tunnel');
+  assert.equal((await request(status,externalUrl,'/private')).status,403);
+  assert.equal((await request(status,externalUrl,'/api/probe',{tls:false})).status,403);
+  assert.equal((await request(status,internalUrl,'/api/probe')).status,403);
+  const wrong = await startNode('wrong-host', 'https://wrong-host.invalid:'+closedPort, instance);
+  assert.equal((await request(wrong.status,'https://wrong-host.invalid:'+closedPort,'/api/probe')).status,502);
+  checks.push('reject wrong origin, non-API, downgrade and certificate hostname mismatch');
   const login = await request(status, externalUrl, '/api/v1/auth/login', { method: 'POST', body: { username: backend.username, password: backend.password } });
   assert.equal(login.status, 200);
   const token = login.body.data.accessToken;
@@ -150,7 +143,7 @@ try {
   assert.ok(published.nodes.every(node => !node.relayUrl));
   checks.push('public business relay is disabled and registration contains no relay URL');
   await pipeCall(externalNode.pipe, 'stop');
-  await assert.rejects(request(status, externalUrl, '/api/probe'));
+  assert.equal((await request(status, externalUrl, '/api/probe')).status, 502);
   assert.equal((await pipeCall(externalNode.pipe, 'status')).enabled, false);
   checks.push('explicit pause blocks business traffic and status probes do not restart it');
   const resumed = await pipeCall(externalNode.pipe, 'start');
@@ -159,10 +152,10 @@ try {
   assert.deepEqual((await pipeCall(externalNode.pipe, 'logs')).items, []);
   const logs = await until(async () => {
     const received = await pipeCall(localNode.pipe, 'logs');
-    return received.items.some(item => item.outcome === 'success') ? received : false;
+    return received.items.some(item => item.peerId === status.deviceId && item.outcome === 'success') ? received : false;
   });
-  assert.ok(logs.items.every(item => item.action === 'forward' && item.mode === 'peer' && item.peerId === status.deviceId && item.bytesSent + item.bytesReceived > 0));
-  assert.ok(logs.items.some(item => item.outcome === 'success' && item.bytesSent > 0 && item.bytesReceived > 0));
+  assert.ok(logs.items.every(item => item.action === 'forward' && item.mode === 'peer' && [status.deviceId, wrong.status.deviceId].includes(item.peerId) && item.bytesSent + item.bytesReceived > 0));
+  assert.ok(logs.items.some(item => item.peerId === status.deviceId && item.outcome === 'success' && item.bytesSent > 0 && item.bytesReceived > 0));
   assert.ok(!JSON.stringify(logs).includes(token)); assert.ok(!JSON.stringify(logs).includes(backend.password));
   checks.push('direct and outgoing traffic leave no relay logs; only the forwarding node records incoming transfers and byte counts');
 

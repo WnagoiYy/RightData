@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { AccountOverlay } from '../../lib/page-visibility';
+import { listen } from '@tauri-apps/api/event';
 import { App, Button, Form, Input, Modal, Popconfirm, Rate, Select, Space, Tag, Tooltip } from 'antd';
 import { ArrowLeftOutlined, DeleteOutlined, EditOutlined, LinkOutlined, PlusOutlined, ReloadOutlined } from '@ant-design/icons';
 import { errorMessage, hasPermission, native, type Api, type User } from '../../lib/api';
@@ -23,6 +25,9 @@ type OnlineLink = {
 type Bounds = { x: number; y: number; width: number; height: number };
 
 export function OnlineLinksWorkspace({ api, user, permissions, active = true }: { api: Api; user: User; permissions: string[]; active?: boolean }) {
+  const covered = useContext(AccountOverlay);
+  const coveredRef = useRef(covered);
+  coveredRef.current = covered;
   const { message, notification } = App.useApp();
   const [items, setItems] = useState<OnlineLink[]>([]);
   const [search, setSearch] = useState('');
@@ -80,21 +85,20 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
   }, [resize, opened?.id]);
 
   useEffect(() => {
-    if (!active) {
-      openGeneration.current++;
-      embeddedRef.current = false;
-      lastBounds.current = undefined;
-      setOpened(undefined);
-      void native('online_link_close').catch(() => {});
+    if (!embeddedRef.current) {
+      if (!active && opened) {
+        openGeneration.current++;
+        setOpened(undefined);
+      }
       return;
     }
-    if (!embeddedRef.current) return;
     lastBounds.current = undefined;
-    void native('online_link_set_visible', { visible: !!opened }).catch(() => {});
-    if (opened) void resize();
-  }, [active, opened, resize]);
+    const visible = active && !!opened && !covered;
+    void native('online_link_set_visible', { visible }).catch(() => {});
+    if (visible) void resize();
+  }, [active, covered, opened, resize]);
 
-  useEffect(() => () => { openGeneration.current++; embeddedRef.current = false; void native('online_link_close').catch(() => {}); }, []);
+  useEffect(() => () => { openGeneration.current++; if (!embeddedRef.current) return; embeddedRef.current = false; void native('online_link_close').catch(() => {}); }, []);
 
   const open = async (item: OnlineLink) => {
     if (openingRef.current || !activeRef.current) return;
@@ -112,6 +116,7 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
         return;
       }
       embeddedRef.current = true; lastBounds.current = bounds; void resize(bounds);
+      if (!coveredRef.current) await native('online_link_set_visible', { visible: true });
     } catch (cause) {
       embeddedRef.current = false; lastBounds.current = undefined;
       await native('online_link_close').catch(() => {});
@@ -122,11 +127,19 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
     }
     finally { openingRef.current = false; }
   };
-  const close = async () => {
+  const close = useCallback(async () => {
     openGeneration.current++;
     embeddedRef.current = false; setOpened(undefined); lastBounds.current = undefined;
-    await native('online_link_close').catch(() => {});
-  };
+    await native('online_link_reset').catch(() => {});
+  }, []);
+  useEffect(() => {
+    if (!active || !opened) return;
+    let alive = true;
+    const listener = listen('online-link-back', () => {
+      if (alive && activeRef.current && embeddedRef.current) void close();
+    });
+    return () => { alive = false; void listener.then(stop => stop()).catch(() => {}); };
+  }, [active, opened, close]);
   const canManage = (item: OnlineLink) => admin || item.ownerId === user.id;
   const save = async () => {
     const values = await form.validateFields();
@@ -149,17 +162,22 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
   const keyword = search.trim().toLowerCase();
   const visible = items.filter(item => (!keyword || [item.name, item.url, item.ownerName, ...item.tags].some(value => value.toLowerCase().includes(keyword))) && (!tag || item.tags.includes(tag)) && (rating === undefined || item.rating === rating));
 
-  if (opened) return <div className={`online-links-workspace${active ? ' is-active' : ''}`}>
-    <div className="online-link-view-toolbar"><Button icon={<ArrowLeftOutlined />} onClick={() => void close()}>返回在线链接</Button><span className="online-link-view-title"><LinkOutlined />{opened.name}</span><Tooltip title="登录状态保存在桌面客户端的 WebView2 配置中"><span className="muted">此页面的 Cookie 会保留</span></Tooltip></div>
-    <div ref={hostRef} className="online-link-embed-host" aria-label={`${opened.name}内容区`} />
-  </div>;
+  if (opened) {
+    return <div className={`online-links-workspace${active ? ' is-active' : ''}`}>
+      <div ref={hostRef} className="online-link-embed-host" aria-label={`${opened.name}内容区`}>
+        <Button className="online-link-back" shape="circle" aria-label="返回在线链接" title="返回在线链接" icon={<ArrowLeftOutlined />} onClick={() => void close()} />
+      </div>
+    </div>;
+  }
 
   return <div className={`online-links-workspace${active ? ' is-active' : ''}`}>
     <div className="toolbar"><FilterField label="在线链接"><Input.Search aria-label="查找在线链接" placeholder="查找名称、链接或标签" allowClear value={search} onChange={event => setSearch(event.target.value)} className="search-input" /></FilterField><Select aria-label="筛选标签" allowClear placeholder="标签" value={tag} options={tags.map(value => ({ value, label: value }))} onChange={setTag} style={{ width: 140 }} /><Select aria-label="筛选星级" allowClear placeholder="星级" value={rating} options={[1, 2, 3, 4, 5].map(value => ({ value, label: `${value} 星` }))} onChange={setRating} style={{ width: 110 }} /><span className="muted">{visible.length} 个链接</span><div className="toolbar-spacer" /><Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新</Button><Button type="primary" icon={<PlusOutlined />} onClick={() => { setEditing(undefined); form.resetFields(); form.setFieldsValue({ rating: 0, tags: [] }); setEditorOpen(true); }}>新建</Button></div>
     <Failure error={error} retry={() => void load()} />
     <WorkspaceTable rowKey="id" size="small" loading={loading} dataSource={visible} scroll={{ x: 1160 }} columns={[
       { title: '名称', dataIndex: 'name', width: 220, ellipsis: true, render: (value: string) => <Space><LinkOutlined className="muted" />{value}</Space> },
-      { title: '链接', dataIndex: 'url', width: 300, ellipsis: true, render: (value: string) => <Tooltip title={value}><span className="online-link-url">{value}</span></Tooltip> },
+      { title: '链接', dataIndex: 'url', width: 300, ellipsis: true, render: (value: string, item) => <Tooltip title={value}>
+        <a href={value} className="online-link-url" onClick={event => { event.preventDefault(); void open(item); }}>{value}</a>
+      </Tooltip> },
       { title: '密码', dataIndex: 'passwordConfigured', width: 90, align: 'center', render: (value: boolean) => value ? <Tag color="green">已设置</Tag> : <span className="muted">未设置</span> },
       { title: '标签', dataIndex: 'tags', width: 190, render: (values: string[]) => <Space size={[4, 2]} wrap>{values.map(value => <Tag key={value}>{value}</Tag>)}</Space> },
       { title: '星级', dataIndex: 'rating', width: 130, align: 'center', render: (value: number) => <Rate disabled value={value} count={5} /> },

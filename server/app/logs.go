@@ -3,7 +3,6 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"strings"
 	"time"
 
 	"github.com/gogf/gf/v2/frame/g"
@@ -33,13 +32,14 @@ func (d *LogDisplay) resolveJobTarget(payload string) {
 }
 
 func (d *LogDisplay) resolveDatasetTarget() {
-	parts := []string{}
-	for _, value := range []string{d.DatasetName, d.Table} {
-		if value != "" {
-			parts = append(parts, value)
-		}
+	switch {
+	case d.DatasetName == "":
+		d.TargetName = d.Table
+	case d.Table == "":
+		d.TargetName = d.DatasetName
+	default:
+		d.TargetName = d.DatasetName + " / " + d.Table
 	}
-	d.TargetName = strings.Join(parts, " / ")
 }
 
 type QueryLogsReq struct {
@@ -65,6 +65,15 @@ type QueryLogsRes struct {
 	Items []QueryLog `json:"items"`
 }
 
+const queryPageSQL = `WITH page AS (
+	SELECT id,created_at,actor_id,dataset_id,table_name,source,query_kind,sql_template,outcome,duration_ms,request_id,actor_name
+	FROM rdlog.main.query_logs WHERE (?='' OR dataset_id=?) ORDER BY created_at DESC LIMIT ? OFFSET ?
+), names AS (
+	SELECT file_id,first(name ORDER BY created_at,id) AS name FROM connections GROUP BY file_id
+)
+SELECT p.*,COALESCE(NULLIF(c.name,''),f.name,'') FROM page p
+LEFT JOIN names c ON c.file_id=p.dataset_id LEFT JOIN data_files f ON f.id=p.dataset_id ORDER BY p.created_at DESC`
+
 func (c *ConfigController) QueryLogs(ctx context.Context, r *QueryLogsReq) (*QueryLogsRes, error) {
 	if _, err := RequirePage(ctx, "logs.read", "query-log"); err != nil {
 		return nil, err
@@ -75,22 +84,22 @@ func (c *ConfigController) QueryLogs(ctx context.Context, r *QueryLogsReq) (*Que
 	if r.Limit > 1000 || r.Offset < 0 {
 		return nil, Error(400, "invalid_page", "分页参数无效")
 	}
-	rows, err := c.App.DB.QueryContext(ctx, `WITH page AS (
-		SELECT id,created_at,actor_id,dataset_id,table_name,source,query_kind,sql_template,outcome,duration_ms,request_id,actor_name FROM rdlog.main.query_logs WHERE (?='' OR dataset_id=?) ORDER BY created_at DESC LIMIT ? OFFSET ?
-	) SELECT p.*,COALESCE((SELECT NULLIF(c.name,'') FROM connections c WHERE c.file_id=p.dataset_id ORDER BY c.created_at,c.id LIMIT 1),f.name,'')
-	FROM page p LEFT JOIN data_files f ON f.id=p.dataset_id ORDER BY p.created_at DESC`, r.DatasetID, r.DatasetID, r.Limit, r.Offset)
+	rows, err := c.App.queryPage.QueryContext(ctx, r.DatasetID, r.DatasetID, r.Limit, r.Offset)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	res := &QueryLogsRes{Items: []QueryLog{}}
 	for rows.Next() {
-		var q QueryLog
+		if len(res.Items) == 0 {
+			res.Items = make([]QueryLog, 0, min(r.Limit, 100))
+		}
+		res.Items = append(res.Items, QueryLog{})
+		q := &res.Items[len(res.Items)-1]
 		if err = rows.Scan(&q.ID, &q.CreatedAt, &q.ActorID, &q.DatasetID, &q.Table, &q.Source, &q.Kind, &q.SQLTemplate, &q.Outcome, &q.DurationMS, &q.RequestID, &q.ActorName, &q.DatasetName); err != nil {
 			return nil, err
 		}
 		q.resolveDatasetTarget()
-		res.Items = append(res.Items, q)
 	}
 	return res, rows.Err()
 }

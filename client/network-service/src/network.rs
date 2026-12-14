@@ -25,7 +25,7 @@ use tokio::{
 };
 use url::Url;
 
-pub const ALPN: &[u8] = b"rightdata/relay/1";
+pub const ALPN: &[u8] = b"rightdata/api-tls/2";
 const LOG_LIMIT: usize = 2000;
 const FORWARD_ACTION: &str = "forward";
 const LOCAL_TUNNEL_LIMIT: usize = 64;
@@ -108,6 +108,7 @@ impl Default for Config {
 }
 impl Config {
     pub fn validate(&mut self) -> Result<()> {
+        self.allow_public_relay = false;
         let url = validate_url(&self.server_url, false)?;
         self.server_url = url.as_str().trim_end_matches('/').into();
         if let Some(discovery) = self
@@ -249,6 +250,11 @@ async fn limiter_for(
     let limiter = Arc::new(Semaphore::new(permits));
     limits.insert(peer_id.to_owned(), Arc::downgrade(&limiter));
     limiter
+}
+
+fn valid_client_hello(header: &[u8; 6]) -> bool {
+    matches!(header, [22, 3, 1..=3, _, _, 1])
+        && (4..=16384).contains(&u16::from_be_bytes([header[3], header[4]]))
 }
 
 async fn copy_with_activity(
@@ -505,6 +511,7 @@ impl Network {
         let mut token = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut token);
         let mut client_builder = reqwest::Client::builder()
+            .add_root_certificate(reqwest::Certificate::from_pem(include_bytes!("../../platform/rightdata-ca.crt"))?)
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
@@ -696,16 +703,11 @@ impl Network {
         if !config.enabled {
             return Ok(());
         }
-        let mut builder = Endpoint::builder(presets::Minimal)
+        let builder = Endpoint::builder(presets::Minimal)
             .secret_key(self.key.clone())
             .alpns(vec![ALPN.to_vec()])
             .clear_address_lookup();
-        if config.allow_public_relay {
-            builder = builder.relay_mode(iroh::RelayMode::Default);
-        } else {
-            builder = builder.clear_relay_transports();
-        }
-        let endpoint = builder.bind().await.context("无法启动 iroh 网络端点")?;
+        let endpoint = builder.clear_relay_transports().bind().await.context("无法启动 iroh 网络端点")?;
         *self.endpoint.write().await = Some(endpoint.clone());
         let service = self.clone();
         tokio::spawn(async move {
@@ -864,7 +866,7 @@ impl Network {
             );
         }
         ensure!(
-            target.scheme() == "https" || insecure_peer_tests(),
+            target.scheme() == "https",
             "外网节点连接需要 HTTPS 服务地址，以验证服务身份"
         );
         let instance = config
@@ -915,11 +917,11 @@ impl Network {
             };
             let started = Instant::now();
             let attempt_endpoint = endpoint.clone();
-            let allow_public_relay = config.allow_public_relay;
+            
             let connected = tokio::time::timeout(remaining.min(Duration::from_secs(5)), async move {
-                let connection = attempt_endpoint.connect(node.address(allow_public_relay)?, ALPN).await?;
+                let connection = attempt_endpoint.connect(node.address()?, ALPN).await?;
                 let (mut send, mut receive) = connection.open_bi().await?;
-                write_frame(&mut send, &json!({"v":1,"op":"tcp-tunnel","expectedInstanceId":instance,"targetAlias":"backend"})).await?;
+                write_frame(&mut send, &json!({"v":1,"op":"backend-api-tls","expectedInstanceId":instance,"targetAlias":"backend"})).await?;
                 let reply: Value = read_frame(&mut receive).await?;
                 ensure!(reply.get("ok").and_then(Value::as_bool) == Some(true), "节点拒绝后端隧道");
                 let (caller, mut pump) = tokio::io::duplex(256 * 1024);
@@ -927,6 +929,9 @@ impl Network {
                     let _load = load;
                     let (mut local_read, mut local_write) = tokio::io::split(&mut pump);
                     let _ = relay_with_idle_timeout(&mut local_read, &mut send, &mut receive, &mut local_write, PEER_IDLE_TIMEOUT).await;
+                    // Wait for the peer to acknowledge FIN before dropping the last
+                    // connection handle. Otherwise completed transfers can appear reset.
+                    let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
                     drop(connection);
                 });
                 Ok::<_, anyhow::Error>(caller)
@@ -1030,7 +1035,7 @@ impl Network {
                             ensure!(
                                 request.get("v").and_then(Value::as_u64) == Some(1)
                                     && request.get("op").and_then(Value::as_str)
-                                        == Some("tcp-tunnel")
+                                        == Some("backend-api-tls")
                                     && request.get("targetAlias").and_then(Value::as_str)
                                         == Some("backend"),
                                 "非法隧道请求"
@@ -1044,7 +1049,7 @@ impl Network {
                             let config = service.config.read().await.clone();
                             let backend = Url::parse(&config.server_url)?;
                             ensure!(
-                                backend.scheme() == "https" || insecure_peer_tests(),
+                                backend.scheme() == "https",
                                 "节点仅转发端到端 TLS 连接"
                             );
                             let socket = TcpStream::connect((
@@ -1066,6 +1071,14 @@ impl Network {
                         {
                             return;
                         }
+                        // The only valid first record on a forwarded connection is a
+                        // TLS handshake. Never send arbitrary plaintext to the configured service.
+                        let mut prefix = [0u8; 6];
+                        if !matches!(tokio::time::timeout(Duration::from_secs(8), receive.read_exact(&mut prefix)).await, Ok(Ok(_)))
+                            || !valid_client_hello(&prefix)
+                            || socket.write_all(&prefix).await.is_err() {
+                            return;
+                        }
                         let (mut tcp_read, mut tcp_write) = socket.split();
                         let (result, bytes) = relay_with_idle_timeout(
                             &mut receive,
@@ -1075,6 +1088,8 @@ impl Network {
                             PEER_IDLE_TIMEOUT,
                         )
                         .await;
+                        let mut bytes = bytes;
+                        bytes[0] += prefix.len() as u64;
                         service
                             .record_forward(&peer_id, result.is_ok(), started.elapsed(), bytes)
                             .await;
@@ -1157,10 +1172,6 @@ impl Network {
     }
 }
 
-pub fn insecure_peer_tests() -> bool {
-    cfg!(debug_assertions)
-        && std::env::var("RIGHTDATA_ALLOW_INSECURE_PEER_TEST").as_deref() == Ok("1")
-}
 
 #[cfg(windows)]
 async fn replace_atomic(temp: &Path, destination: &Path) -> std::io::Result<()> {
@@ -1328,6 +1339,15 @@ fn should_refresh_health_on_demand(health: &Health) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_only_allows_tls_and_public_relay_stays_off() {
+        assert!(!valid_client_hello(b"GET /a"));
+        assert!(valid_client_hello(&[22, 3, 1, 2, 0, 1]));
+        let mut config = Config { allow_public_relay: true, ..Config::default() };
+        config.validate().unwrap();
+        assert!(!config.allow_public_relay);
+    }
 
     #[tokio::test]
     async fn log_worker_retries_a_failed_batch_without_another_event() {

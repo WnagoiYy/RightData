@@ -17,7 +17,7 @@ test('import and export logs use job audit records and distinguish submission fr
   await expect(page.getByRole('cell', { name: '平台验收测试库 / gzqy_shoru_mon', exact: true })).toBeVisible();
   await expect(page.getByRole('columnheader', { name: '请求标识' })).toHaveCount(0);
   await expect(page.getByRole('cell', { name: 'import-test', exact: true })).toHaveCount(0);
-  expect(control.requests.some(item => item.path?.startsWith('/api/v1/logs?category=job&'))).toBe(true);
+  expect(control.requests.some(item => item.path?.startsWith('/api/v1/logs?category=job&') && item.path.includes('jobKind=import'))).toBe(true);
   await page.locator('button.ant-table-row-expand-icon').click();
   await expect(page.getByText('任务状态', { exact: true })).toBeVisible();
   await expect(page.getByText('已完成', { exact: true })).toBeVisible();
@@ -26,7 +26,8 @@ test('import and export logs use job audit records and distinguish submission fr
   await page.goto('/#export-log');
   await expect(page.getByText('提交导出', { exact: true })).toBeVisible();
   await expect(page.getByText('下载结果', { exact: true })).toBeVisible();
-  await expect(page.getByText('提交导入', { exact: true })).toHaveCount(0);
+  expect(control.requests.some(item => item.path?.includes('jobKind=export'))).toBe(true);
+  await expect(page.locator('.keep-alive-page:not([hidden])').getByText('提交导入', { exact: true })).toHaveCount(0);
 });
 
 test('read-only logs show and filter names across client exports, queries and access without user lookups', async ({ page }) => {

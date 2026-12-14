@@ -240,19 +240,22 @@ test('优先显示本地缓存，后台更新完成后自动切换，版本不�
   await expect(page.getByRole('button', { name: '更新大屏' })).toHaveCount(0);
 });
 
-test('大屏停留及窗口聚焦不检查更新，刷新页面后自动加载新版', async ({ page }) => {
+test('停留和聚焦只复核可见目录，不检查大屏版本，刷新页面后自动加载新版', async ({ page }) => {
   const control = await installNativeMock(page);
   await page.clock.install();
   await page.goto('/#screens');
   const frame = page.frameLocator('iframe[title="数据大屏"]');
   await expect(frame.locator('main')).toHaveAttribute('data-screen-version', '1.0.0');
   await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/daily-screen').length).toBeGreaterThanOrEqual(2);
-  const countChecks = () => control.requests.filter(item => item.path === '/api/v1/screens' || item.path === '/api/v1/resources/daily-screen').length;
+  const countChecks = () => control.requests.filter(item => item.path === '/api/v1/resources/daily-screen').length;
+  const countCatalog = () => control.requests.filter(item => item.path === '/api/v1/screens').length;
+  const initialCatalog = countCatalog();
   const checks = countChecks();
   control.screenPublication.publishedVersion = control.screenVersions.get('2.0.0');
   await page.clock.fastForward(5 * 60_000);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await expect(frame.locator('main')).toHaveAttribute('data-screen-version', '1.0.0');
+  await expect.poll(countCatalog).toBeGreaterThan(initialCatalog);
   expect(countChecks()).toBe(checks);
   expect(control.screenDownloads.filter(item => item.version === '2.0.0')).toHaveLength(0);
   await page.reload();

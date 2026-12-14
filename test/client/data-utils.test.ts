@@ -93,6 +93,16 @@ test('strict import CSV preserves column mapping, nulls and quoting', async () =
   assert.deepEqual(parsedCells[2][2], { value: '', quoted: false })
 })
 
+test('import CSV preserves UTF-8 and logical records at part boundaries', async () => {
+  const large = '一'.repeat(256 * 1024)
+  const mappings = [{ source: 'x', target: '名称', dataType: 'VARCHAR', included: true }]
+  for (const tail of [[], ['另,一行', '含\n换行', large]]) {
+    const parsed = normalizeParsedRows('a.xlsx', 's', [['x'], [large], ...tail.map(value => [value])])
+    const csv = await createImportCsv(parsed, mappings).text()
+    assert.equal(csv, '名称\n' + large + (tail.length ? '\n"另,一行"\n"含\n换行"\n' + large : ''))
+  }
+})
+
 test('pending writes reuse their idempotency key for a stable snapshot', () => {
   const first = stableOperation('test-record', { table: 'orders', values: { b: 2, a: 1 } })
   const retry = stableOperation('test-record', { values: { a: 1, b: 2 }, table: 'orders' })

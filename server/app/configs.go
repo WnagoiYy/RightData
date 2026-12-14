@@ -25,6 +25,7 @@ type SharedConfig struct {
 type ConfigListReq struct {
 	g.Meta `path:"/api/v1/configs" method:"get" tags:"共享配置" summary:"共享配置列表"`
 	Kind   string `json:"kind" in:"query"`
+	Name   string `json:"name" in:"query" dc:"精确匹配配置名称"`
 }
 type ConfigListRes struct {
 	Items []SharedConfig `json:"items"`
@@ -35,7 +36,7 @@ func (c *ConfigController) List(ctx context.Context, r *ConfigListReq) (*ConfigL
 	if !HasPermission(u, "config.read") && !HasPermission(u, "users.manage") {
 		return nil, Error(403, "forbidden", "没有配置查看权限")
 	}
-	rows, err := c.App.DB.QueryContext(ctx, "SELECT c.id,c.kind,c.name,c.body,c.owner_id,c.version,c.updated_at,COALESCE(NULLIF(u.nickname,''),u.username,'') FROM configs c LEFT JOIN users u ON u.id=c.owner_id WHERE (?='' OR kind=?) AND ((kind='role' AND ?) OR (kind<>'role' AND ? AND (? OR kind='query'))) ORDER BY c.updated_at DESC LIMIT 1000", r.Kind, r.Kind, HasPermission(u, "users.manage"), HasPermission(u, "config.read"), HasPermission(u, "config.write"))
+	rows, err := c.App.DB.QueryContext(ctx, "SELECT c.id,c.kind,c.name,c.body,c.owner_id,c.version,c.updated_at,COALESCE(NULLIF(u.nickname,''),u.username,'') FROM configs c LEFT JOIN users u ON u.id=c.owner_id WHERE (?='' OR kind=?) AND (?='' OR c.name=?) AND ((kind='role' AND ?) OR (kind<>'role' AND ? AND (? OR kind='query'))) ORDER BY c.updated_at DESC LIMIT 1000", r.Kind, r.Kind, r.Name, r.Name, HasPermission(u, "users.manage"), HasPermission(u, "config.read"), HasPermission(u, "config.write"))
 	if err != nil {
 		return nil, err
 	}
@@ -189,6 +190,7 @@ func (c *ConfigController) Save(ctx context.Context, r *ConfigSaveReq) (*SharedC
 type ConfigDeleteReq struct {
 	g.Meta  `path:"/api/v1/configs/{id}" method:"delete" tags:"共享配置" summary:"按版本删除共享配置"`
 	ID      string `json:"id" in:"path"`
+	Kind    string `json:"kind,omitempty" in:"query"`
 	Version int64  `json:"version" in:"query" v:"min:1"`
 }
 
@@ -203,6 +205,9 @@ func (c *ConfigController) Delete(ctx context.Context, r *ConfigDeleteReq) (*Emp
 	var kind string
 	if err = tx.QueryRowContext(ctx, "SELECT kind FROM configs WHERE id=?", r.ID).Scan(&kind); err != nil {
 		return nil, Error(409, "version_conflict", "配置不存在或版本已更新")
+	}
+	if r.Kind != "" && r.Kind != kind {
+		return nil, Error(409, "config_kind_mismatch", "配置类型与请求不符")
 	}
 	permission := "config.write"
 	if kind == "role" {
@@ -296,6 +301,7 @@ func (a *App) executeDefinition(ctx context.Context, id string, params map[strin
 type AuditReq struct {
 	g.Meta   `path:"/api/v1/logs" method:"get" tags:"运行状态" summary:"审计及访问日志"`
 	Category string `json:"category" in:"query"`
+	JobKind  string `json:"jobKind" in:"query" v:"in:import,export" dc:"任务日志类型"`
 	Limit    int    `json:"limit" in:"query"`
 	Offset   int    `json:"offset" in:"query"`
 }
@@ -315,6 +321,9 @@ type AuditRes struct {
 	Items []AuditRecord `json:"items"`
 }
 
+const accessPageSQL = `SELECT id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id,actor_name,'','',''
+	FROM rdlog.main.audit WHERE category='access' ORDER BY created_at DESC LIMIT ? OFFSET ?`
+
 func (c *ConfigController) Logs(ctx context.Context, r *AuditReq) (*AuditRes, error) {
 	u, err := RequirePage(ctx, "logs.read", "access-log", "relay-log", "import-log", "export-log", "collector-log")
 	if err != nil {
@@ -326,24 +335,48 @@ func (c *ConfigController) Logs(ctx context.Context, r *AuditReq) (*AuditRes, er
 	if r.Limit > 1000 || r.Offset < 0 {
 		return nil, Error(400, "invalid_page", "分页参数无效")
 	}
-	rows, err := c.App.DB.QueryContext(ctx, `WITH page AS (SELECT id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id,actor_name FROM rdlog.main.audit WHERE (?='' OR category=?) AND (
+	if r.Category == "access" {
+		if !HasPage(u, "access-log") {
+			return &AuditRes{Items: []AuditRecord{}}, nil
+		}
+		rows, err := c.App.accessPage.QueryContext(ctx, r.Limit, r.Offset)
+		if err != nil {
+			return nil, err
+		}
+		return scanAuditPage(rows, r.Limit)
+	}
+	includeImport := HasPage(u, "import-log") && r.JobKind != "export"
+	includeExport := HasPage(u, "export-log") && r.JobKind != "import"
+	const page = `WITH page AS (SELECT id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id,actor_name FROM rdlog.main.audit WHERE (?='' OR category=?) AND (
 		(category='job' AND ((? AND action='submit_import') OR (? AND action IN ('submit_export','download'))))
 		OR (category='client_export' AND ?) OR (category='relay' AND ?)
 		OR (category='collector' AND ?)
 		OR (category NOT IN ('job','client_export','relay','collector') AND ?)
-	) ORDER BY created_at DESC LIMIT ? OFFSET ?)
+	) ORDER BY created_at DESC LIMIT ? OFFSET ?) `
+	details := `
 	SELECT p.*,COALESCE(j.payload,''),COALESCE((SELECT name FROM collector_jobs WHERE id=p.target),''),COALESCE((SELECT NULLIF(c.name,'') FROM connections c WHERE c.file_id=j.dataset_id ORDER BY c.created_at,c.id LIMIT 1),f.name,'')
-	FROM page p LEFT JOIN jobs j ON p.category IN ('job','client_export') AND j.id=p.target LEFT JOIN data_files f ON f.id=j.dataset_id ORDER BY p.created_at DESC`, r.Category, r.Category, HasPage(u, "import-log"), HasPage(u, "export-log"), HasPage(u, "export-log"), HasPage(u, "relay-log"), HasPage(u, "collector-log"), HasPage(u, "access-log"), r.Limit, r.Offset)
+	FROM page p LEFT JOIN jobs j ON p.category IN ('job','client_export') AND j.id=p.target LEFT JOIN data_files f ON f.id=j.dataset_id ORDER BY p.created_at DESC`
+	if r.Category != "" && r.Category != "job" && r.Category != "client_export" && r.Category != "collector" {
+		details = "SELECT p.*,'','','' FROM page p ORDER BY p.created_at DESC"
+	}
+	rows, err := c.App.DB.QueryContext(ctx, page+details, r.Category, r.Category, includeImport, includeExport, HasPage(u, "export-log"), HasPage(u, "relay-log"), HasPage(u, "collector-log"), HasPage(u, "access-log"), r.Limit, r.Offset)
 	if err != nil {
 		return nil, err
 	}
+	return scanAuditPage(rows, r.Limit)
+}
+
+func scanAuditPage(rows *sql.Rows, limit int) (*AuditRes, error) {
 	defer rows.Close()
 	res := &AuditRes{Items: []AuditRecord{}}
+	var payload, collectorName string
 	for rows.Next() {
-		var item AuditRecord
-		var payload string
-		var collectorName string
-		if err = rows.Scan(&item.ID, &item.CreatedAt, &item.ActorID, &item.Category, &item.Action, &item.Target, &item.Outcome, &item.DurationMS, &item.RequestID, &item.ActorName, &payload, &collectorName, &item.DatasetName); err != nil {
+		if len(res.Items) == 0 {
+			res.Items = make([]AuditRecord, 0, min(limit, 100))
+		}
+		res.Items = append(res.Items, AuditRecord{})
+		item := &res.Items[len(res.Items)-1]
+		if err := rows.Scan(&item.ID, &item.CreatedAt, &item.ActorID, &item.Category, &item.Action, &item.Target, &item.Outcome, &item.DurationMS, &item.RequestID, &item.ActorName, &payload, &collectorName, &item.DatasetName); err != nil {
 			return nil, err
 		}
 		if item.Category == "job" || item.Category == "client_export" {
@@ -352,7 +385,6 @@ func (c *ConfigController) Logs(ctx context.Context, r *AuditReq) (*AuditRes, er
 		if item.Category == "collector" && collectorName != "" {
 			item.TargetName = collectorName
 		}
-		res.Items = append(res.Items, item)
 	}
 	return res, rows.Err()
 }

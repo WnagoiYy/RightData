@@ -381,7 +381,11 @@ func (a *App) MutateSchema(ctx context.Context, req SchemaMutationRequest) (resu
 	if err != nil {
 		return SchemaMutationResult{}, err
 	}
-	return runIdempotent(ctx, database, u.ID, req.IdempotencyKey, fingerprint, func(tx *sql.Tx) (SchemaMutationResult, error) {
+	if err := lockDatabase(ctx, database); err != nil {
+		return SchemaMutationResult{}, err
+	}
+	defer database.Mu.Unlock()
+	result, err = runIdempotentLocked(ctx, database, u.ID, req.IdempotencyKey, fingerprint, func(tx *sql.Tx) (SchemaMutationResult, error) {
 		action := schemaAction
 		result := SchemaMutationResult{Action: action, Table: req.Table}
 		var statement string
@@ -439,6 +443,12 @@ func (a *App) MutateSchema(ctx context.Context, req SchemaMutationRequest) (resu
 		}
 		return result, nil
 	})
+	if err == nil {
+		refreshCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.Config.QueryTimeout)
+		defer cancel()
+		a.refreshTableCatalog(refreshCtx, req.DatasetID, database)
+	}
+	return result, err
 }
 
 func compileFieldDefinitions(fields []FieldDefinition) ([]string, error) {

@@ -16,8 +16,15 @@ pub struct Node {
     pub relay_url: Option<String>,
     pub expires_at: u64,
 }
+fn internal(address: &SocketAddr) -> bool {
+    match address.ip().to_canonical() {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_loopback() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1])),
+        std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_loopback(),
+    }
+}
+
 impl Node {
-    pub fn address(&self, allow_public_relay: bool) -> Result<EndpointAddr> {
+    pub fn address(&self) -> Result<EndpointAddr> {
         ensure!(self.protocol == "rightdata/relay/1" && self.expires_at > now_ms() && self.expires_at <= now_ms() + 90_000, "节点租约无效");
         ensure!(self.endpoint_id.len() == 64 && self.endpoint_id.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()), "节点公钥无效");
         ensure!(self.direct_addresses.len() <= 32, "节点地址过多");
@@ -25,13 +32,9 @@ impl Node {
         for ip in &self.direct_addresses {
             let socket: SocketAddr = ip.parse().context("节点直连地址必须为数值 IP 与端口")?;
             ensure!(socket.port() != 0 && !socket.ip().is_unspecified() && !socket.ip().is_multicast(), "节点直连地址不可用");
-            address = address.with_ip_addr(socket);
+            if internal(&socket) { address = address.with_ip_addr(socket); }
         }
-        if allow_public_relay && let Some(relay) = &self.relay_url {
-            let url = url::Url::parse(relay)?;
-            ensure!(url.scheme() == "https" && url.username().is_empty() && url.password().is_none() && url.fragment().is_none(), "公网中继地址无效");
-            address = address.with_relay_url(relay.parse()?);
-        }
+
         ensure!(!address.is_empty(), "节点没有允许的可用地址");
         Ok(address)
     }
@@ -59,10 +62,10 @@ pub async fn register(service: &Network, config: &Config) -> Result<()> {
     let Some(base) = config.discovery_url.as_ref() else { return Ok(()); };
     let endpoint = service.endpoint().await?;
     let address = endpoint.addr();
-    let mut ips = address.ip_addrs().map(ToString::to_string).collect::<Vec<_>>(); ips.sort(); ips.dedup();
+    let mut ips = address.ip_addrs().filter(|ip| internal(ip)).map(ToString::to_string).collect::<Vec<_>>(); ips.sort(); ips.dedup();
     ensure!(!ips.is_empty(), "本机尚无可登记的地址");
-    let relay = if config.allow_public_relay { address.relay_urls().next().map(ToString::to_string) } else { None };
-    let node = Node { protocol: "rightdata/relay/1".into(), endpoint_id: service.device_id(), direct_addresses: ips, relay_url: relay, expires_at: now_ms() + 60_000 };
+    
+    let node = Node { protocol: "rightdata/relay/1".into(), endpoint_id: service.device_id(), direct_addresses: ips, relay_url: None, expires_at: now_ms() + 60_000 };
     let path = node_path(config, &node.endpoint_id)?;
     let body = signed(service, "PUT", &path, serde_json::to_value(node)?)?;
     let response = service.client.put(format!("{base}{path}")).json(&body).send().await?;
@@ -90,7 +93,7 @@ pub async fn lookup(service: &Network, config: &Config) -> Result<Vec<Node>> {
     while let Some(chunk) = response.chunk().await? { ensure!(bytes.len() + chunk.len() <= 512 * 1024, "节点发现响应超限"); bytes.extend_from_slice(&chunk); }
     let list: NodeList = serde_json::from_slice(&bytes)?;
     ensure!(list.protocol == "rightdata/discovery/1" && list.instance_id == *instance && list.nodes.len() <= 256, "节点发现响应与实例不匹配");
-    Ok(list.nodes.into_iter().filter(|node| node.address(config.allow_public_relay).is_ok()).collect())
+    Ok(list.nodes.into_iter().filter(|node| node.address().is_ok()).collect())
 }
 
 #[cfg(test)]
@@ -105,7 +108,9 @@ mod tests {
     fn unapproved_relay_url_is_never_dialed() {
         let key = iroh::SecretKey::generate();
         let node = Node { protocol: "rightdata/relay/1".into(), endpoint_id: key.public().to_string(), direct_addresses: vec![], relay_url: Some("https://relay.example.org".into()), expires_at: now_ms()+60_000 };
-        assert!(node.address(false).is_err());
-        assert!(node.address(true).is_ok());
+        assert!(node.address().is_err());
+        assert!(!internal(&"203.0.113.8:443".parse().unwrap()));
+        assert!(internal(&"10.231.1.3:443".parse().unwrap()));
+
     }
 }

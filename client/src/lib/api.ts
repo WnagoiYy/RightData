@@ -1,4 +1,4 @@
-import { invoke, isTauri } from '@tauri-apps/api/core';
+import { invoke, isTauri, type InvokeArgs } from '@tauri-apps/api/core';
 
 export type UserProfile = { displayName?: string; phone?: string; email?: string; company?: string; department?: string; section?: string; position?: string };
 export type User = UserProfile & { id: string; username: string; permissions: string[]; directPermissions?: string[]; roleIds?: string[]; menuIds?: string[]; disabled: boolean; authzRevision?: number | string; builtin?: boolean; createdAt?: string; updatedAt?: string };
@@ -8,11 +8,12 @@ export type TransportState = {
   connection: { mode: 'disconnected' | 'direct' | 'peer'; instanceId?: string; apiVersion?: string; ready: boolean; lastError?: string };
   session: { authenticated: boolean; user?: User; remember: boolean };
 };
-export type RequestOptions = { method?: string; body?: unknown; idempotencyKey?: string; signal?: AbortSignal };
+export type RequestOptions = { method?: string; query?: Record<string, string>; body?: unknown; idempotencyKey?: string; signal?: AbortSignal };
+export type UploadSource = File | { name: string; type: string; buffer: ArrayBuffer };
 export interface Api {
   request<T>(path: string, options?: RequestOptions): Promise<T>;
   rawRequest(path: string, options?: RequestOptions): Promise<NativeResponse>;
-  upload<T>(path: string, file: File, options?: { fields?: Record<string, string>; method?: string }): Promise<T>;
+  upload<T>(path: string, file: UploadSource, options?: { fields?: Record<string, string>; method?: string }): Promise<T>;
   download(path: string, name: string): Promise<void>;
   readDownload(path: string, maxBytes?: number): Promise<Uint8Array>;
   saveFile(name: string, bytes: Uint8Array): Promise<void>;
@@ -36,7 +37,7 @@ export function errorMessage(error: unknown): string {
   return typeof error === 'string' ? error : '操作失败，请重试';
 }
 
-export async function native<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+export async function native<T>(command: string, args?: InvokeArgs): Promise<T> {
   if (!isTauri()) throw new ApiError('请在桌面客户端中连接服务', 'desktop_required');
   try { return await invoke<T>(command, args); }
   catch (cause) {
@@ -65,7 +66,7 @@ export const api: Api = {
   async rawRequest(path: string, options: RequestOptions = {}) {
     if (options.signal?.aborted) throw new DOMException('已取消', 'AbortError');
     const response = await native<NativeResponse>('api_request', { request: {
-      method: options.method || 'GET', path, body: options.body,
+      method: options.method || 'GET', path, query: options.query, body: options.body,
       idempotencyKey: options.idempotencyKey,
     } });
     if (options.signal?.aborted) throw new DOMException('已取消', 'AbortError');
@@ -74,11 +75,14 @@ export const api: Api = {
   async request<T>(path: string, options: RequestOptions = {}) {
     return unwrap<T>(await api.rawRequest(path, options));
   },
-  async upload<T>(path: string, file: File, options?: { fields?: Record<string, string>; method?: string }) {
-    if (file.size > 50 * 1024 * 1024) throw new ApiError('此上传入口最多支持 50 MB 文件', 'upload_too_large');
-    const bytes = Array.from(new Uint8Array(await file.arrayBuffer()));
+  async upload<T>(path: string, file: UploadSource, options?: { fields?: Record<string, string>; method?: string }) {
+    const size = 'buffer' in file ? file.buffer.byteLength : file.size;
+    if (size > 50 * 1024 * 1024) throw new ApiError('此上传入口最多支持 50 MB 文件', 'upload_too_large');
+    const bytes = new Uint8Array('buffer' in file ? file.buffer : await file.arrayBuffer());
     const fields = { ...(path.split('?')[0] === '/api/v1/uploads' ? { purpose: 'import' } : {}), ...options?.fields };
-    const response = await native<NativeResponse>('api_upload', { request: { path, method: options?.method || 'POST', fileName: file.name, bytes, fields, mediaType: file.type || 'application/octet-stream' } });
+    const response = await native<NativeResponse>('api_upload', filePayload({
+      path, method: options?.method || 'POST', fileName: file.name, fields, mediaType: file.type || 'application/octet-stream',
+    }, bytes));
     return unwrap<T>(response);
   },
   async download(path: string, name: string) {
@@ -96,8 +100,20 @@ export function hasPermission(permissions: string[], permission: string) {
   return permissions.includes('*') || permissions.includes(permission);
 }
 
+// Only a top-level typed array takes Tauri's binary path. Layout is a
+// little-endian UTF-8 metadata length, the metadata JSON and the exact file.
+function filePayload(metadata: Record<string, unknown>, bytes: Uint8Array) {
+  const header = new TextEncoder().encode(JSON.stringify(metadata));
+  const payload = new Uint8Array(4 + header.length + bytes.byteLength);
+  new DataView(payload.buffer).setUint32(0, header.length, true);
+  payload.set(header, 4);
+  payload.set(bytes, 4 + header.length);
+  return payload;
+}
+
 export async function saveLocalFile(name: string, bytes: Uint8Array) {
-  const result = await native<{ saved: boolean; path?: string }>('desktop_save_file', { request: { suggestedName: name, bytes: Array.from(bytes) } });
+  if (bytes.byteLength > 256 * 1024 * 1024) throw new ApiError('内存保存最多支持 256 MB', 'file_too_large');
+  const result = await native<{ saved: boolean; path?: string }>('desktop_save_file', filePayload({ suggestedName: name }, bytes));
   if (!result.saved) throw new ApiError('已取消保存', 'canceled');
   return result;
 }

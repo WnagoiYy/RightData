@@ -27,12 +27,14 @@ type CreateExportJobReq struct {
 	IdempotencyKey string `json:"idempotencyKey,omitempty"`
 }
 type CreateExportJobRes struct {
-	JobID string `json:"jobId"`
-	State string `json:"state"`
+	JobID   string `json:"jobId"`
+	State   string `json:"state"`
+	CanWait bool   `json:"canWait,omitempty"`
 }
 type GetJobReq struct {
 	g.Meta `path:"/api/v1/jobs/{id}" method:"get" tags:"Jobs" summary:"Get job"`
 	ID     string `json:"id" in:"path" v:"required"`
+	WaitMS int    `json:"waitMs,omitempty" in:"query"`
 }
 type GetJobRes struct {
 	Job
@@ -93,12 +95,26 @@ func (c *JobsController) CreateExportJob(ctx context.Context, req *CreateExportJ
 		return nil, safePublicError(err, "创建导出任务失败")
 	}
 	c.App.Audit(ctx, user.ID, "job", "submit_export", job.ID, "success", 0)
-	return &CreateExportJobRes{JobID: job.ID, State: job.State}, nil
+	return &CreateExportJobRes{JobID: job.ID, State: job.State, CanWait: c.App.Config.MaxConcurrentRequests >= 8}, nil
 }
 
 func (c *JobsController) GetJob(ctx context.Context, req *GetJobReq) (*GetJobRes, error) {
-	if _, err := authenticatedUser(ctx); err != nil {
+	user, err := authenticatedUser(ctx)
+	if err != nil {
 		return nil, err
+	}
+	if req.WaitMS > 0 && c.App.waitForJob(ctx, user.ID, req.ID, req.WaitMS) {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		// A session or grant can be revoked while this request is parked.
+		if r := ghttp.RequestFromCtx(ctx); r != nil {
+			token := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			ctx, err = c.App.authenticate(ctx, token, false)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	job, err := c.App.readJob(ctx, req.ID)
 	if err != nil {

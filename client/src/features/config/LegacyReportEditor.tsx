@@ -81,6 +81,21 @@ function decodeMappings(value: string): ReportDrilldown['parameterMappings'] {
   }).filter((item) => item.sourceField && item.targetParameter)
 }
 
+export function LegacyReportSortEditor({ value, onChange }: Pick<ReportEditorProps, 'value' | 'onChange'>) {
+  const columns = value.columns ?? []
+  const sorts = value.defaultSorts ?? []
+  const selectableFields = columns.filter(column => column.key).map(column => ({ value: column.key, label: column.title || column.key }))
+  const updateSort = (index: number, patch: Partial<ReportSort>) => onChange({ ...value, defaultSorts: sorts.map((item, current) => current === index ? { ...item, ...patch } : item) })
+
+  return <Section title="默认排序" action={<Button size="small" onClick={() => onChange({ ...value, defaultSorts: [...sorts, { key: columns[0]?.key ?? '', direction: 'ascend' }] })}>添加排序</Button>}>
+    {!sorts.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无默认排序" /> : sorts.map((sort, index) => <div key={`sort-${index}`} className="rd-config-array-row" style={{ gridTemplateColumns: 'minmax(120px, 1fr) 100px 48px' }}>
+      <Select aria-label="排序字段" showSearch value={sort.key || undefined} placeholder="字段" options={selectableFields} onChange={key => updateSort(index, { key })} />
+      <Select aria-label="排序方向" value={sort.direction} options={[{ value: 'ascend', label: '升序' }, { value: 'descend', label: '降序' }]} onChange={direction => updateSort(index, { direction })} />
+      <Button danger type="text" onClick={() => onChange({ ...value, defaultSorts: sorts.filter((_, current) => current !== index) })}>删除</Button>
+    </div>)}
+  </Section>
+}
+
 export function LegacyReportEditor({ api, value, definitions, resources, onChange }: ReportEditorProps) {
   const [schema, setSchema] = useState<SchemaField[]>([])
   const [schemaError, setSchemaError] = useState('')
@@ -90,7 +105,6 @@ export function LegacyReportEditor({ api, value, definitions, resources, onChang
   const columns = value.columns ?? []
   const parameters = value.parameters ?? []
   const bindings = value.parameterBindings ?? []
-  const sorts = value.defaultSorts ?? []
   const drilldowns = value.drilldowns ?? []
 
   useEffect(() => {
@@ -106,7 +120,6 @@ export function LegacyReportEditor({ api, value, definitions, resources, onChang
   }, [api, target?.datasetId, target?.table])
 
   const updateColumn = (index: number, patch: Partial<ReportColumn>) => onChange({ ...value, columns: columns.map((item, current) => current === index ? { ...item, ...patch } : item) })
-  const updateSort = (index: number, patch: Partial<ReportSort>) => onChange({ ...value, defaultSorts: sorts.map((item, current) => current === index ? { ...item, ...patch } : item) })
   const updateDrill = (index: number, patch: Partial<ReportDrilldown>) => onChange({ ...value, drilldowns: drilldowns.map((item, current) => current === index ? { ...item, ...patch } : item) })
   const selectableFields = columns.filter((column) => column.key).map((column) => ({ value: column.key, label: column.title || column.key }))
   const primaryKeys = schema.filter((field) => field.primaryKey).map((field) => field.name)
@@ -142,14 +155,6 @@ export function LegacyReportEditor({ api, value, definitions, resources, onChang
         <InputNumber aria-label="列宽" min={60} max={800} value={column.width} placeholder="宽度" onChange={(width) => updateColumn(index, { width: width ?? undefined })} />
         <Select aria-label="汇总" allowClear value={column.summary} placeholder="不汇总" options={[{ value: 'sum', label: '合计' }, { value: 'avg', label: '平均' }, { value: 'min', label: '最小' }, { value: 'max', label: '最大' }, { value: 'count', label: '计数' }]} onChange={(summary) => updateColumn(index, { summary })} />
         <Button danger type="text" onClick={() => onChange({ ...value, columns: columns.filter((_, current) => current !== index) })}>删除</Button>
-      </div>)}
-    </Section>
-
-    <Section title="默认排序" action={<Button size="small" onClick={() => onChange({ ...value, defaultSorts: [...sorts, { key: columns[0]?.key ?? '', direction: 'ascend' }] })}>添加排序</Button>}>
-      {!sorts.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="无默认排序" /> : sorts.map((sort, index) => <div key={`sort-${index}`} className="rd-config-array-row" style={{ gridTemplateColumns: 'minmax(120px, 1fr) 100px 48px' }}>
-        <Select showSearch value={sort.key || undefined} placeholder="字段" options={selectableFields} onChange={(key) => updateSort(index, { key })} />
-        <Select value={sort.direction} options={[{ value: 'ascend', label: '升序' }, { value: 'descend', label: '降序' }]} onChange={(direction) => updateSort(index, { direction })} />
-        <Button danger type="text" onClick={() => onChange({ ...value, defaultSorts: sorts.filter((_, current) => current !== index) })}>删除</Button>
       </div>)}
     </Section>
 

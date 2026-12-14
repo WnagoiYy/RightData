@@ -1,0 +1,50 @@
+.rd-system-settings .ant-modal-body {
+  container-type: inline-size;
+  padding: 4px;
+  margin-inline: -4px;
+  scroll-padding-block: 8px;
+}
+.rd-system-settings section { display: grid; min-width: 0; gap: 10px; }
+.rd-system-settings section + section {
+  margin-block-start: 18px;
+  padding-block-start: 16px;
+  border-block-start: 1px solid var(--rd-line);
+}
+.rd-system-settings h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--rd-heading);
+  font-size: 14px;
+  font-weight: 600;
+}
+.rd-system-settings h3 .anticon { color: var(--rd-primary); font-size: 16px; }
+.rd-settings-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
+.rd-system-settings .rd-settings-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+}
+.rd-settings-fields > label { display: grid; min-width: 0; gap: 4px; }
+.rd-system-settings .ant-form-item { margin: 0; min-width: 0; }
+.rd-system-settings .ant-form-item-label { padding-block-end: 4px; }
+.rd-settings-address { grid-column: 1 / -1; }
+.rd-system-settings .ant-select { width: 100%; min-width: 0; }
+.rd-settings-variable { display: flex; align-items: center; min-width: 0; gap: 4px; }
+.rd-settings-variable > label, .rd-settings-variable-draft {
+  display: grid;
+  grid-template-columns: 30cqi minmax(0, 1fr);
+  align-items: center;
+  min-width: 0;
+  flex: 1;
+  gap: 12px;
+}
+.rd-settings-variable > label > span:first-child { overflow-wrap: anywhere; }
+.rd-settings-variable > .ant-btn { flex: none; }
+@container (max-width: 520px) {
+  .rd-system-settings .rd-settings-fields,
+  .rd-settings-variable > label, .rd-settings-variable-draft { grid-template-columns: minmax(0, 1fr); }
+  .rd-settings-variable > label, .rd-settings-variable-draft { gap: 4px; }
+  .rd-settings-variable { align-items: end; }
+}

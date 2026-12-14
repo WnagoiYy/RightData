@@ -14,7 +14,6 @@
   --rd-success: #18845b;
   --rd-warning: #ad6900;
   color: var(--rd-ink);
-  font-size: 14px;
 }
 .rd-workspace {
   display: flex;
@@ -474,7 +473,6 @@
 .rd-password-value .ant-typography { margin: 0; font-size: 15px; }
 
 @media (max-width: 760px) {
-  .rd-database-workspace { height: auto; }
   .rd-database-workspace .rd-toolbar { align-items: stretch; }
   .rd-database-workspace .rd-toolbar > .ant-space { align-self: stretch; justify-content: flex-end; }
 }

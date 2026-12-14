@@ -24,6 +24,7 @@ const MAX_AUTH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 struct RuntimeState {
+    login_generation: u64,
     settings: ConnectionSettings,
     connection: ConnectionStatus,
     session: Option<StoredSession>,
@@ -72,7 +73,49 @@ struct RefreshPayload<'a> {
     refresh_token: &'a str,
 }
 
+// Only the authenticated loopback service receives HTTP. It validates the
+// original origin and API path before negotiating TLS with the server.
+pub struct ApiClient {
+    inner: reqwest::Client,
+    proxied: bool,
+}
+impl ApiClient {
+    pub fn request(&self, method: reqwest::Method, mut url: Url) -> reqwest::RequestBuilder {
+        if self.proxied && url.scheme() == "https" {
+            let port = url.port_or_known_default();
+            url.set_scheme("http").expect("HTTPS is a special URL");
+            url.set_port(port).expect("HTTP accepts a port");
+            return self.inner.request(method, url).header("X-RightData-TLS", "1");
+        }
+        self.inner.request(method, url)
+    }
+
+    pub fn get(&self, url: Url) -> reqwest::RequestBuilder {
+        self.request(reqwest::Method::GET, url)
+    }
+
+    pub fn post(&self, url: Url) -> reqwest::RequestBuilder {
+        self.request(reqwest::Method::POST, url)
+    }
+}
+
 impl AppState {
+    pub async fn mcp_generation(&self) -> Result<u64> {
+        let state = self.inner.lock().await;
+        state.session.as_ref().ok_or_else(unauthenticated)?;
+        Ok(state.login_generation)
+    }
+
+    pub async fn mcp_connection(&self, generation: u64) -> Result<(ApiClient, String, zeroize::Zeroizing<String>)> {
+        self.fresh_access().await?;
+        let client = self.http_client().await?;
+        let state = self.inner.lock().await;
+        let session = state.session.as_ref().ok_or_else(unauthenticated)?;
+        if state.login_generation != generation || state.settings.bound_instance_id.as_deref() != Some(session.instance_id.as_str()) {
+            return Err(unauthenticated());
+        }
+        Ok((client, state.settings.server_url.clone(), zeroize::Zeroizing::new(session.access_token.clone())))
+    }
     #[cfg(test)]
     pub(crate) async fn set_test_session(&self, session: StoredSession) {
         self.inner.lock().await.session = Some(session);
@@ -116,6 +159,7 @@ impl AppState {
             settings_explicit: AtomicBool::new(settings_were_explicit),
             network_service_initialized: OnceCell::new(),
             inner: Mutex::new(RuntimeState {
+                login_generation: 0,
                 settings,
                 connection: ConnectionStatus::default(),
                 session,
@@ -157,7 +201,7 @@ impl AppState {
                     server_url: settings.server_url,
                     discovery_url: settings.discovery_url,
                     bound_instance_id: settings.bound_instance_id,
-                    allow_public_relay: settings.allow_public_relay,
+                    allow_public_relay: false,
                     enabled: status.enabled,
                 })
                 .await?
@@ -232,7 +276,7 @@ impl AppState {
         state.settings = ConnectionSettings {
             server_url,
             discovery_url,
-            allow_public_relay: input.allow_public_relay,
+            allow_public_relay: false,
             bound_instance_id: Some(probe.instance_id.clone()),
         };
         self.storage.save_settings(&state.settings)?;
@@ -289,24 +333,6 @@ impl AppState {
         })
     }
 
-    pub async fn rebind_current_instance(&self) -> Result<TransportStateView> {
-        self.initialize_network_service().await?;
-        let settings = { self.inner.lock().await.settings.clone() };
-        let probe = self.probe_at(&settings.server_url).await?;
-        validate_probe(&probe)?;
-        let mut state = self.inner.lock().await;
-        state.settings.bound_instance_id = Some(probe.instance_id.clone());
-        if let Some(session) = state.session.as_mut() {
-            session.instance_id = probe.instance_id.clone();
-            if session.remember {
-                self.storage.save_session(session)?;
-            }
-        }
-        self.storage.save_settings(&state.settings)?;
-        state.connection = self.connection_status(&probe, Duration::ZERO).await;
-        Ok(state_to_view(&state))
-    }
-
     async fn adopt_service_settings(&self) -> Result<()> {
         let status = network_service::status().await?;
         self.adopt_service_status(status).await
@@ -322,7 +348,7 @@ impl AppState {
                 server_url: status.server_url,
                 discovery_url: Some(crate::build_defaults::DISCOVERY_URL.to_string()),
                 bound_instance_id: status.bound_instance_id,
-                allow_public_relay: status.allow_public_relay,
+                allow_public_relay: false,
                 enabled: status.enabled,
             })
             .await?
@@ -337,7 +363,7 @@ impl AppState {
                 .map(validate_discovery_url)
                 .transpose()?
                 .map(|url| url.to_string()),
-            allow_public_relay: status.allow_public_relay,
+            allow_public_relay: false,
             bound_instance_id: status.bound_instance_id.clone(),
         };
         let mut state = self.inner.lock().await;
@@ -426,6 +452,7 @@ impl AppState {
         } else {
             self.storage.delete_session()?;
         }
+        state.login_generation += 1;
         state.session = Some(session);
         Ok(AuthResult {
             authenticated: true,
@@ -550,9 +577,16 @@ impl AppState {
         let result = parse_api_response(response).await?;
         if method == Method::GET
             && input.path.split('?').next() == Some("/api/v1/auth/me")
-            && let Some(user) = result.data.get("data").cloned()
+            && let Some(user) = result.data.get("data").and_then(Value::as_object)
         {
-            self.update_session_user(user).await?;
+            // Navigation is response-only. Keep it out of session storage and
+            // subsequent transport state snapshots.
+            let profile = user
+                .iter()
+                .filter(|(key, _)| key.as_str() != "navigation")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect();
+            self.update_session_user(Value::Object(profile)).await?;
         }
         Ok(result)
     }
@@ -605,7 +639,7 @@ impl AppState {
 
     async fn refresh_access_force(&self, force: bool) -> Result<String> {
         let _guard = self.refresh_lock.lock().await;
-        let (settings, mut refresh_token, remember, instance_id) = {
+        let (settings, mut refresh_token, remember, instance_id, generation) = {
             let state = self.inner.lock().await;
             let session = state.session.as_ref().ok_or_else(unauthenticated)?;
             if !force && session.access_expires_at_ms > now_ms().saturating_add(30_000) {
@@ -616,6 +650,7 @@ impl AppState {
                 session.refresh_token.clone(),
                 session.remember,
                 session.instance_id.clone(),
+                state.login_generation,
             )
         };
         let url = build_api_url(
@@ -639,7 +674,10 @@ impl AppState {
             Ok(response) => match parse_typed_response(response).await {
                 Ok(data) => data,
                 Err(error) if error.status == Some(401) => {
-                    self.clear_session().await?;
+                    let mut state = self.inner.lock().await;
+                    if state.login_generation == generation {
+                        clear_session_locked(&self.storage, &mut state)?;
+                    }
                     return Err(error);
                 }
                 Err(error) => return Err(error),
@@ -656,6 +694,9 @@ impl AppState {
         };
         let access = session.access_token.clone();
         let mut state = self.inner.lock().await;
+        if state.login_generation != generation {
+            return Err(unauthenticated());
+        }
         if remember {
             self.storage.save_session(&session)?;
         }
@@ -715,18 +756,20 @@ impl AppState {
             None
         };
         let settings = self.inner.lock().await.settings.clone();
-        Ok((self.http_client().await?, settings, token))
+        let api = self.http_client().await?;
+        let client = if settings.server_url.starts_with("https://") { self.client.clone() } else { api.inner };
+        Ok((client, settings, token))
     }
 
-    pub async fn client(&self) -> Result<reqwest::Client> {
+    pub async fn client(&self) -> Result<ApiClient> {
         self.http_client().await
     }
 
-    async fn http_client(&self) -> Result<reqwest::Client> {
+    async fn http_client(&self) -> Result<ApiClient> {
         self.http_client_with_mode().await.map(|(client, _)| client)
     }
 
-    async fn http_client_with_mode(&self) -> Result<(reqwest::Client, bool)> {
+    async fn http_client_with_mode(&self) -> Result<(ApiClient, bool)> {
         // Local development and the bundled single-machine server should not
         // depend on a stale relay/proxy instance. Keep loopback traffic on the
         // direct client; non-local endpoints retain the network-service path.
@@ -735,11 +778,11 @@ impl AppState {
             is_loopback_server_url(&settings.server_url)
         };
         if local_server {
-            return Ok((self.client.clone(), false));
+            return Ok((ApiClient { inner: self.client.clone(), proxied: false }, false));
         }
         match network_service::status().await {
             Ok(status) if status.enabled => {
-                build_proxy_client(&status).map(|client| (client, true))
+                build_proxy_client(&status).map(|inner| (ApiClient { inner, proxied: true }, true))
             }
             Ok(_) => Err(TransportError::new(
                 ErrorKind::Network,
@@ -747,7 +790,7 @@ impl AppState {
                 "本机网络服务已暂停",
             )),
             Err(error) if cfg!(debug_assertions) && error.code == "network_service_unavailable" => {
-                Ok((self.client.clone(), false))
+                Ok((ApiClient { inner: self.client.clone(), proxied: false }, false))
             }
             Err(error) => Err(error),
         }
@@ -791,6 +834,7 @@ fn state_to_view(state: &RuntimeState) -> TransportStateView {
 }
 
 fn clear_session_locked(storage: &Storage, state: &mut RuntimeState) -> Result<()> {
+    state.login_generation += 1;
     if let Some(mut session) = state.session.take() {
         session.clear_secrets();
     }
@@ -895,12 +939,12 @@ fn build_proxy_client(status: &ServiceStatus) -> Result<reqwest::Client> {
     })?;
     let proxy_url =
         Url::parse(proxy_url).map_err(|_| TransportError::storage("本机网络代理地址无效"))?;
-    let backend = Url::parse(&status.server_url)
-        .map_err(|_| TransportError::storage("本机网络服务地址无效"))?;
-    let proxy = reqwest::Proxy::custom(move |url| {
-        (url.origin() == backend.origin()).then(|| proxy_url.clone())
-    })
-    .basic_auth("rightdata", proxy_token);
+    if proxy_url.scheme() != "http" || proxy_url.host_str() != Some("127.0.0.1") || proxy_url.port().is_none() {
+        return Err(TransportError::storage("本机网络代理地址无效"));
+    }
+    let proxy = reqwest::Proxy::all(proxy_url)
+        .map_err(|_| TransportError::storage("本机网络代理地址无效"))?
+        .basic_auth("rightdata", proxy_token);
     client_builder()?
         .no_proxy()
         .proxy(proxy)
@@ -914,7 +958,10 @@ fn build_proxy_client(status: &ServiceStatus) -> Result<reqwest::Client> {
 }
 
 fn client_builder() -> Result<reqwest::ClientBuilder> {
-    let mut builder = reqwest::Client::builder();
+    let mut builder = reqwest::Client::builder().add_root_certificate(
+        reqwest::Certificate::from_pem(include_bytes!("../../platform/rightdata-ca.crt"))
+            .map_err(|_| TransportError::storage("内置服务证书无效"))?,
+    );
     #[cfg(debug_assertions)]
     if let Some(value) = std::env::var_os("RIGHTDATA_TEST_CA_PEM") {
         let path = std::path::PathBuf::from(value);

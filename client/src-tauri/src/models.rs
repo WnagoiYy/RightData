@@ -29,8 +29,6 @@ pub struct ConfigureInput {
     #[serde(default)]
     pub discovery_url: Option<String>,
     #[serde(default)]
-    pub allow_public_relay: bool,
-    #[serde(default)]
     pub rebind_instance: bool,
 }
 

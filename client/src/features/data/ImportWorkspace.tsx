@@ -1,3 +1,4 @@
+import { useDataCatalog } from './use-data-catalog'
 import {
   Alert,
   App,
@@ -26,13 +27,11 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DATA_TYPES,
-  createImportCsv,
   encodePath,
   errorMessage,
   formatBytes,
   formatCell,
   hasPermission,
-  normalizeParsedRows,
   parseJobProgress,
   parseJobResult,
   jobStateText,
@@ -41,26 +40,18 @@ import {
 } from './data-utils'
 import { DataJobHistory, useRecoverableJob } from './job-recovery'
 import { JobNotice } from './JobNotice'
+import type { ImportSession, SheetPreview } from './import-runtime'
 import type {
   DataFeatureProps,
-  DataField,
   DataJob,
-  DatasetSummary,
   ImportMapping,
   JobState,
-  ParsedDataFile,
   UploadReceipt,
 } from './types'
 import './data-workspace.css'
 
 type ImportTargetMode = 'existing' | 'create'
 type ImportMode = 'append' | 'merge' | 'skip_existing' | 'replace_where' | 'replace_all'
-
-type ParsedWorkbook = {
-  file: File
-  sheets: Record<string, unknown[][]>
-  sheetNames: string[]
-}
 
 const terminalStates = new Set<JobState>(['succeeded', 'failed', 'canceled', 'expired'])
 
@@ -78,12 +69,6 @@ function uploadStorage(): Storage | undefined {
   } catch {
     return undefined
   }
-}
-
-async function fileDigest(file: File): Promise<string> {
-  const data = await file.arrayBuffer()
-  const digest = await crypto.subtle.digest('SHA-256', data)
-  return Array.from(new Uint8Array(digest), (value) => value.toString(16).padStart(2, '0')).join('')
 }
 
 function cachedUpload(taskScope: string | undefined, fingerprint: string): UploadReceipt | null {
@@ -112,22 +97,21 @@ function cacheUpload(taskScope: string | undefined, fingerprint: string, receipt
 
 export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProps) {
   const { message } = App.useApp()
-  const [datasets, setDatasets] = useState<DatasetSummary[]>([])
-  const [tables, setTables] = useState<string[]>([])
-  const [targetFields, setTargetFields] = useState<DataField[]>([])
-  const [datasetId, setDatasetId] = useState('')
-  const [tableName, setTableName] = useState('')
   const [targetMode, setTargetMode] = useState<ImportTargetMode>('existing')
+  const { datasets, datasetId, setDatasetId, tables, tableName, setTableName, fields: targetFields } =
+    useDataCatalog(api, true, targetMode === 'existing')
   const [newTableName, setNewTableName] = useState('')
   const [importMode, setImportMode] = useState<ImportMode>('append')
   const [keyFields, setKeyFields] = useState<string[]>([])
   const [conditionField, setConditionField] = useState('')
   const [conditionValue, setConditionValue] = useState('')
-  const [workbook, setWorkbook] = useState<ParsedWorkbook | null>(null)
+  const [workbook, setWorkbook] = useState<ImportSession | null>(null)
   const [sheetName, setSheetName] = useState('')
-  const [parsed, setParsed] = useState<ParsedDataFile | null>(null)
+  const [parsed, setParsed] = useState<SheetPreview | null>(null)
   const [mappings, setMappings] = useState<ImportMapping[]>([])
   const [parsing, setParsing] = useState(false)
+  const fileSequence = useRef(0)
+  const reader = useRef<AbortController | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const uploadCache = useRef<{ fingerprint: string; receipt: UploadReceipt } | null>(null)
 
@@ -158,56 +142,20 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     uploadCache.current = null
   }, [taskScope])
 
-  const loadDatasets = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const response = await api.request<{ datasets: DatasetSummary[] }>('/api/v1/datasets', { signal })
-      setDatasets(response.datasets ?? [])
-      setDatasetId((current) => current || response.datasets?.[0]?.id || '')
-    } catch (error) {
-      if (!signal?.aborted) message.error(errorMessage(error))
-    }
-  }, [api, message])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void loadDatasets(controller.signal)
-    return () => controller.abort()
-  }, [loadDatasets])
-
-  useEffect(() => {
-    setTables([])
-    setTableName('')
-    setTargetFields([])
-    if (!datasetId) return
-    const controller = new AbortController()
-    api.request<{ tables: string[] }>(`/api/v1/datasets/${encodePath(datasetId)}/tables`, { signal: controller.signal })
-      .then((response) => {
-        setTables(response.tables ?? [])
-        setTableName(response.tables?.[0] ?? '')
-      })
-      .catch((error) => { if (!controller.signal.aborted) message.error(errorMessage(error)) })
-    return () => controller.abort()
-  }, [api, datasetId, message])
-
-  useEffect(() => {
-    setTargetFields([])
-    if (!datasetId || !tableName || targetMode !== 'existing') return
-    const controller = new AbortController()
-    api.request<{ fields: DataField[] }>(`/api/v1/datasets/${encodePath(datasetId)}/tables/${encodePath(tableName)}/schema`, { signal: controller.signal })
-      .then((response) => setTargetFields(response.fields ?? []))
-      .catch((error) => { if (!controller.signal.aborted) message.error(errorMessage(error)) })
-    return () => controller.abort()
-  }, [api, datasetId, message, tableName, targetMode])
-
   useEffect(() => {
     if (!parsed) {
       setMappings([])
       return
     }
+    const fieldsByName = new Map<string, string>()
+    for (const field of targetFields) {
+      const key = field.name.toLocaleLowerCase()
+      if (!fieldsByName.has(key)) fieldsByName.set(key, field.name)
+    }
     setMappings(parsed.headers.map((source, index) => {
       const target = targetMode === 'create'
         ? source
-        : targetFields.find((field) => field.name.toLocaleLowerCase() === source.toLocaleLowerCase())?.name ?? ''
+        : fieldsByName.get(source.toLocaleLowerCase()) ?? ''
       return {
         source,
         target,
@@ -218,13 +166,28 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
   // A new file, sheet or target starts fresh mappings instead of reusing another target's choices.
   }, [parsed, targetFields, targetMode])
 
-  const parseSheet = useCallback((source: ParsedWorkbook, nextSheet: string) => {
-    const matrix = source.sheets[nextSheet]
-    const normalized = normalizeParsedRows(source.file.name, nextSheet, matrix)
+  useEffect(() => () => {
+    fileSequence.current++
+    reader.current?.abort()
+  }, [])
+
+  const parseSheet = useCallback(async (source: ImportSession, nextSheet: string, sequence = ++fileSequence.current) => {
     setSheetName(nextSheet)
-    setParsed(normalized)
+    setParsing(true)
+    setParsed(null)
     clearJob()
-  }, [clearJob])
+    try {
+      const data = await source.preview(nextSheet)
+      if (sequence !== fileSequence.current) return false
+      setParsed(data)
+      return true
+    } catch (error) {
+      if (sequence === fileSequence.current) message.error(errorMessage(error))
+      return false
+    } finally {
+      if (sequence === fileSequence.current) setParsing(false)
+    }
+  }, [clearJob, message])
 
   const parseFile = async (file: File) => {
     const extension = fileExtension(file.name)
@@ -232,31 +195,24 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       message.error('请选择 CSV、XLSX 或 XLS 文件')
       return
     }
+    const sequence = ++fileSequence.current
+    reader.current?.abort()
+    const controller = new AbortController()
+    reader.current = controller
     setParsing(true)
+    setWorkbook(null)
+    setParsed(null)
     try {
-      const XLSX = await import('xlsx/dist/xlsx.full.min.js')
-      const bytes = await file.arrayBuffer()
-      const source = XLSX.read(bytes, { type: 'array', raw: true, cellDates: true, codepage: 65001 })
-      const sheets: Record<string, unknown[][]> = {}
-      for (const name of source.SheetNames) {
-        sheets[name] = XLSX.utils.sheet_to_json(source.Sheets[name], {
-          header: 1,
-          raw: true,
-          defval: null,
-          blankrows: false,
-        }) as unknown[][]
-      }
-      if (!source.SheetNames.length) throw new Error('文件中没有可读取的工作表')
-      const next: ParsedWorkbook = { file, sheets, sheetNames: source.SheetNames }
+      const { openImportSession } = await import('./import-runtime')
+      if (controller.signal.aborted) return
+      const next = await openImportSession(file, controller.signal)
+      if (controller.signal.aborted) return
       setWorkbook(next)
-      parseSheet(next, source.SheetNames[0])
-      message.success(`已解析 ${file.name}`)
+      if (await parseSheet(next, next.sheetNames[0], sequence)) message.success(`已解析 ${file.name}`)
     } catch (error) {
-      setWorkbook(null)
-      setParsed(null)
-      message.error(errorMessage(error))
+      if (sequence === fileSequence.current) message.error(errorMessage(error))
     } finally {
-      setParsing(false)
+      if (sequence === fileSequence.current) setParsing(false)
     }
   }
 
@@ -264,7 +220,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
   const availableTargetNames = targetMode === 'create' ? selectedMappings.map((mapping) => mapping.target) : targetFields.map((field) => field.name)
 
   const submitImport = async () => {
-    if (!parsed || !datasetId) return
+    if (!parsed || !workbook || !datasetId) return
     const target = targetMode === 'create' ? newTableName.trim() : tableName
     if (!target) {
       message.warning('请选择或输入目标数据表')
@@ -285,8 +241,8 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     setSubmitting(true)
     let schemaOperation: ReturnType<typeof stableOperation> | undefined
     try {
-      const csv = createImportCsv(parsed, mappings)
-      const fingerprint = await fileDigest(csv)
+      const csv = await workbook.csv(parsed.sheetName, mappings)
+      const fingerprint = csv.sha256
       let receipt = uploadCache.current?.fingerprint === fingerprint && usableUpload(uploadCache.current.receipt)
         ? uploadCache.current.receipt
         : cachedUpload(taskScope, fingerprint)
@@ -363,24 +319,27 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     }
   }
 
+  const targetOptions = useMemo(() => targetFields.map((field) => ({ value: field.name, label: `${field.name} · ${field.dataType}` })), [targetFields])
+  const typeOptions = useMemo(() => DATA_TYPES.map((type) => ({ value: type, label: type })), [])
   const mappingColumns: ColumnsType<ImportMapping> = [
     { title: '导入', dataIndex: 'included', width: 58, render: (value, row) => <Switch size="small" checked={value} onChange={(included) => setMappings((items) => items.map((item) => item.source === row.source ? { ...item, included } : item))} /> },
     { title: '源字段', dataIndex: 'source', ellipsis: true },
     { title: <SwapOutlined />, key: 'arrow', width: 38, align: 'center', render: () => '→' },
     { title: '目标字段', dataIndex: 'target', render: (value, row) => targetMode === 'create'
       ? <Input size="small" value={value} disabled={!row.included} onChange={(event) => setMappings((items) => items.map((item) => item.source === row.source ? { ...item, target: event.target.value } : item))} />
-      : <Select size="small" allowClear showSearch optionFilterProp="label" value={value || undefined} disabled={!row.included} options={targetFields.map((field) => ({ value: field.name, label: `${field.name} · ${field.dataType}` }))} onChange={(target) => setMappings((items) => items.map((item) => item.source === row.source ? { ...item, target: target ?? '' } : item))} /> },
-    ...(targetMode === 'create' ? [{ title: '字段类型', dataIndex: 'dataType', width: 150, render: (value: string, row: ImportMapping) => <Select size="small" showSearch value={value} options={DATA_TYPES.map((type) => ({ value: type, label: type }))} onChange={(dataType) => setMappings((items) => items.map((item) => item.source === row.source ? { ...item, dataType } : item))} /> }] : []),
+      : <Select size="small" allowClear showSearch optionFilterProp="label" value={value || undefined} disabled={!row.included} options={targetOptions} onChange={(target) => setMappings((items) => items.map((item) => item.source === row.source ? { ...item, target: target ?? '' } : item))} /> },
+    ...(targetMode === 'create' ? [{ title: '字段类型', dataIndex: 'dataType', width: 150, render: (value: string, row: ImportMapping) => <Select size="small" showSearch value={value} options={typeOptions} onChange={(dataType) => setMappings((items) => items.map((item) => item.source === row.source ? { ...item, dataType } : item))} /> }] : []),
   ]
 
-  const previewColumns: ColumnsType<Record<string, unknown>> = parsed?.headers.map((header, index) => ({
+  const previewRows = useMemo(() => parsed?.rows.map((row, rowIndex) => ({ ...Object.fromEntries(row.map((value, index) => [String(index), value])), __rightdataClientRowKey: String(rowIndex) })) ?? [], [parsed])
+  const previewColumns = useMemo<ColumnsType<Record<string, unknown>>>(() => parsed?.headers.map((header, index) => ({
     title: <span className="rd-column-heading"><b>{header}</b><small>{parsed.inferredTypes[index]}</small></span>,
     dataIndex: String(index),
     key: `${header}-${index}`,
     width: 150,
     ellipsis: true,
     render: (value: unknown) => value == null ? <span className="rd-null">NULL</span> : formatCell(value),
-  })) ?? []
+  })) ?? [], [parsed])
 
   if (!canWrite) {
     return <div className="rd-workspace rd-permission-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有数据写入权限" /></div>
@@ -445,9 +404,9 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
 
       {workbook && <div className="rd-import-file">
         <FileExcelOutlined />
-        <span><b>{workbook.file.name}</b><small>{formatBytes(workbook.file.size)} · {parsed?.rows.length.toLocaleString()} 行</small></span>
+        <span><b>{workbook.file.name}</b><small>{formatBytes(workbook.file.size)}{parsed && ` · ${parsed.rowCount.toLocaleString()} 行`}</small></span>
       </div>}
-      {workbook && workbook.sheetNames.length > 1 && <Select value={sheetName} options={workbook.sheetNames.map((name) => ({ value: name, label: name }))} onChange={(name) => parseSheet(workbook, name)} />}
+      {workbook && workbook.sheetNames.length > 1 && <Select aria-label="工作表" value={sheetName} options={workbook.sheetNames.map((name) => ({ value: name, label: name }))} onChange={(name) => void parseSheet(workbook, name)} />}
 
       <Button type="primary" block icon={<CloudUploadOutlined />} loading={submitting} disabled={!parsed || !datasetId || !selectedMappings.length || Boolean(job && !terminalStates.has(job.state))} onClick={() => void submitImport()}>提交导入任务</Button>
     </aside>
@@ -483,7 +442,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       {!parsed ? <Empty className="rd-import-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description="选择文件后在此预览和映射字段" /> : <Spin spinning={parsing}>
         {targetMode === 'existing' && !targetFields.length && <Alert type="warning" showIcon title="目标表结构尚未加载，暂不能完成字段映射" />}
         <div className="rd-mapping-table"><Table<ImportMapping> rowKey="source" size="small" bordered pagination={false} columns={mappingColumns} dataSource={mappings} scroll={{ x: 660, y: 236 }} /></div>
-        <div className="rd-preview-head"><b>数据预览</b><span>显示前 {Math.min(parsed.rows.length, 50)} 行，共 {parsed.rows.length.toLocaleString()} 行</span></div>
+        <div className="rd-preview-head"><b>数据预览</b><span>显示前 {Math.min(parsed.rowCount, 50)} 行，共 {parsed.rowCount.toLocaleString()} 行</span></div>
         <Table<Record<string, unknown>>
           className="rd-preview-table"
           rowKey="__rightdataClientRowKey"
@@ -491,7 +450,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
           bordered
           pagination={false}
           columns={previewColumns}
-          dataSource={parsed.rows.slice(0, 50).map((row, rowIndex) => ({ ...Object.fromEntries(row.map((value, index) => [String(index), value])), __rightdataClientRowKey: String(rowIndex) }))}
+          dataSource={previewRows}
           scroll={{ x: Math.max(720, parsed.headers.length * 150), y: 310 }}
         />
       </Spin>}

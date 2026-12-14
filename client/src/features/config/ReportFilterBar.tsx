@@ -1,5 +1,5 @@
 import { DownOutlined, UpOutlined } from '@ant-design/icons'
-import { Button, Popover } from 'antd'
+import { Button } from 'antd'
 import { useId, useLayoutEffect, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 
 type ReportFilter = {
@@ -31,9 +31,8 @@ export function ReportFilterBar({ fields, actions }: { fields: ReportFilter[]; a
     const fitFields = () => {
       const style = getComputedStyle(row)
       const gap = parseFloat(style.columnGap)
-      const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight)
-      const available = row.clientWidth - padding - actionGroup.getBoundingClientRect().width - gap
-      const moreWidth = parseFloat(style.getPropertyValue('--rd-report-more-width'))
+      const available = row.clientWidth - actionGroup.getBoundingClientRect().width - gap
+      const moreWidth = parseFloat(style.getPropertyValue('--rd-report-control-height'))
       const maxWidth = available - moreWidth - gap
       const fieldBounds = sizingRow.getBoundingClientRect()
       if (fieldBounds.width <= available) {
@@ -55,6 +54,10 @@ export function ReportFilterBar({ fields, actions }: { fields: ReportFilter[]; a
     return () => observer.disconnect()
   }, [fields.length])
 
+  useLayoutEffect(() => {
+    if (open) panel.current?.focus({ preventScroll: true })
+  }, [open])
+
   const renderField = (field: ReportFilter) => <label className={filterClass(field)} key={field.key}>
     <span>{field.label}</span>{field.control}
   </label>
@@ -66,31 +69,23 @@ export function ReportFilterBar({ fields, actions }: { fields: ReportFilter[]; a
     trigger.current?.focus()
   }
 
-  return <div className="rd-config-querybar rd-report-querybar" ref={bar}>
-    {/* Measure each label and its configured control width without mounting another input. */}
-    <div className="rd-report-filter-measure" aria-hidden="true">
-      <div className="rd-report-filter-inline" ref={measure}>
-        {fields.map(field => <div className={filterClass(field)} key={field.key}><span>{field.label}</span></div>)}
+  return <div className="rd-report-querybar-slot">
+    <div className="rd-config-querybar rd-report-querybar" data-expanded={open} onKeyDown={closeOnEscape}>
+      {/* Measure each label and its configured control width without mounting another input. */}
+      <div className="rd-report-filter-measure" aria-hidden="true">
+        <div className="rd-report-filter-inline" ref={measure}>
+          {fields.map(field => <div className={filterClass(field)} key={field.key}><span>{field.label}</span></div>)}
+        </div>
       </div>
-    </div>
-    <div className="rd-report-filter-inline">
-      {fields.slice(0, visibleCount).map(renderField)}
-    </div>
-    {overflow.length > 0 && <Popover
-      trigger="click"
-      placement="bottom"
-      arrow={false}
-      destroyOnHidden
-      open={open}
-      afterOpenChange={visible => { if (visible) panel.current?.focus() }}
-      onOpenChange={setOpen}
-      content={<div ref={panel} id={panelId} role="group" aria-label="更多筛选条件" tabIndex={-1} className="rd-report-filter-panel" onKeyDown={closeOnEscape}>
+      <div className="rd-report-filter-row" ref={bar}>
+        <div className="rd-report-filter-inline">{fields.slice(0, visibleCount).map(renderField)}</div>
+        {overflow.length > 0 && <Button ref={trigger} className="rd-report-filter-more" title="更多筛选条件" aria-label="更多筛选条件"
+          aria-expanded={open} aria-controls={open ? panelId : undefined} icon={open ? <UpOutlined /> : <DownOutlined />} onClick={() => setOpen(value => !value)} />}
+        <div className="rd-report-filter-actions" ref={buttons} onClickCapture={() => setOpen(false)}>{actions}</div>
+      </div>
+      {open && overflow.length > 0 && <div ref={panel} id={panelId} role="group" aria-label="更多筛选条件" tabIndex={-1} className="rd-report-filter-panel">
         {overflow.map(renderField)}
       </div>}
-    >
-      <Button ref={trigger} className="rd-report-filter-more" title="更多筛选条件" aria-label="更多筛选条件"
-        aria-expanded={open} aria-controls={open ? panelId : undefined} icon={open ? <UpOutlined /> : <DownOutlined />} onKeyDown={closeOnEscape} />
-    </Popover>}
-    <div className="rd-report-filter-actions" ref={buttons} onClickCapture={() => setOpen(false)}>{actions}</div>
+    </div>
   </div>
 }

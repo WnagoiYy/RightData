@@ -1,81 +1,177 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Alert, App, Button, Empty, Input, Select, Space, Spin, Tag, Tree } from 'antd';
-import type { DataNode } from 'antd/es/tree';
-import { ReloadOutlined, SaveOutlined } from '@ant-design/icons';
-import type { Api } from '../../lib/api';
+import { App, Button, Checkbox, Grid, Input, Tag, Tooltip, type TableProps } from 'antd';
+import { CaretDownOutlined, CaretRightOutlined, InfoCircleOutlined, LockOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
+import { errorMessage, type Api } from '../../lib/api';
+import type { SystemMenu } from '../../lib/navigation';
 import { Failure } from '../../components/Feedback';
 import { FilterField } from '../../components/FilterField';
+import { WorkspaceTable } from '../../components/WorkspaceTable';
 import type { RoleBody, SharedConfig } from '../config/types';
+import { filterTree, menuGrants, menuTree, selectedLeaves, type MenuCatalog, type MenuRow } from './menu-permissions';
 import './access.css';
-import { isPrimaryPage, type SystemMenu } from '../../lib/navigation';
 
-type PermissionMenu = { id: string; name: string; parentId: string; permissions: string[]; disabled?: boolean; roleIds?: string[] };
-const groups = [{ id: 'admin', name: '系统管理' }, { id: 'config', name: '配置管理' }, { id: 'resources', name: '资源管理' }, { id: 'data-management', name: '数据管理' }, { id: 'logs', name: '系统日志' }, { id: 'dynamic', name: '业务菜单' }];
-function selectedMenus(role: SharedConfig<RoleBody>, catalog: PermissionMenu[]) {
-  if (role.body.menuIds) return role.body.menuIds;
-  return catalog.filter(menu => role.body.permissions?.includes('*') || role.body.permissions?.includes(menu.permissions[0])).map(menu => menu.id);
+type Role = SharedConfig<RoleBody>;
+type Drafts = Map<string, Set<string>>;
+
+function expandedIds(rows: MenuRow[]): string[] {
+  return rows.flatMap(row => row.children ? [row.id, ...expandedIds(row.children)] : []);
 }
 
 export function MenuPermissionsWorkspace({ api, onChanged, systemMenus }: { api: Api; onChanged: () => void; systemMenus?: SystemMenu[] }) {
-  const { message, modal } = App.useApp();
-  const [roles, setRoles] = useState<SharedConfig<RoleBody>[]>([]);
-  const [catalog, setCatalog] = useState<PermissionMenu[]>([]);
-  const [catalogGroups, setCatalogGroups] = useState<PermissionMenu[]>();
-  const [selectedId, setSelectedId] = useState('');
-  const [checked, setChecked] = useState<string[]>([]);
+  const { notification, modal } = App.useApp();
+  const narrow = Grid.useBreakpoint().xs;
+  const menuWidth = narrow ? 142 : 220;
+  const roleWidth = narrow ? 112 : 144;
+  const [roles, setRoles] = useState<Role[]>([]);
+  const [catalog, setCatalog] = useState<MenuCatalog>({ items: [] });
+  const [drafts, setDrafts] = useState<Drafts>(new Map());
+  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>();
   const pending = useRef<Promise<void> | undefined>(undefined);
-  const selectedRef = useRef(selectedId); selectedRef.current = selectedId;
-  const selected = roles.find(role => role.id === selectedId);
-  const unrestricted = selected?.body.permissions?.includes('*');
-  const original = selected ? selectedMenus(selected, catalog) : [];
-  const dirty = !!selected && JSON.stringify([...checked].sort()) !== JSON.stringify([...original].sort());
   const load = useCallback(() => {
     if (pending.current) return pending.current;
-    setLoading(true); setError(undefined);
-    const request = Promise.all([api.request<{ items: SharedConfig<RoleBody>[] }>('/api/v1/configs?kind=role'), api.request<{ items: PermissionMenu[]; groups?: PermissionMenu[] }>('/api/v1/permission-menus')])
-      .then(([roleList, menus]) => {
-        setRoles(roleList.items); setCatalog(menus.items); setCatalogGroups(menus.groups);
-        const next = roleList.items.find(role => role.id === selectedRef.current) || roleList.items[0];
-        setSelectedId(next?.id || ''); setChecked(next ? selectedMenus(next, menus.items) : []);
-      }).catch(setError).finally(() => { setLoading(false); pending.current = undefined; });
-    pending.current = request; return request;
+    setLoading(true);
+    setError(undefined);
+    const request = Promise.all([
+      api.request<{ items: Role[] }>('/api/v1/configs?kind=role'),
+      api.request<MenuCatalog>('/api/v1/permission-menus'),
+    ]).then(([roleList, menus]) => {
+      setRoles(roleList.items);
+      setCatalog(menus);
+      setDrafts(new Map());
+    }).catch(setError).finally(() => { setLoading(false); pending.current = undefined; });
+    pending.current = request;
+    return request;
   }, [api]);
   useEffect(() => { void load(); }, [load]);
-  const discardThen = (action: () => void) => { if (!dirty) action(); else modal.confirm({ title: '放弃未保存的菜单权限？', okText: '放弃更改', cancelText: '继续编辑', onOk: action }); };
-  const tree = useMemo(() => {
-    const build = (parent: string, seen = new Set<string>()): DataNode[] => catalog.filter(menu => (menu.id.startsWith('page:') && isPrimaryPage(menu.id.slice(5)) ? '' : menu.parentId) === parent && !seen.has(menu.id)).map(menu => {
-      const children = build(menu.id, new Set([...seen, menu.id]));
-      const restricted = !!menu.roleIds?.length && !menu.roleIds.includes(selectedId);
-      return { key: menu.id, title: <Space size={6}><span>{menu.name}</span>{menu.disabled && <Tag>停用</Tag>}{restricted && <Tag color="orange">另有限定角色</Tag>}</Space>, children, dataName: menu.name };
-    });
-    const sections: { id: string; name: string }[] = catalogGroups !== undefined ? [...catalogGroups] : groups.map(group => ({ id: `group:${group.id}`, name: systemMenus?.find(menu => menu.id === `group:${group.id}`)?.name || group.name }));
-    if (!sections.some(group => group.id === 'group:dynamic')) sections.push({ id: 'group:dynamic', name: '业务菜单' });
-    return [...build(''), ...sections.map(group => ({ key: group.id, title: group.name, children: build(group.id) })).filter(group => group.children.length)];
-  }, [catalog, catalogGroups, selectedId, systemMenus]);
-  const save = async () => {
-    if (!selected) return;
-    setSaving(true); setError(undefined);
-    try {
-      const result = await api.request<SharedConfig<RoleBody>>(`/api/v1/roles/${encodeURIComponent(selected.id)}/menus`, { method: 'PUT', body: { menuIds: checked.filter(id => catalog.some(menu => menu.id === id)), version: selected.version } });
-      setRoles(value => value.map(role => role.id === result.id ? result : role)); setChecked(result.body.menuIds || []);
-      message.success('菜单权限已保存'); onChanged();
-    } catch (cause) { setError(cause); }
-    finally { setSaving(false); }
+
+  const refresh = () => {
+    if (!drafts.size) { void load(); return; }
+    modal.confirm({ title: '放弃未保存的菜单权限？', okText: '放弃更改', cancelText: '继续编辑', onOk: load });
   };
-  return <div className="workspace-stack access-workspace access-menu-workspace">
-    <div className="toolbar"><FilterField label="角色"><Select aria-label="选择角色" className="access-role-select" showSearch optionFilterProp="label" placeholder="选择角色" value={selectedId || undefined} disabled={loading || saving} options={roles.map(role => ({ value: role.id, label: `${role.name}${role.body.enabled === false ? '（停用）' : ''}` }))} onChange={id => discardThen(() => { const role = roles.find(item => item.id === id); setSelectedId(id); setChecked(role ? selectedMenus(role, catalog) : []); })} /></FilterField><div className="toolbar-spacer" /><Button icon={<ReloadOutlined />} loading={loading} disabled={saving} onClick={() => discardThen(() => void load())}>刷新</Button><Button type="primary" icon={<SaveOutlined />} disabled={!selected || unrestricted || loading || (!dirty && selected.body.menuIds !== undefined)} loading={saving} onClick={() => void save()}>保存权限</Button></div>
-    <Failure error={error} retry={() => discardThen(() => void load())} />
-    {unrestricted && <Alert type="info" showIcon title="此角色拥有全部权限；如需限制菜单，请先在角色管理中移除“实例管理员”权限。" />}
-    {selected?.body.enabled === false && <Alert type="warning" showIcon title="此角色已停用，授权将在启用后生效。" />}
-    <section className="access-panel" aria-label="菜单授权树">
-      <div className="access-panel-toolbar"><Input.Search aria-label="查找菜单" placeholder="查找菜单" allowClear value={search} onChange={event => setSearch(event.target.value)} className="search-input" /><Space wrap><span className="access-muted">已选 {checked.length} 个菜单</span>{dirty && <Tag color="gold">未保存</Tag>}<Button size="small" disabled={!selected || unrestricted || loading || saving} onClick={() => setChecked(catalog.map(menu => menu.id))}>全选</Button><Button size="small" disabled={!selected || unrestricted || loading || saving} onClick={() => setChecked([])}>清空</Button></Space></div>
-      <Spin spinning={loading}><div className="access-tree">
-        {selected ? <Tree key={catalog.map(menu => menu.id).join('|')} checkable defaultExpandAll blockNode selectable={false} disabled={unrestricted || saving || loading} treeData={tree} checkedKeys={unrestricted ? catalog.map(menu => menu.id) : checked} onCheck={keys => setChecked((Array.isArray(keys) ? keys : keys.checked).map(String).filter(id => !id.startsWith('group:')))} filterTreeNode={node => !!search.trim() && String((node as DataNode & { dataName?: string }).dataName || '').toLowerCase().includes(search.trim().toLowerCase())} /> : !loading && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无角色，请先在角色管理中创建" />}
-      </div></Spin>
-    </section>
+  const rows = useMemo(() => menuTree(catalog, systemMenus), [catalog, systemMenus]);
+  const original = useMemo(() => new Map(roles.map(role => [role.id, selectedLeaves(rows, role.body)])), [roles, rows]);
+  const visible = useMemo(() => filterTree(rows, search.trim().toLowerCase()), [rows, search]);
+  const visibleIds = useMemo(() => visible.flatMap(row => row.leaves), [visible]);
+  const expanded = useMemo(() => expandedIds(visible).filter(id => !collapsed.has(id)), [visible, collapsed]);
+  const busy = loading || saving;
+  const change = (role: Role, ids: string[], checked: boolean) => {
+    const initial = original.get(role.id)!;
+    setDrafts(previous => {
+      const next = new Map(previous);
+      const selected = new Set(next.get(role.id) ?? initial);
+      for (const id of ids) {
+        if (checked) selected.add(id);
+        else selected.delete(id);
+      }
+      if (selected.size === initial.size && [...initial].every(id => selected.has(id))) next.delete(role.id);
+      else next.set(role.id, selected);
+      return next;
+    });
+  };
+
+  const save = async () => {
+    if (busy || !drafts.size) return;
+    const saved = new Map<string, Role>();
+    const failures: string[] = [];
+    setSaving(true);
+    try {
+      for (const role of roles) {
+        const selected = drafts.get(role.id);
+        if (!selected || role.body.permissions?.includes('*')) continue;
+        try {
+          const menuIds = menuGrants(rows, selected, role.body.menuIds);
+          const result = await api.request<Role>(`/api/v1/roles/${encodeURIComponent(role.id)}/menus`, {
+            method: 'PUT', body: { menuIds, version: role.version },
+          });
+          saved.set(role.id, result);
+        } catch (cause) {
+          failures.push(`${role.name}：${errorMessage(cause)}`);
+        }
+      }
+      setRoles(current => current.map(role => saved.get(role.id) ?? role));
+      setDrafts(current => new Map([...current].filter(([id]) => !saved.has(id))));
+      if (failures.length) {
+        notification.error({
+          placement: 'bottomRight', title: saved.size ? `已保存 ${saved.size} 个角色，${failures.length} 个未保存` : '菜单权限保存失败',
+          description: <div style={{ maxHeight: '30dvh', overflow: 'auto' }}>
+            {failures.map((failure, index) => <div key={index}>{failure}</div>)}
+          </div>,
+        });
+      } else {
+        notification.success({ title: '菜单权限已保存', placement: 'bottomRight' });
+        onChanged();
+      }
+    } finally { setSaving(false); }
+  };
+
+  const columns: NonNullable<TableProps<MenuRow>['columns']> = [
+    {
+      key: 'menu', title: '菜单名称', fixed: 'left', width: menuWidth,
+      render: (_, row) => <>
+        <span className={row.children ? 'menu-branch' : undefined}>{row.name}</span>
+        {row.disabled && <Tag>停用</Tag>}
+      </>,
+    },
+    ...roles.map(role => {
+      const unrestricted = role.body.permissions?.includes('*');
+      const selected = drafts.get(role.id) ?? original.get(role.id)!;
+      const checkbox = (name: string, ids: string[]) => {
+        const count = ids.reduce((total, id) => total + Number(selected.has(id)), 0);
+        const checked = !!count && count === ids.length;
+        const partial = count > 0 && !checked;
+        return <Checkbox aria-label={`${name}：${role.name}`} aria-checked={partial ? 'mixed' : checked}
+          checked={checked} indeterminate={partial} disabled={busy || unrestricted || !ids.length}
+          onChange={event => change(role, ids, event.target.checked)} />;
+      };
+      return {
+        key: role.id, width: roleWidth, align: 'center' as const,
+        title: <span className="role-column-heading">
+          <span>{role.name}</span>
+          {role.body.enabled === false && <Tag>停用</Tag>}
+          {unrestricted && <Tooltip title="实例管理员拥有全部菜单权限"><LockOutlined aria-label="实例管理员拥有全部菜单权限" /></Tooltip>}
+          {checkbox('全选', visibleIds)}
+        </span>,
+        render: (_: unknown, row: MenuRow) => {
+          const restricted = !unrestricted && !!row.roleIds?.length && !row.roleIds.includes(role.id);
+          return <div className="menu-grant">
+            {checkbox(row.name, row.leaves)}
+            {restricted && <Tooltip title="此菜单另有限定角色，仅勾选该角色无法访问">
+              <InfoCircleOutlined tabIndex={0} aria-label="此菜单另有限定角色" />
+            </Tooltip>}
+          </div>;
+        },
+      };
+    }),
+  ];
+
+  return <div className="workspace-stack menu-permission-matrix">
+    <div className="toolbar">
+      <FilterField label="菜单"><Input.Search allowClear placeholder="查找菜单" aria-label="查找菜单" className="search-input"
+        value={search} onChange={event => { setSearch(event.target.value); setCollapsed(new Set()); }} /></FilterField>
+      <div className="toolbar-spacer" />
+      <Button aria-label="刷新" icon={<ReloadOutlined />} loading={loading} disabled={saving} onClick={refresh}>刷新</Button>
+      <Button type="primary" aria-label="保存权限" icon={<SaveOutlined />} loading={saving} disabled={loading || !drafts.size} onClick={() => void save()}>保存权限</Button>
+    </div>
+    <Failure error={error} retry={refresh} />
+    <WorkspaceTable<MenuRow> rowKey="id" size="small" bordered loading={loading} columns={columns}
+      dataSource={roles.length ? visible : []} pagination={false} scroll={{ x: menuWidth + roles.length * roleWidth }}
+      locale={{ emptyText: roles.length ? '没有匹配的菜单' : '暂无角色，请先在角色管理中创建' }}
+      expandable={{
+        expandedRowKeys: expanded, indentSize: narrow ? 12 : 18,
+        onExpand: (open, row) => setCollapsed(previous => {
+          const next = new Set(previous);
+          if (open) next.delete(row.id);
+          else next.add(row.id);
+          return next;
+        }),
+        expandIcon: ({ expanded: open, record, onExpand }) => record.children
+          ? <button type="button" className="menu-expander" aria-label={`${open ? '收起' : '展开'}${record.name}`} aria-expanded={open}
+              onClick={event => onExpand(record, event)}>{open ? <CaretDownOutlined /> : <CaretRightOutlined />}</button>
+          : <span className="menu-expander" />,
+      }} />
   </div>;
 }

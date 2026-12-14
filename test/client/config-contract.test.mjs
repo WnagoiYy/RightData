@@ -25,20 +25,19 @@ test('配置与普通资源路径遵守服务端契约', () => {
   assert.equal(core.normalizeResourceKind('screen'), 'screen')
 })
 
-test('资源策略只接受有效的字符串数组', () => {
+test('资源策略只保留启用状态和合法的查询引用', () => {
   assert.deepEqual(core.policyOf({ enabled: true, permissions: ['report.read', '', 3], definitionIds: ['query-1', null] }), {
     enabled: true,
-    permissions: ['report.read'],
     definitionIds: ['query-1'],
   })
-  assert.deepEqual(core.policyOf(null), { enabled: false, permissions: [], definitionIds: [] })
+  assert.deepEqual(core.policyOf(null), { enabled: false, definitionIds: [] })
 })
 
 test('新建资源默认保持草稿停用并包含完整策略字段', () => {
   for (const kind of ['report', 'dashboard', 'screen', 'bulletin']) {
     const body = core.emptyBody(kind)
     assert.equal(body.enabled, false)
-    assert.deepEqual(body.permissions, [])
+    assert.equal(Object.hasOwn(body, 'permissions'), false)
     assert.deepEqual(body.definitionIds, [])
   }
   assert.equal(core.emptyBody('menu').enabled, true)

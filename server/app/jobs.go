@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -16,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 )
 
 const (
@@ -62,11 +60,13 @@ type ImportJobSpec struct {
 }
 
 type ExportJobSpec struct {
-	DatasetID string   `json:"datasetId"`
-	Table     string   `json:"table"`
-	Fields    []string `json:"fields"`
-	Filters   []Filter `json:"filters,omitempty"`
-	OrderBy   []Order  `json:"orderBy,omitempty"`
+	DatasetID  string      `json:"datasetId"`
+	Table      string      `json:"table"`
+	Fields     []string    `json:"fields"`
+	GroupBy    []string    `json:"groupBy,omitempty"`
+	Aggregates []Aggregate `json:"aggregates,omitempty"`
+	Filters    []Filter    `json:"filters,omitempty"`
+	OrderBy    []Order     `json:"orderBy,omitempty"`
 }
 
 type BackupJobSpec struct {
@@ -234,6 +234,39 @@ func (a *App) submitJob(ctx context.Context, user *User, kind, datasetID, key st
 	return job, nil
 }
 
+type activeJob struct {
+	ownerID string
+	cancel  context.CancelFunc
+	done    <-chan struct{}
+}
+
+// A status request may borrow a small fraction of the existing request slots.
+// Never queue for one or hold a database connection during the wait.
+func (a *App) waitForJob(ctx context.Context, ownerID, id string, waitMS int) bool {
+	a.taskMu.Lock()
+	active, ok := a.tasks[id]
+	if !ok || active.ownerID != ownerID || a.jobWaiters >= min(2, a.Config.MaxConcurrentRequests/8) {
+		a.taskMu.Unlock()
+		return false
+	}
+	a.jobWaiters++
+	a.taskMu.Unlock()
+	defer func() {
+		a.taskMu.Lock()
+		a.jobWaiters--
+		a.taskMu.Unlock()
+	}()
+
+	timer := time.NewTimer(time.Duration(min(waitMS, 1400)) * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+	case <-active.done:
+	case <-timer.C:
+	}
+	return true
+}
+
 func (a *App) startJob(job Job, user *User) {
 	base := a.ctx
 	if base == nil {
@@ -257,9 +290,9 @@ func (a *App) startJob(job Job, user *User) {
 	ctx, cancel := context.WithTimeout(base, timeout)
 	a.taskMu.Lock()
 	if a.tasks == nil {
-		a.tasks = make(map[string]context.CancelFunc)
+		a.tasks = make(map[string]activeJob)
 	}
-	a.tasks[job.ID] = cancel
+	a.tasks[job.ID] = activeJob{ownerID: job.ActorID, cancel: cancel, done: ctx.Done()}
 	a.taskMu.Unlock()
 	a.wg.Add(1)
 	go func() {
@@ -319,7 +352,9 @@ func (a *App) resolveCommittedImport(job Job) bool {
 	if err != nil {
 		return false
 	}
-	database.Mu.Lock()
+	if lockDatabase(ctx, database) != nil {
+		return false
+	}
 	defer database.Mu.Unlock()
 	var actor, fingerprint, raw string
 	if err = database.DB.QueryRowContext(ctx, `SELECT actor,fingerprint,result FROM _rd_operations WHERE key=?`, job.IdempotencyKey).Scan(&actor, &fingerprint, &raw); err != nil || actor != job.ActorID || fingerprint != job.Fingerprint {
@@ -423,131 +458,16 @@ func (a *App) baseContext() context.Context {
 	return context.Background()
 }
 
-type csvCell struct {
-	Text   string
-	Quoted bool
-}
-
-func parseStrictCSV(data []byte) ([][]csvCell, error) {
-	const (
-		maxCSVColumns = 1024
-		maxCSVRows    = 250000
-		maxCSVCells   = 2000000
-	)
-	if len(data) == 0 {
-		return nil, Error(422, "empty_csv", "CSV 文件为空")
-	}
-	if bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}) {
-		return nil, Error(422, "csv_bom_not_allowed", "CSV 必须为 UTF-8 且不含 BOM")
-	}
-	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
-		return nil, Error(422, "invalid_csv_encoding", "CSV 必须为有效 UTF-8 文本")
-	}
-	rows := [][]csvCell{}
-	row := []csvCell{}
-	totalCells := 0
-	var limitErr error
-	field := strings.Builder{}
-	quoted, inQuotes, quoteClosed, atFieldStart := false, false, false, true
-	finishField := func() {
-		if limitErr != nil {
-			return
-		}
-		if len(row) >= maxCSVColumns {
-			limitErr = Error(422, "csv_too_many_columns", "CSV 每条记录不能超过 1024 个字段")
-			return
-		}
-		row = append(row, csvCell{Text: field.String(), Quoted: quoted})
-		field.Reset()
-		quoted, quoteClosed, atFieldStart = false, false, true
-	}
-	finishRow := func() {
-		finishField()
-		if limitErr != nil {
-			return
-		}
-		if len(rows) >= maxCSVRows || totalCells+len(row) > maxCSVCells {
-			limitErr = Error(413, "csv_record_limit", "CSV 记录过多，请拆分文件后分批导入")
-			return
-		}
-		totalCells += len(row)
-		rows = append(rows, row)
-		row = []csvCell{}
-	}
-	for i := 0; i < len(data); i++ {
-		b := data[i]
-		if b == '\r' {
-			return nil, Error(422, "invalid_csv_line_ending", "CSV 必须使用 LF 换行")
-		}
-		if inQuotes {
-			if b == '"' {
-				if i+1 < len(data) && data[i+1] == '"' {
-					field.WriteByte('"')
-					i++
-				} else {
-					inQuotes, quoteClosed = false, true
-				}
-			} else {
-				field.WriteByte(b)
-			}
-			continue
-		}
-		if quoteClosed && b != ',' && b != '\n' {
-			return nil, Error(422, "invalid_csv_quote", "CSV 引号字段结束后只能跟逗号或换行")
-		}
-		switch b {
-		case '"':
-			if !atFieldStart {
-				return nil, Error(422, "invalid_csv_quote", "CSV 字段中的双引号必须正确转义")
-			}
-			quoted, inQuotes, atFieldStart = true, true, false
-		case ',':
-			finishField()
-		case '\n':
-			finishRow()
-		default:
-			field.WriteByte(b)
-			atFieldStart = false
-		}
-		if limitErr != nil {
-			return nil, limitErr
-		}
-	}
-	if inQuotes {
-		return nil, Error(422, "invalid_csv_quote", "CSV 存在未闭合的引号字段")
-	}
-	if field.Len() > 0 || quoted || len(row) > 0 || data[len(data)-1] != '\n' {
-		finishRow()
-	}
-	if limitErr != nil {
-		return nil, limitErr
-	}
-	if len(rows) == 0 {
-		return nil, Error(422, "empty_csv", "CSV 文件为空")
-	}
-	width := len(rows[0])
-	if width == 0 {
-		return nil, Error(422, "invalid_csv_header", "CSV 表头不能为空")
-	}
-	for i, item := range rows {
-		if len(item) != width {
-			return nil, Error(422, "csv_field_count_mismatch", fmt.Sprintf("CSV 第 %d 条逻辑记录字段数量不一致", i+1))
-		}
-	}
-	return rows, nil
-}
-
 type importColumn struct {
-	Name       string
-	DataType   string
-	Nullable   bool
-	HasDefault bool
+	Name     string
+	DataType string
 }
 
 func jobQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
 func readImportColumns(ctx context.Context, tx *sql.Tx, table string) ([]importColumn, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT column_name,data_type,is_nullable,column_default FROM information_schema.columns WHERE table_schema='main' AND table_name=? ORDER BY ordinal_position`, table)
+	rows, err := tx.QueryContext(ctx, `SELECT column_name,data_type FROM duckdb_columns()
+		WHERE database_name='vault' AND schema_name='main' AND table_name=? ORDER BY column_index`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -555,12 +475,9 @@ func readImportColumns(ctx context.Context, tx *sql.Tx, table string) ([]importC
 	result := []importColumn{}
 	for rows.Next() {
 		var item importColumn
-		var nullable string
-		var defaultValue sql.NullString
-		if err = rows.Scan(&item.Name, &item.DataType, &nullable, &defaultValue); err != nil {
+		if err = rows.Scan(&item.Name, &item.DataType); err != nil {
 			return nil, err
 		}
-		item.Nullable, item.HasDefault = nullable == "YES", defaultValue.Valid
 		result = append(result, item)
 	}
 	return result, rows.Err()
@@ -607,29 +524,14 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	if limit <= 0 {
 		limit = 64 << 20
 	}
-	file, err := os.Open(upload.Path)
-	if err != nil {
-		return jobArtifact{}, Error(409, "upload_missing", "导入上传文件缺失")
-	}
-	data, err := io.ReadAll(io.LimitReader(file, limit+1))
-	_ = file.Close()
-	if err != nil {
-		return jobArtifact{}, Error(422, "upload_read_failed", "无法读取导入上传")
-	}
-	if int64(len(data)) > limit {
-		return jobArtifact{}, Error(413, "upload_too_large", "导入上传超过大小限制")
-	}
-	digest := sha256.Sum256(data)
-	if expectedUploadSHA256 == "" || !strings.EqualFold(expectedUploadSHA256, hex.EncodeToString(digest[:])) {
-		return jobArtifact{}, Error(409, "upload_changed", "导入上传内容已变化，请重新上传并创建任务")
-	}
-	rows, err := parseStrictCSV(data)
+	rows, err := readImportCSV(upload, limit, expectedUploadSHA256)
 	if err != nil {
 		return jobArtifact{}, err
 	}
-	headers := make([]string, len(rows[0]))
+	headers := make([]string, rows.width)
 	seen := map[string]bool{}
-	for i, cell := range rows[0] {
+	for i := range rows.width {
+		cell := rows.cell(0, i)
 		headers[i] = cell.Text
 		key := strings.ToLower(cell.Text)
 		if strings.TrimSpace(cell.Text) == "" || seen[key] {
@@ -653,8 +555,17 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	if err != nil {
 		return jobArtifact{}, err
 	}
-	database.Mu.Lock()
+	if err := lockDatabase(ctx, database); err != nil {
+		return jobArtifact{}, err
+	}
 	defer database.Mu.Unlock()
+	// A constraint or conversion error aborts a DuckDB transaction. Replay only
+	// a rolled-back batch under the same dataset lock to report the exact row.
+	return a.writeImport(ctx, database, job, spec, mode, authzRevision, rows, rows.height)
+}
+
+func (a *App) writeImport(ctx context.Context, database *Database, job Job, spec ImportJobSpec, mode, authzRevision string, rows *importCSV, batchEnd int) (jobArtifact, error) {
+	headers := spec.Columns
 	tx, err := database.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return jobArtifact{}, Error(422, "import_transaction_failed", "无法启动导入事务")
@@ -685,7 +596,7 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	insertSQL := `INSERT INTO ` + tableSQL + ` (` + strings.Join(columnSQL, ",") + `) VALUES (` + strings.Join(placeholders, ",") + `) RETURNING *`
 	artifact := jobArtifact{RolledBack: true}
 	if mode == "replace_all" {
-		if len(rows) == 1 {
+		if rows.height == 1 {
 			return jobArtifact{}, Error(422, "empty_replace_rejected", "空文件不能执行全表替换")
 		}
 		res, deleteErr := tx.ExecContext(ctx, `DELETE FROM `+tableSQL)
@@ -708,8 +619,8 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 		if !ok || conditionIndex < 0 {
 			return jobArtifact{}, Error(422, "replace_condition_column_missing", "替换条件字段必须存在于目标表和 CSV")
 		}
-		for i := 1; i < len(rows); i++ {
-			cell := rows[i][conditionIndex]
+		for i := 1; i < rows.height; i++ {
+			cell := rows.cell(i, conditionIndex)
 			if cell.Text == `\N` && !cell.Quoted || fmt.Sprint(spec.Condition.Value) != cell.Text {
 				return jobArtifact{}, Error(422, "row_outside_replace_scope", fmt.Sprintf("CSV 第 %d 条逻辑记录超出替换条件", i+1))
 			}
@@ -727,12 +638,32 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 		return jobArtifact{}, err
 	}
 	batchKeys := map[string]bool{}
-	for rowIndex := 1; rowIndex < len(rows); rowIndex++ {
+	rowIndex := 1
+	if batchEnd > 16 && len(headers) == len(columns) {
+		rowIndex, err = batchImport(ctx, tx, spec.Table, mode, columnSQL, byName, keyIndexes, rows, batchEnd, &artifact)
+		if err != nil {
+			if ctx.Err() != nil {
+				return jobArtifact{}, ctx.Err()
+			}
+			if rollbackErr := tx.Rollback(); rollbackErr != nil {
+				return jobArtifact{}, rollbackErr
+			}
+			// Reapply only the proven prefix in batches, then execute the
+			// failing batch in order. If the prefix itself fails on replay,
+			// use the original row path for the entire file.
+			if batchEnd != rows.height {
+				rowIndex = 1
+			}
+			return a.writeImport(ctx, database, job, spec, mode, authzRevision, rows, rowIndex)
+		}
+	}
+	for ; rowIndex < rows.height; rowIndex++ {
 		if err = ctx.Err(); err != nil {
 			return jobArtifact{}, err
 		}
 		values := make([]any, len(headers))
-		for i, cell := range rows[rowIndex] {
+		for i := range rows.width {
+			cell := rows.cell(rowIndex, i)
 			if cell.Text == `\N` && !cell.Quoted {
 				values[i] = nil
 			} else {
@@ -971,7 +902,7 @@ func (w *hashingLimitWriter) Write(p []byte) (int, error) {
 }
 
 func (a *App) runExportJob(ctx context.Context, job Job, spec ExportJobSpec) (jobArtifact, error) {
-	if spec.DatasetID == "" || spec.Table == "" || len(spec.Fields) == 0 {
+	if spec.DatasetID == "" || spec.Table == "" || (len(spec.Fields) == 0 && len(spec.Aggregates) == 0) {
 		return jobArtifact{}, Error(400, "invalid_export", "导出任务必须指定数据集、数据表和字段")
 	}
 	authzRevision, err := a.AuthorizationRevision(ctx)
@@ -1002,35 +933,48 @@ func (a *App) runExportJob(ctx context.Context, job Job, spec ExportJobSpec) (jo
 	encoder := json.NewEncoder(writer)
 	encoder.SetEscapeHTML(false)
 	const chunkSize = 1000
-	chunk := make([][]any, 0, chunkSize)
+	chunk := make([][]any, chunkSize)
+	used := 0
+	// Allocate only as rows arrive. A slot can be reused after Encode
+	// finishes writing the previous chunk and all references are cleared.
+	newRow := func(width int) []any {
+		if chunk[used] == nil {
+			chunk[used] = make([]any, width)
+		}
+		return chunk[used]
+	}
 	sequence := 0
 	flush := func() error {
-		if len(chunk) == 0 {
+		if used == 0 {
 			return nil
 		}
-		if err := encoder.Encode(map[string]any{"type": "chunk", "sequence": sequence, "rows": chunk}); err != nil {
+		if err := encoder.Encode(map[string]any{"type": "chunk", "sequence": sequence, "rows": chunk[:used]}); err != nil {
 			return err
 		}
 		sequence++
-		chunk = make([][]any, 0, chunkSize)
+		for _, row := range chunk[:used] {
+			clear(row)
+		}
+		used = 0
 		return nil
 	}
-	total, err := a.StreamQuery(ctx, QueryRequest{
+	total, err := a.streamQuery(ctx, QueryRequest{
 		allowHiddenOrder: true,
 		DatasetID:        spec.DatasetID,
 		Table:            spec.Table,
 		Fields:           spec.Fields,
+		GroupBy:          spec.GroupBy,
+		Aggregates:       spec.Aggregates,
 		Filters:          spec.Filters,
 		OrderBy:          spec.OrderBy,
 	}, "export", func(fields []Field) error {
 		return encoder.Encode(map[string]any{"type": "schema", "fields": fields})
-	}, func(source []any) error {
-		row := make([]any, len(source))
+	}, newRow, func(source []any) error {
 		for i, value := range source {
-			row[i] = exportJSONValue(value)
+			source[i] = exportJSONValue(value)
 		}
-		chunk = append(chunk, row)
-		if len(chunk) == chunkSize {
+		used++
+		if used == chunkSize {
 			return flush()
 		}
 		return nil
@@ -1079,7 +1023,7 @@ func (a *App) cancelJob(ctx context.Context, user *User, id string) (Job, error)
 		return job, nil
 	}
 	a.taskMu.Lock()
-	cancel := a.tasks[id]
+	cancel := a.tasks[id].cancel
 	a.taskMu.Unlock()
 	if cancel != nil {
 		cancel()

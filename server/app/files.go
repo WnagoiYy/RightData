@@ -247,6 +247,7 @@ func (a *App) registerUploadedDatabase(ctx context.Context, ownerID, name, passw
 		_ = os.Remove(path)
 		return DataFile{}, err
 	}
+	a.refreshRegisteredTableCatalog(context.WithoutCancel(ctx), id)
 	info, _ := os.Stat(path)
 	item := DataFile{ID: id, Name: name, Kind: "business", OwnerID: ownerID, HasPassword: true, CreatedAt: now, Connections: []FileConnection{}}
 	if info != nil {
@@ -615,6 +616,8 @@ func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 		defer cancel()
 		if reopened, openErr := openEncrypted(restoreCtx, item.Path, item.Password, a.snapshotsDir()); openErr == nil {
 			managed.DB = reopened
+			managed.columns, managed.constraints = nil, nil
+			managed.page, managed.total = recentSelect{}, recentSelect{}
 			a.handles[id] = managed
 		}
 	}
@@ -626,12 +629,30 @@ func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 		}
 		return Error(500, "storage_unavailable", "数据库文件暂时不可删除")
 	}
-	if _, err = a.DB.ExecContext(ctx, `DELETE FROM data_files WHERE id=? AND kind<>'system'`, id); err != nil {
+	if err = a.deleteDataFileRegistration(ctx, id); err != nil {
 		_ = os.Rename(pending, item.Path)
 		restoreHandle()
 		return err
 	}
+	a.tableCatalogPending.Delete(id)
 	return os.Remove(pending)
+}
+
+func (a *App) deleteDataFileRegistration(ctx context.Context, id string) error {
+	a.tableCatalogMu.Lock()
+	defer a.tableCatalogMu.Unlock()
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM _rd_table_catalog WHERE dataset_id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM data_files WHERE id=? AND kind<>'system'`, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (a *App) storeFile(ctx context.Context, ownerID, name, mediaType string, upload *multipart.FileHeader) (StoredFile, error) {

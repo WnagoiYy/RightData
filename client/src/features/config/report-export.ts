@@ -1,4 +1,3 @@
-import * as XLSX from 'xlsx/dist/xlsx.full.min.js'
 import type { QueryResult, ReportColumn } from './types'
 
 export type ReportExportColumn = Pick<ReportColumn, 'key' | 'title'>
@@ -54,25 +53,28 @@ export function reportCsvBytes(result: QueryResult, columns: ReportExportColumn[
   return new TextEncoder().encode(`\uFEFF${lines.join('\r\n')}\r\n`)
 }
 
-export function reportXlsxBytes(result: QueryResult, columns: ReportExportColumn[], sheetTitle: string): Uint8Array {
+export async function reportXlsxBytes(result: QueryResult, columns: ReportExportColumn[], sheetTitle: string): Promise<Uint8Array> {
+  const module = await import('xlsx/dist/xlsx.full.min.js')
+  const XLSX = module.default ?? module
   const rows = [
     columns.map((column) => column.title || column.key),
     ...result.rows.map((row) => columns.map((column) => exportCell(row[column.key]))),
   ]
-  const sheet = XLSX.utils.aoa_to_sheet(rows)
+  const sheet = XLSX.utils.aoa_to_sheet(rows, { dense: true })
   if (columns.length) {
     sheet['!autofilter'] = { ref: XLSX.utils.encode_range({ r: 0, c: 0 }, { r: Math.max(0, result.rows.length), c: columns.length - 1 }) }
-    sheet['!cols'] = columns.map((column) => {
+    const sample = rows.slice(1, 201)
+    sheet['!cols'] = columns.map((column, index) => {
       let width = (column.title || column.key).length + 2
-      for (const row of result.rows.slice(0, 200)) width = Math.max(width, String(exportCell(row[column.key]) ?? '').length + 2)
+      for (const row of sample) width = Math.max(width, String(row[index] ?? '').length + 2)
       return { wch: Math.min(42, Math.max(10, width)) }
     })
   }
   const workbook = XLSX.utils.book_new()
   const safeTitle = sheetTitle.replace(/[\\/*?:[\]]/g, '_').trim().slice(0, 31) || '报表'
   XLSX.utils.book_append_sheet(workbook, sheet, safeTitle)
-  const output = XLSX.write(workbook, { bookType: 'xlsx', type: 'array', compression: true }) as ArrayBuffer
-  return new Uint8Array(output)
+  const output = XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer', compression: true })
+  return output instanceof Uint8Array ? output : new Uint8Array(output)
 }
 
 export function reportExportFileName(name: string, extension: 'csv' | 'xlsx'): string {

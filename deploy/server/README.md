@@ -19,7 +19,7 @@ dacp 不直接访问 GitHub。先在联网机器取得同一次 Release 中的�
 
 本方案的 GitHub 构建发布自动执行；向私网 dacp 的部署需要从可 SSH 访问的机器运行上述命令，不依赖常驻代理或公网入站端口。
 
-正式客户端首次启动默认 `http://192.168.3.30:8003`，debug 测试构建默认 `127.0.0.1:8003`。正式版仅在内置地址变化时统一切换一次，此后保留用户手动设置，直到下一次内置地址变化。
+正式客户端首次启动默认 `https://192.168.3.30:8003`，debug 测试构建默认 `127.0.0.1:8003`。正式版仅在内置地址变化时统一切换一次，此后保留用户手动设置，直到下一次内置地址变化。
 
 ## iQOO U5x（Termux / PRoot Debian）
 
@@ -27,5 +27,11 @@ dacp 不直接访问 GitHub。先在联网机器取得同一次 Release 中的�
 
 部署通过 `~/.ssh/rightdata_u5x_config` 中的 `rightdata-u5x-easytier` 别名走 SSH/SCP。脚本验证包的架构和 SHA-256，备份旧发布和启动脚本到手机的 `~/rightdata-mobile/backups/<部署标识>`，沿用 `rightdata-debian` 和现有 `launch.sh` 启动服务。手机本机健康检查失败时，脚本恢复上一份发布。启动日志留在该备份目录。
 
-RightData 客户端连接 `http://192.168.3.30:8003`，节点发现沿用原地址。Windows 部署脚本通过 `http://10.231.1.3:8003/api/probe` 验证 EasyTier 路径。Wi-Fi 访问使用同一局域网内另一台设备打开 `http://192.168.3.30:8003/api/probe` 验证。
+RightData 客户端连接 `https://192.168.3.30:8003`，节点发现沿用原地址。Windows 部署脚本通过 `https://10.231.1.3:8003/api/probe` 验证 EasyTier 路径。Wi-Fi 访问使用同一局域网内使用 curl --cacert client/platform/rightdata-ca.crt 验证 `https://192.168.3.30:8003/api/probe` 验证。
 
+
+## 手机 HTTPS
+
+常规发布先执行 `prepare-https.ps1`，核对设备私有 CA 与客户端公钥证书。签发密钥仅保存在手机 `~/rightdata-mobile/tls/issuer.key`，不要上传。8003 仅接受 HTTPS，业务进程监听 127.0.0.1:18003。网关启动时签发 90 天证书，每 12 小时检查，剩余 30 天时自动更换。CA 有效期 10 年，需要提前轮换并更新客户端。若更换网关二进制，在维护窗口重启设备或网关生效。
+
+`fresh-u5x.sh` 仅用于从旧 HTTP 实例全新安装，参数为包摘要、版本、旧实例 ID。常规升级不调用它。

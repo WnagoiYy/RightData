@@ -34,9 +34,9 @@ if ($BuildOnly) { return }
 
 $target = 'rightdata-u5x-easytier'
 $sshArgs = @('-F', (Resolve-Path -LiteralPath $SshConfig).Path, '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=12')
-$probe = 'http://10.231.1.3:8003/api/probe'
+$probe = 'https://10.231.1.3:8003/api/probe'
 function Read-Probe([string]$Url) {
-    $response = & curl.exe --noproxy '*' --fail --silent --max-time 6 $Url
+    $response = & node -e 'const https=require("node:https");const ca=require("node:fs").readFileSync(process.argv[2]);const req=https.get(process.argv[1],{ca,rejectUnauthorized:true},res=>{if(res.statusCode!==200)process.exit(1);res.pipe(process.stdout)});req.setTimeout(6000,()=>req.destroy());req.on("error",err=>{console.error(err.message);process.exit(1)})' $Url "$project/client/platform/rightdata-ca.crt"
     if ($LASTEXITCODE -ne 0) { return $null }
     try {
         $result = $response | ConvertFrom-Json
@@ -60,7 +60,7 @@ if (!$current -or $current.version -ne $version -or $current.instanceId -ne $pre
     throw "EasyTier did not confirm version $version on the original instance: $probe"
 }
 Write-Output "EasyTier ready: $probe, version $($current.version)"
-$lanProbe = 'http://192.168.3.30:8003/api/probe'
+$lanProbe = 'https://192.168.3.30:8003/api/probe'
 $lanAddress = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
     Where-Object { $_.IPAddress -like '192.168.3.*' -and $_.AddressState -eq 'Preferred' } |
     Where-Object { (Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue).HardwareInterface }

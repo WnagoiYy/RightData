@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Button, Checkbox, Descriptions, Form, Input, Modal, Space, Switch, Tag } from 'antd';
+import { Button, Descriptions, Form, Input, Modal, Space, Switch, Tag } from 'antd';
 import { ApiError, native, type ConnectionSettings, type TransportState } from '../lib/api';
 import { Failure } from './Feedback';
 import { decodeConnectionAddress, encodeConnectionAddress, validateConnectionAddress } from '../lib/connection-address';
@@ -31,7 +31,7 @@ export function ConnectionDialog({ open, state, onClose, onChange, beforeChange 
     let values: ConnectionSettings;
     try { values = await form.validateFields(); } catch { return; }
     setBusy(true); setError(undefined);
-    try { await beforeChange?.(); const result = await native<TransportState>('transport_configure', { request: { ...values, serverUrl: decodeConnectionAddress(values.serverUrl), discoveryUrl: decodeConnectionAddress(values.discoveryUrl || '') || undefined, rebindInstance } }); onChange(result); onClose(); }
+    try { await beforeChange?.(); const result = await native<TransportState>('transport_configure', { request: { ...values, allowPublicRelay: false, serverUrl: decodeConnectionAddress(values.serverUrl), discoveryUrl: decodeConnectionAddress(values.discoveryUrl || '') || undefined, rebindInstance } }); onChange(result); onClose(); }
     catch (cause) { setError(cause); }
     finally { setBusy(false); }
   };
@@ -39,7 +39,6 @@ export function ConnectionDialog({ open, state, onClose, onChange, beforeChange 
     <Form form={form} layout="horizontal" labelCol={{ flex: '104px' }} wrapperCol={{ flex: 1 }} className="connection-form">
       <Form.Item name="serverUrl" label="服务端地址" rules={[{ required: true, whitespace: true, message: '请输入服务端地址' }, addressRule]}><Input placeholder="rd1:…" autoComplete="off" spellCheck={false} onBlur={() => { try { form.setFieldValue('serverUrl', encodeConnectionAddress(form.getFieldValue('serverUrl') || '')); } catch { /* Keep invalid input for field validation. */ } }} /></Form.Item>
       <Form.Item name="discoveryUrl" label="节点发现地址" rules={[addressRule]}><Input placeholder="rd1:…" autoComplete="off" spellCheck={false} onBlur={() => { try { form.setFieldValue('discoveryUrl', encodeConnectionAddress(form.getFieldValue('discoveryUrl') || '')); } catch { /* Keep invalid input for field validation. */ } }} /></Form.Item>
-      <Form.Item name="allowPublicRelay" valuePropName="checked"><Checkbox>允许公网业务中继</Checkbox></Form.Item>
     </Form>
     {state?.connection && <Descriptions size="small" column={1} items={[
       { key: 'status', label: '当前连接', children: <Tag color={state.connection.ready ? 'green' : 'default'}>{state.connection.mode === 'direct' && state.connection.ready ? '内网直连' : state.connection.mode === 'peer' ? '内网节点中转' : '未连接'}</Tag> },

@@ -1,13 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Checkbox, Form, Input } from 'antd';
-import { LockOutlined, SettingOutlined, UserOutlined } from '@ant-design/icons';
+import { LockOutlined, UserOutlined } from '@ant-design/icons';
 import { native, type User } from '../lib/api';
 import { Failure } from './Feedback';
 import logo from '../assets/logo.svg';
 
 const REMEMBERED_USERNAME_KEY = 'rightdata.login.username.v1';
 
-export function Login({ onLogin, onSettings, initialError, beforeLogin }: { onLogin: (user: User) => void; onSettings: () => void; initialError?: unknown; beforeLogin?: () => Promise<void> }) {
+export function Login({ onLogin, initialError, beforeLogin }: { onLogin: (user: User) => void; initialError?: unknown; beforeLogin?: () => Promise<void> }) {
   const [busy, setBusy] = useState(false);
   const submitting = useRef(false);
   const [stage, setStage] = useState('正在登录…');
@@ -46,7 +46,7 @@ export function Login({ onLogin, onSettings, initialError, beforeLogin }: { onLo
       <Form layout="vertical" disabled={busy} initialValues={{ username: rememberedUsername, rememberUsername: true }} onFinish={submit} requiredMark={false}>
         <Form.Item name="username" label="账号或手机号" rules={[{ required: true, whitespace: true, message: '请输入账号或手机号' }]}><Input size="large" prefix={<UserOutlined />} autoComplete="username" autoCapitalize="none" spellCheck={false} placeholder="请输入账号或手机号" /></Form.Item>
         <Form.Item name="password" label="密码" rules={[{ required: true, message: '请输入密码' }]}><Input.Password size="large" prefix={<LockOutlined />} autoComplete="current-password" placeholder="请输入密码" /></Form.Item>
-        <div className="login-options"><Form.Item name="rememberUsername" valuePropName="checked" noStyle><Checkbox>记住账号</Checkbox></Form.Item><Button type="text" aria-label="连接设置" icon={<SettingOutlined />} onClick={onSettings}>连接设置</Button></div>
+        <div className="login-options"><Form.Item name="rememberUsername" valuePropName="checked" noStyle><Checkbox>记住账号</Checkbox></Form.Item></div>
         <Failure error={error} />
         <Button aria-label="登录" className="login-submit" type="primary" htmlType="submit" size="large" loading={busy} block>{busy ? stage : '登录'}</Button>
       </Form>

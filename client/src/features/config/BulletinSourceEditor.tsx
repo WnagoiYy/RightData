@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from 'react'
+import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import '../../lib/monaco'
 import type { monaco } from '../../lib/monaco'
@@ -20,6 +20,21 @@ type BulletinSourceEditorProps = {
   onFormatRequest: () => void
   onReadyChange: (ready: boolean) => void
 }
+
+const editorOptions = {
+  ariaLabel: '通报 HTML 源码',
+  automaticLayout: true,
+  fontFamily: '"Cascadia Code", "SFMono-Regular", Consolas, monospace',
+  fontSize: 12,
+  formatOnPaste: false,
+  formatOnType: false,
+  insertSpaces: true,
+  minimap: { enabled: false },
+  padding: { top: 10, bottom: 10 },
+  scrollBeyondLastLine: false,
+  tabSize: 2,
+  wordWrap: 'on',
+} satisfies monaco.editor.IStandaloneEditorConstructionOptions
 
 export const BulletinSourceEditor = forwardRef<BulletinSourceEditorHandle, BulletinSourceEditorProps>(function BulletinSourceEditor({
   value,
@@ -45,6 +60,7 @@ export const BulletinSourceEditor = forwardRef<BulletinSourceEditorHandle, Bulle
   onFormatRequestRef.current = onFormatRequest
   onReadyChangeRef.current = onReadyChange
 
+  const handleChange = useCallback((next?: string) => onChangeRef.current(next ?? ''), [])
   const format = async (): Promise<'changed' | 'unchanged' | 'stale'> => {
     const editor = editorRef.current
     const model = editor?.getModel()
@@ -148,22 +164,9 @@ export const BulletinSourceEditor = forwardRef<BulletinSourceEditorHandle, Bulle
     theme="vs"
     value={value}
     onMount={mountEditor}
-    onChange={(next) => onChangeRef.current(next ?? '')}
+    onChange={handleChange}
     loading={<div className="rd-config-editor-loading">正在加载源码编辑器…</div>}
-    options={{
-      ariaLabel: '通报 HTML 源码',
-      automaticLayout: true,
-      fontFamily: '"Cascadia Code", "SFMono-Regular", Consolas, monospace',
-      fontSize: 12,
-      formatOnPaste: false,
-      formatOnType: false,
-      insertSpaces: true,
-      minimap: { enabled: false },
-      padding: { top: 10, bottom: 10 },
-      scrollBeyondLastLine: false,
-      tabSize: 2,
-      wordWrap: 'on',
-    }}
+    options={editorOptions}
   />
 })
 

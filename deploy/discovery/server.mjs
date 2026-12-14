@@ -101,14 +101,6 @@ function validateDirectAddresses(value) {
   return normalized;
 }
 
-function validateRelayUrl(value) {
-  if (value === undefined) return undefined;
-  if (typeof value !== 'string' || value.length > 512) throw new HttpError(400, 'invalid_relay_url', 'relayUrl 无效');
-  let url;
-  try { url = new URL(value); } catch { throw new HttpError(400, 'invalid_relay_url', 'relayUrl 无效'); }
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash) throw new HttpError(400, 'invalid_relay_url', 'relayUrl 必须使用无凭据的 HTTPS URL');
-  return url.toString();
-}
 
 function parseRoute(url) {
   if (url.search) throw new HttpError(400, 'query_not_allowed', '此接口不接受查询参数');
@@ -220,7 +212,6 @@ export function createDiscoveryServer(options = {}) {
           protocol: node.protocol,
           endpointId: node.endpointId,
           directAddresses: [...node.directAddresses],
-          ...(node.relayUrl ? { relayUrl: node.relayUrl } : {}),
           expiresAt: node.expiresAt,
         }));
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, instanceId: route.instanceId, generatedAt: time, nodes: result });
@@ -230,10 +221,9 @@ export function createDiscoveryServer(options = {}) {
       if (request.method === 'PUT' && route.endpointId) {
         const body = await readJson(request, maxBodyBytes);
         assertObject(body);
-        assertExactKeys(body, ['protocol', 'endpointId', 'directAddresses', 'expiresAt', 'signature'], ['relayUrl']);
+        assertExactKeys(body, ['protocol', 'endpointId', 'directAddresses', 'expiresAt', 'signature']);
         const directAddresses = validateDirectAddresses(body.directAddresses);
-        const relayUrl = validateRelayUrl(body.relayUrl);
-        const payload = { protocol: body.protocol, endpointId: body.endpointId, directAddresses, ...(body.relayUrl ? { relayUrl: body.relayUrl } : {}), expiresAt: body.expiresAt };
+        const payload = { protocol: body.protocol, endpointId: body.endpointId, directAddresses, expiresAt: body.expiresAt };
         verifySignedRequest('PUT', route.path, route.endpointId, body, payload, time);
         let instance = nodes.get(route.instanceId);
         const isNewEndpoint = !instance?.has(route.endpointId);
@@ -242,7 +232,7 @@ export function createDiscoveryServer(options = {}) {
         if (!instance) { instance = new Map(); nodes.set(route.instanceId, instance); }
         if (isNewEndpoint) totalNodes += 1;
         const effectiveExpiry = Math.min(body.expiresAt, time + 60_000);
-        instance.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, ...(relayUrl ? { relayUrl } : {}), expiresAt: effectiveExpiry });
+        instance.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, expiresAt: effectiveExpiry });
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, registered: true, expiresAt: effectiveExpiry });
         return;
       }

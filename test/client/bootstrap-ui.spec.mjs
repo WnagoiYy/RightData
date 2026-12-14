@@ -104,7 +104,7 @@ test('系统菜单名称与分组驱动导航，空授权不回退，隐藏菜�
 
 test('内置菜单仅编辑允许字段并清理旧权限字段，分组保持顶层',async({page})=>{
   const control=await installNativeMock(page);
-  const group=systemConfig('group:config','配置管理',{});
+  const group=systemConfig('group:config','应用配置',{});
   const item=systemConfig('page:screen-resources','大屏配置',{page:'screen-resources',parentId:'group:config',permissions:['config.write','config.read']});
   control.configs.set(group.id,group);control.configs.set(item.id,item);
   await page.goto('/#menus');
@@ -122,7 +122,7 @@ test('内置菜单仅编辑允许字段并清理旧权限字段，分组保持�
   const { permissions: _legacyPermissions, ...expectedBody } = item.body;
   expect(control.configs.get(item.id).body).toEqual(expectedBody);
   await drawer.getByRole('button',{name:'取消',exact:true}).click();
-  await page.locator('.rd-config-name-button').filter({hasText:'配置管理'}).click();
+  await page.locator('.rd-config-name-button').filter({hasText:'应用配置'}).click();
   await expect(page.getByRole('dialog').getByLabel('上级菜单')).toBeDisabled();
 });
 
@@ -174,14 +174,14 @@ test('配置默认项冲突后刷新版本，重进数据大屏采用已保存�
 test('权限目录提供完整分组名称，受限管理员不依赖可见导航，全选不提交分组',async({page})=>{
   const control=await installNativeMock(page,{permissions:['users.manage']});
   control.user.menuIds=['page:menu-permissions'];
-  control.systemItems=[{id:'group:admin',name:'系统管理',system:true},{id:'page:menu-permissions',page:'menu-permissions',parentId:'group:admin',name:'菜单权限',system:true}];
+  control.systemItems=[{id:'group:admin',name:'权限管理',system:true},{id:'page:menu-permissions',page:'menu-permissions',parentId:'group:admin',name:'菜单权限',system:true}];
   control.configs.set('role:limited',{id:'role:limited',kind:'role',name:'测试角色',version:1,body:{permissions:[],menuIds:[]}});
   control.permissionGroups=[{id:'group:config',name:'资料与展示',parentId:'',permissions:[]}];
   control.permissionMenus=[{id:'page:screen-resources',name:'大屏配置',parentId:'group:config',permissions:['config.write','config.read']}];
   await page.goto('/#menu-permissions');
-  await expect(page.locator('.ant-tree')).toContainText('资料与展示');
+  await expect(page.locator('.menu-permission-matrix')).toContainText('资料与展示');
   await expect(page.locator('.side-menu')).not.toContainText('资料与展示');
-  await page.getByRole('button',{name:'全选',exact:true}).click();
+  await page.getByRole('checkbox',{name:'全选：测试角色',exact:true}).click();
   await page.getByRole('button',{name:/保存权限/}).click();
   await expect.poll(()=>control.configs.get('role:limited').body.menuIds).toEqual(['page:screen-resources']);
 });

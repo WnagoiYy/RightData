@@ -108,7 +108,6 @@ impl QueuedClientEvent {
 pub struct ClientEventQueue {
     path: PathBuf,
     state: Mutex<ClientEventQueueState>,
-    pub(crate) delivery_changed: tokio::sync::Notify,
 }
 
 struct ClientEventQueueState {
@@ -153,7 +152,6 @@ impl ClientEventQueue {
         };
         Ok(Self {
             path,
-            delivery_changed: tokio::sync::Notify::new(),
             state: Mutex::new(ClientEventQueueState {
                 entries,
                 initialization_error,
@@ -241,10 +239,10 @@ impl ClientEventQueue {
             entries.push(entry);
             Ok(())
         })?;
-        self.delivery_changed.notify_one();
         Ok(outbound)
     }
 
+    #[cfg(test)]
     pub fn next_delivery_ms(&self, binding: &ClientEventBinding) -> Result<Option<u64>> {
         let state = self.state.lock()
             .map_err(|_| queue_unavailable("无法读取客户端事件队列"))?;

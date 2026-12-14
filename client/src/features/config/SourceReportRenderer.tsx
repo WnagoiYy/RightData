@@ -1,6 +1,6 @@
 import { Failure } from '../../components/Feedback'
 import { ReportFullExport } from './ReportFullExport'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, DatePicker, Empty, Input, InputNumber, message, Modal, Popconfirm, Select, Space, Switch, Table, Tag } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
@@ -43,7 +43,7 @@ const searchSizeClasses: Record<string, string> = {
   日期时间: 'rd-param-datetime',
 }
 
-export function SourceReportRenderer({ resource, body, params, initialFilters, onParamsChange, execute, api, permissions, preview, onDrill }: RendererProps & { body: ReportBody }) {
+export function SourceReportRenderer({ resource, body, params, initialFilters, analysisFilters, initialOrderBy, onParamsChange, execute, api, permissions, preview, onDrill }: RendererProps & { body: ReportBody }) {
   const [result, setResult] = useState<QueryResult>()
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
@@ -51,7 +51,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, o
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(body.pageSize ?? 50)
   const [filters, setFilters] = useState<ResourceFilter[]>(() => initialFilters ?? reportFieldFilters(body.fields ?? [], params))
-  const [sorts, setSorts] = useState<ExecuteOptions['orderBy']>()
+  const [sorts, setSorts] = useState<ExecuteOptions['orderBy']>(initialOrderBy)
   const [edit, setEdit] = useState<{ action: 'insert' | 'update'; token?: string; values: Record<string, unknown> }>()
   const [mutating, setMutating] = useState(false)
   const executor = useRef(execute)
@@ -61,11 +61,22 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, o
   const searchFields = body.canSearch !== false ? fields.filter(field => field.searchType && field.searchType !== '无') : []
   const canExportAll = body.canDownload !== false && !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.export'))
   const canWrite = !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.write'))
-  const requestKey = JSON.stringify({ body, filters, sorts, page, pageSize, revision })
+  const activeFilters = useMemo(() => analysisFilters ? [...analysisFilters, ...filters] : filters, [analysisFilters, filters])
+  const requestKey = useMemo(() => JSON.stringify({ body, activeFilters, sorts, page, pageSize, revision }), [body, activeFilters, sorts, page, pageSize, revision])
   useEffect(() => {
     let active = true
     setLoading(true); setError(''); setResult(undefined)
-    executor.current('', {}, { filters, orderBy: sorts, offset: (page - 1) * pageSize, limit: pageSize }).then(data => { if (active) setResult(data) }).catch(cause => { if (active) setError(formatError(cause, '报表查询失败')) }).finally(() => { if (active) setLoading(false) })
+    const load = async () => {
+      try {
+        const data = await executor.current('', {}, { filters: activeFilters, orderBy: sorts, offset: (page - 1) * pageSize, limit: pageSize })
+        if (active) setResult(data)
+      } catch (cause) {
+        if (active) setError(formatError(cause, '报表查询失败'))
+      } finally {
+        if (active) setLoading(false)
+      }
+    }
+    void load()
     return () => { active = false }
   }, [requestKey])
 
@@ -112,9 +123,9 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, o
       control: <SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
     }))} actions={<>
       {searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); setFilters([]); setPage(1); setRevision(current => current + 1) }}>重置</Button>}
-      <Button type="primary" loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>
+      <Button type="primary" aria-label={searchFields.length ? '查询' : '刷新数据'} aria-busy={loading} loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>
       {canWrite && body.canAdd && fields.some(field => field.canAdd) && <Button onClick={() => setEdit({ action: 'insert', values: Object.fromEntries(fields.filter(field => field.canAdd && field.defaultData !== undefined && field.searchType !== '下拉选项' && field.editType !== '下拉选项').map(field => [field.fieldName, field.defaultData])) })}>新增记录</Button>}
-      {canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}
+      {canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters: activeFilters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}
     </>} />
     <Failure error={error} retry={() => setRevision(current => current + 1)} />
     <div className="rd-config-data-surface"><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} scroll={{ x: 'max-content' }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {

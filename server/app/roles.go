@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -27,7 +28,7 @@ func validatePermissions(permissions []string) error {
 }
 
 func (a *App) resolveUserRoles(ctx context.Context, user *User) error {
-	return resolveUserRolesWith(ctx, a.DB, user)
+	return resolveUserRolesWith(ctx, a.grantReads, user)
 }
 
 type roleQueryer interface {
@@ -43,14 +44,16 @@ type assignedRole struct {
 	body string
 }
 
+const readAssignedRoles = `SELECT ur.user_id,c.id,c.body
+	FROM user_roles ur JOIN configs c ON c.id=ur.role_id AND c.kind='role'
+	WHERE (?='' OR ur.user_id=?) ORDER BY ur.user_id,c.id`
+
 // An empty userID selects assignments for the complete user list.
 func resolveRoles(ctx context.Context, queryer roleQueryer, users []*User, userID string) error {
 	if len(users) == 0 {
 		return nil
 	}
-	rows, err := queryer.QueryContext(ctx, `SELECT ur.user_id,c.id,c.body
-		FROM user_roles ur JOIN configs c ON c.id=ur.role_id AND c.kind='role'
-		WHERE (?='' OR ur.user_id=?) ORDER BY ur.user_id,c.id`, userID, userID)
+	rows, err := queryer.QueryContext(ctx, readAssignedRoles, userID, userID)
 	if err != nil {
 		return err
 	}
@@ -70,17 +73,57 @@ func resolveRoles(ctx context.Context, queryer roleQueryer, users []*User, userI
 	if err = rows.Close(); err != nil {
 		return err
 	}
-	records, err := menuRecordsWith(ctx, queryer)
+	approved, err := queryer.QueryContext(ctx, readApprovedMenus, userID, userID)
+	if err != nil {
+		return err
+	}
+	extra := map[string][]string{}
+	for approved.Next() {
+		var id, menu string
+		if err := approved.Scan(&id, &menu); err != nil {
+			approved.Close()
+			return err
+		}
+		extra[id] = append(extra[id], menu)
+	}
+	if err := approved.Err(); err != nil {
+		return err
+	}
+	approved.Close()
+	// Wildcard and direct grants only need built-in page/group state here.
+	// Explicit dynamic grants also depend on their saved ancestor chains.
+	dynamic := false
+	for _, user := range users {
+		collectUserGrants(user, assignments[user.ID])
+		for _, menu := range extra[user.ID] {
+			if !slices.Contains(user.MenuIDs, menu) {
+				user.MenuIDs = append(user.MenuIDs, menu)
+			}
+			for _, p := range menuPermissions(menu) {
+				if !slices.Contains(user.Permissions, p) {
+					user.Permissions = append(user.Permissions, p)
+				}
+			}
+		}
+		sort.Strings(user.MenuIDs)
+		for _, id := range user.MenuIDs {
+			if id != "menu:*" && strings.HasPrefix(id, "menu:") {
+				dynamic = true
+				break
+			}
+		}
+	}
+	records, err := readMenuRecords(ctx, queryer, !dynamic)
 	if err != nil {
 		return err
 	}
 	for _, user := range users {
-		applyUserRoles(user, assignments[user.ID], records)
+		filterUserGrants(user, records)
 	}
 	return nil
 }
 
-func applyUserRoles(user *User, roles []assignedRole, records map[string]menuRecord) {
+func collectUserGrants(user *User, roles []assignedRole) {
 	user.DirectPermissions = append([]string{}, user.Permissions...)
 	user.RoleIDs = []string{}
 	user.activeRoles = nil
@@ -116,16 +159,18 @@ func applyUserRoles(user *User, roles []assignedRole, records map[string]menuRec
 	for permission := range effective {
 		user.Permissions = append(user.Permissions, permission)
 	}
-	sort.Strings(user.Permissions)
 	user.MenuIDs = []string{}
 	for id := range menus {
 		user.MenuIDs = append(user.MenuIDs, id)
 	}
 	sort.Strings(user.MenuIDs)
+}
+
+func filterUserGrants(user *User, records map[string]menuRecord) {
 	filterSystemMenuGrants(user, records)
 	for _, id := range user.MenuIDs {
 		if menuProvidesDataRead(id) {
-			if !effective["data.read"] {
+			if !slices.Contains(user.Permissions, "data.read") {
 				user.Permissions = append(user.Permissions, "data.read")
 			}
 			break

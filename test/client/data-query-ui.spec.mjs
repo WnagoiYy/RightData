@@ -137,3 +137,40 @@ test('结果表格 keeps fixed actions aligned, supports editing and fills empty
   expect(await page.locator('.rd-result-table .ant-table-row').count()).toBe(1);
   await expect(page.locator('.rd-result-cell[title="' + 'A'.repeat(300) + '"]')).toHaveCount(1);
 });
+
+test('首次目录随附表结构，换表后忽略旧查询并重新读取字段', async ({ page }) => {
+  const control = await installNativeMock(page, { fields });
+  const directory = '/api/v1/datasets';
+  const path = directory + '/rights-db/tables';
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let started = false;
+  control.requestHandlers = new Map([
+    [directory, async input => {
+      expect(input.query.includeFirst).toBe('true');
+      return { datasets: [{ id: 'rights-db', name: '权益业务库' }], first: { tables: ['first', 'second'], selected: 'first', fields } };
+    }],
+    [path + '/first/query', async () => {
+      started = true;
+      await gate;
+      return { fields, rows: [{ product: '上张表的旧结果' }], total: 1 };
+    }],
+    [path + '/second/schema', async () => ({ fields: [{ name: 'new_field', dataType: 'VARCHAR' }] })],
+    [path + '/second/query', async () => ({ fields: [{ name: 'new_field', dataType: 'VARCHAR' }], rows: [{ new_field: '新表结果' }], total: 1 })],
+  ]);
+  await page.goto('/#data');
+  const rail = page.locator('.rd-schema-rail');
+  await expect(rail).toContainText('order_id');
+  expect(control.requests.filter(r => r.path?.startsWith(path))).toHaveLength(0);
+  const run = page.getByRole('button', { name: /查询$/ });
+  await run.click();
+  await expect.poll(() => started).toBe(true);
+  await rail.getByText('second', { exact: true }).click();
+  await expect(rail).toContainText('new_field');
+  await run.click();
+  await expect(page.getByText('新表结果', { exact: true })).toBeVisible();
+  release();
+  await rail.getByText('first', { exact: true }).click();
+  await expect.poll(() => control.requests.filter(r => r.path === path + '/first/schema').length).toBe(1);
+  await expect(page.getByText('上张表的旧结果', { exact: true })).toHaveCount(0);
+});

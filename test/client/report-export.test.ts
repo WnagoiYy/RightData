@@ -33,9 +33,9 @@ test('CSV 使用 UTF-8 BOM、RFC 4180 转义并保留大整数和小数文本', 
   assert.match(csv, /9007199254740994,"含""引号""",/)
 })
 
-test('XLSX 将精确数值文本保持为字符串并生成安全文件名', () => {
+test('XLSX 将精确数值文本保持为字符串并生成安全文件名', async () => {
   const columns = reportExportColumns(result)
-  const bytes = reportXlsxBytes(result, columns, '权益/日报')
+  const bytes = await reportXlsxBytes(result, columns, '权益/日报')
   const workbook = XLSX.read(bytes, { type: 'array' })
   const sheet = workbook.Sheets[workbook.SheetNames[0]]
   assert.equal(workbook.SheetNames[0], '权益_日报')

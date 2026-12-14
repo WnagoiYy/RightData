@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 
@@ -46,35 +47,57 @@ func validateResourceConfig(kind string, body json.RawMessage) error {
 	if !isResourceKind(kind) && kind != "menu" {
 		return nil
 	}
+	if kind == "menu" {
+		_, err := parseMenuPolicy(body)
+		return err
+	}
 	if !strings.HasPrefix(strings.TrimSpace(string(body)), "{") {
 		return Error(400, "invalid_resource", "资源和菜单配置必须是JSON对象")
 	}
 	var policy ResourcePolicy
-	if err := json.Unmarshal(body, &policy); err != nil || len(policy.DefinitionIDs) > 100 {
+	if err := json.Unmarshal(body, &policy); err != nil {
 		return Error(400, "invalid_resource", "查询定义配置无效")
 	}
-	for _, id := range policy.DefinitionIDs {
+	return validateDefinitionIDs(policy.DefinitionIDs)
+}
+
+func validateDefinitionIDs(ids []string) error {
+	if len(ids) > 100 {
+		return Error(400, "invalid_resource", "查询定义配置无效")
+	}
+	for _, id := range ids {
 		if id == "" || len(id) > 100 {
 			return Error(400, "invalid_resource", "查询定义标识无效")
 		}
 	}
-	if kind == "menu" {
-		var menu MenuPolicy
-		if err := json.Unmarshal(body, &menu); err != nil || len(menu.ParentID) > 100 || len(menu.ResourceID) > 100 || (menu.ResourceID != "" && !isResourceKind(menu.ResourceKind)) || (menu.ResourceID == "" && menu.ResourceKind != "") {
-			return Error(400, "invalid_resource", "菜单资源绑定无效")
-		}
-		if err := validatePermissions(menu.RoleIDs); err != nil {
-			return Error(400, "invalid_roles", "菜单角色配置无效")
-		}
-	}
 	return nil
+}
+
+func parseMenuPolicy(body json.RawMessage) (MenuPolicy, error) {
+	var menu struct {
+		MenuPolicy
+		DefinitionIDs []string `json:"definitionIds"`
+	}
+	if !strings.HasPrefix(strings.TrimSpace(string(body)), "{") {
+		return MenuPolicy{}, Error(400, "invalid_resource", "资源和菜单配置必须是JSON对象")
+	}
+	if err := json.Unmarshal(body, &menu); err != nil || len(menu.ParentID) > 100 || len(menu.ResourceID) > 100 || (menu.ResourceID != "" && !isResourceKind(menu.ResourceKind)) || (menu.ResourceID == "" && menu.ResourceKind != "") {
+		return MenuPolicy{}, Error(400, "invalid_resource", "菜单资源绑定无效")
+	}
+	if err := validateDefinitionIDs(menu.DefinitionIDs); err != nil {
+		return MenuPolicy{}, err
+	}
+	if err := validatePermissions(menu.RoleIDs); err != nil {
+		return MenuPolicy{}, Error(400, "invalid_roles", "菜单角色配置无效")
+	}
+	return menu.MenuPolicy, nil
 }
 
 func (a *App) resource(ctx context.Context, id string) (*SharedConfig, ResourcePolicy, error) {
 	var cfg SharedConfig
 	var body string
 	var policy ResourcePolicy
-	err := a.DB.QueryRowContext(ctx, `SELECT id,kind,name,body,owner_id,version,updated_at FROM configs WHERE id=? AND kind IN ('report','dashboard','h5','screen')`, id).
+	err := a.resourceByID.QueryRowContext(ctx, id).
 		Scan(&cfg.ID, &cfg.Kind, &cfg.Name, &body, &cfg.OwnerID, &cfg.Version, &cfg.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, policy, Error(404, "resource_not_found", "资源不存在")
@@ -83,7 +106,7 @@ func (a *App) resource(ctx context.Context, id string) (*SharedConfig, ResourceP
 		return nil, policy, err
 	}
 	cfg.Body = json.RawMessage(body)
-	if validateResourceConfig(cfg.Kind, cfg.Body) != nil || json.Unmarshal(cfg.Body, &policy) != nil {
+	if json.Unmarshal(cfg.Body, &policy) != nil || !strings.HasPrefix(strings.TrimSpace(body), "{") || validateDefinitionIDs(policy.DefinitionIDs) != nil {
 		return nil, policy, Error(409, "invalid_resource", "资源配置不可用")
 	}
 	return &cfg, policy, nil
@@ -96,11 +119,22 @@ type menuRecord struct {
 }
 
 func (a *App) menuRecords(ctx context.Context) (map[string]menuRecord, error) {
-	return menuRecordsWith(ctx, a.DB)
+	return menuRecordsWith(ctx, a.grantReads)
 }
 
 func menuRecordsWith(ctx context.Context, queryer roleQueryer) (map[string]menuRecord, error) {
-	rows, err := queryer.QueryContext(ctx, `SELECT id,name,body FROM configs WHERE kind='menu'`)
+	return readMenuRecords(ctx, queryer, false)
+}
+
+const readAllMenus = `SELECT id,name,body FROM configs WHERE kind='menu'`
+const readSystemMenus = readAllMenus + ` AND (starts_with(id,'page:') OR starts_with(id,'group:'))`
+
+func readMenuRecords(ctx context.Context, queryer roleQueryer, systemOnly bool) (map[string]menuRecord, error) {
+	query := readAllMenus
+	if systemOnly {
+		query = readSystemMenus
+	}
+	rows, err := queryer.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -112,7 +146,7 @@ func menuRecordsWith(ctx context.Context, queryer roleQueryer) (map[string]menuR
 		if err = rows.Scan(&record.ID, &record.Name, &body); err != nil {
 			return nil, err
 		}
-		if validateResourceConfig("menu", json.RawMessage(body)) == nil && json.Unmarshal([]byte(body), &record.MenuPolicy) == nil {
+		if record.MenuPolicy, err = parseMenuPolicy(json.RawMessage(body)); err == nil {
 			records[record.ID] = record
 		}
 	}
@@ -185,7 +219,10 @@ func (a *App) visibleResource(ctx context.Context, id string) (*SharedConfig, Re
 type ResourceController struct{ App *App }
 
 type MenuListReq struct {
-	g.Meta `path:"/api/v1/menus" method:"get" tags:"资源访问" summary:"当前用户可访问的动态菜单"`
+	g.Meta             `path:"/api/v1/menus" method:"get" tags:"资源访问" summary:"当前用户可访问的动态菜单"`
+	IncludePermissions bool   `json:"includePermissions" in:"query"`
+	SystemOnly         bool   `json:"systemOnly" in:"query"`
+	ResourceID         string `json:"resourceId,omitempty" in:"query" v:"length:0,100"`
 }
 type MenuItem struct {
 	ID           string `json:"id"`
@@ -196,8 +233,13 @@ type MenuItem struct {
 	ResourceKind string `json:"resourceKind"`
 	System       bool   `json:"system,omitempty"`
 	Page         string `json:"page,omitempty"`
+	Hidden       bool   `json:"hidden,omitempty"`
+	CanExport    bool   `json:"canExport,omitempty"`
+	CanDrill     bool   `json:"canDrill,omitempty"`
+	CanMutate    bool   `json:"canMutate,omitempty"`
 }
 type MenuListRes struct {
+	Permissions []string   `json:"permissions,omitempty"`
 	Items       []MenuItem `json:"items"`
 	SystemItems []MenuItem `json:"systemItems"`
 }
@@ -212,8 +254,13 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 		return nil, err
 	}
 	res := &MenuListRes{Items: []MenuItem{}, SystemItems: []MenuItem{}}
+	if req.IncludePermissions {
+		res.Permissions = u.Permissions
+	}
 	visible := map[string]bool{}
+	bindings := map[string]MenuItem{}
 	systemVisible := map[string]bool{}
+	candidates := make(map[string][]menuRecord)
 	for _, menu := range records {
 		if menu.System {
 			if systemMenuAccessible(u, menu.ID, records) {
@@ -223,15 +270,18 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 			}
 			continue
 		}
-		if !menuNavigationVisible(menu.ID, records) || !HasPermission(u, "resources.read") || menu.ResourceID == "" || !menuAccessible(u, menu.ID, records) {
+		if req.SystemOnly || (req.ResourceID != "" && req.ResourceID != menu.ResourceID) || !menuNavigationVisible(menu.ID, records) || !HasPermission(u, "resources.read") || menu.ResourceID == "" || !menuAccessible(u, menu.ID, records) {
 			continue
 		}
-		cfg, policy, e := c.App.resource(ctx, menu.ResourceID)
-		if e != nil || cfg.Kind != menu.ResourceKind || !policy.Enabled {
-			continue
-		}
-		if cfg.Kind == "screen" {
-			publication, err := c.App.screenPublication(ctx, cfg.ID)
+		candidates[menu.ResourceID] = append(candidates[menu.ResourceID], menu)
+	}
+	resources, err := c.App.menuResources(ctx, candidates, req.IncludePermissions)
+	if err != nil {
+		return nil, err
+	}
+	for resourceID, resource := range resources {
+		if resource.kind == "screen" {
+			publication, err := c.App.screenPublication(ctx, resourceID)
 			if err != nil {
 				return nil, err
 			}
@@ -239,18 +289,34 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 				continue
 			}
 		}
-		for id := menu.ID; id != ""; id = records[id].ParentID {
-			if records[id].System {
-				systemVisible[id] = true
-			} else {
-				visible[id] = true
+		for _, menu := range candidates[resourceID] {
+			if menu.ResourceKind != resource.kind {
+				continue
+			}
+			if resource.hasSource {
+				item := menuItem(menu)
+				item.CanExport = resource.download && HasPermission(u, "data.export")
+				item.CanDrill = resource.drill && HasPermission(u, "data.read")
+				item.CanMutate = resource.mutate && HasPermission(u, "data.write")
+				bindings[menu.ID] = item
+			}
+			for id := menu.ID; id != ""; id = records[id].ParentID {
+				if records[id].System {
+					systemVisible[id] = true
+				} else {
+					visible[id] = true
+				}
 			}
 		}
 	}
 	for id := range visible {
 		menu := records[id]
 		if !menu.System {
-			res.Items = append(res.Items, menuItem(menu))
+			item, ok := bindings[id]
+			if !ok {
+				item = menuItem(menu)
+			}
+			res.Items = append(res.Items, item)
 		}
 	}
 	for id := range systemVisible {
@@ -271,8 +337,62 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 	return res, nil
 }
 
+type menuResource struct {
+	kind                               string
+	hasSource, download, drill, mutate bool
+}
+
+// Only fetch accessible bindings. Close each cursor before checking screen files
+// so concurrent navigation cannot exhaust the system connection pool.
+func (a *App) menuResources(ctx context.Context, candidates map[string][]menuRecord, permissions bool) (map[string]menuResource, error) {
+	result := make(map[string]menuResource, len(candidates))
+	ids := make([]any, 0, len(candidates))
+	for id := range candidates {
+		ids = append(ids, id)
+	}
+	for len(ids) > 0 {
+		n := min(128, len(ids))
+		query := "SELECT id,kind,body FROM configs WHERE id IN (?" + strings.Repeat(",?", n-1) + ")"
+		rows, err := a.DB.QueryContext(ctx, query, ids[:n]...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var id, kind, body string
+			if err := rows.Scan(&id, &kind, &body); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if !isResourceKind(kind) || !slices.ContainsFunc(candidates[id], func(m menuRecord) bool { return m.ResourceKind == kind }) {
+				continue
+			}
+			var policy ResourcePolicy
+			raw := json.RawMessage(body)
+			if json.Unmarshal(raw, &policy) != nil || !policy.Enabled || validateDefinitionIDs(policy.DefinitionIDs) != nil {
+				continue
+			}
+			item := menuResource{kind: kind}
+			if permissions && kind == "report" {
+				var report ReportConfig
+				if json.Unmarshal(raw, &report) == nil && report.Source != nil {
+					item.hasSource = true
+					item.download = report.CanDownload
+					item.drill = report.CanDrillDown && report.DrillDownReportID != ""
+					item.mutate = report.CanAdd || report.CanEdit || report.CanDelete
+				}
+			}
+			result[id] = item
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		ids = ids[n:]
+	}
+	return result, nil
+}
+
 func menuItem(menu menuRecord) MenuItem {
-	return MenuItem{ID: menu.ID, Name: menu.Name, ParentID: menu.ParentID, Order: menu.Order, ResourceID: menu.ResourceID, ResourceKind: menu.ResourceKind, System: menu.System, Page: menu.Page}
+	return MenuItem{ID: menu.ID, Name: menu.Name, ParentID: menu.ParentID, Order: menu.Order, ResourceID: menu.ResourceID, ResourceKind: menu.ResourceKind, System: menu.System, Page: menu.Page, Hidden: menu.Hidden || menu.Page == "agent" || menu.Page == "system-settings"}
 }
 
 type ResourceViewReq struct {
@@ -282,6 +402,7 @@ type ResourceViewReq struct {
 type ResourceViewRes struct {
 	SharedConfig
 	*ScreenPublication
+	MetricBatchSize int `json:"metricBatchSize,omitempty"`
 }
 
 func (c *ResourceController) View(ctx context.Context, req *ResourceViewReq) (*ResourceViewRes, error) {
@@ -290,6 +411,9 @@ func (c *ResourceController) View(ctx context.Context, req *ResourceViewReq) (*R
 		return nil, err
 	}
 	res := &ResourceViewRes{SharedConfig: *cfg}
+	if cfg.Kind == "dashboard" {
+		res.MetricBatchSize = maxDashboardMetrics
+	}
 	if cfg.Kind == "screen" {
 		publication, err := c.App.screenPublication(ctx, cfg.ID)
 		if err != nil {
@@ -300,10 +424,12 @@ func (c *ResourceController) View(ctx context.Context, req *ResourceViewReq) (*R
 		}
 		res.ScreenPublication = &publication
 	}
+	c.App.Audit(ctx, CurrentUser(ctx).ID, "resource", "view_"+cfg.Kind, cfg.ID, "ok", 0)
 	return res, nil
 }
 
 type ResourceExecuteReq struct {
+	analysis     bool
 	g.Meta       `path:"/api/v1/resources/{id}/execute" method:"post" tags:"资源访问" summary:"按当前资源、菜单和数据权限执行绑定查询"`
 	ID           string         `json:"id" in:"path" v:"required|length:1,100"`
 	DefinitionID string         `json:"definitionId" v:"length:0,100"`

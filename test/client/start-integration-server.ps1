@@ -1,7 +1,8 @@
-param([int]$Port = 18003, [ValidatePattern('^[a-z0-9-]+$')][string]$SessionName = 'client-integration')
+param([int]$Port = 18003, [ValidatePattern('^[a-z0-9-]+$')][string]$SessionName = 'client-integration', [string]$ServerBinary)
 $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path
 $serverExecutable = Join-Path $projectRoot 'server/bin/rightdata.exe'
+if ($ServerBinary) { $serverExecutable = (Resolve-Path -LiteralPath $ServerBinary).Path }
 if (-not (Test-Path -LiteralPath $serverExecutable)) { throw 'Build server/bin/rightdata.exe before running the client integration suite.' }
 if (Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue) { throw "Port $Port is already in use; no existing server was changed." }
 $runtimeRoot = Join-Path $projectRoot ('test/runtime/' + $SessionName + '-' + [guid]::NewGuid().ToString('N'))

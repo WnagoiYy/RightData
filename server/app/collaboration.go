@@ -1,0 +1,466 @@
+package app
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/gogf/gf/v2/frame/g"
+)
+
+const collaborationSchema = `CREATE TABLE IF NOT EXISTS collaboration (
+ id VARCHAR PRIMARY KEY,kind VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,
+ menu_id VARCHAR NOT NULL,status VARCHAR NOT NULL,body VARCHAR NOT NULL,
+ version BIGINT NOT NULL,updated_at TIMESTAMP NOT NULL)`
+const collaborationAttachments = `CREATE TABLE IF NOT EXISTS collaboration_files (
+ item_id VARCHAR,stage VARCHAR,content BLOB NOT NULL,PRIMARY KEY(item_id,stage))`
+const readApprovedMenus = `SELECT owner_id,menu_id FROM collaboration
+ WHERE kind='menu-requests' AND status='approved' AND (?='' OR owner_id=?) ORDER BY menu_id`
+
+type CollaborationController struct{ App *App }
+type CollaborationListReq struct {
+	g.Meta `path:"/api/v1/collaboration" method:"get" tags:"协作事务" summary:"读取协作记录"`
+	Kind   string `json:"kind" in:"query"`
+	ID     string `json:"id" in:"query"`
+}
+type CollaborationItem struct {
+	ID         string    `json:"id"`
+	Title      string    `json:"title"`
+	Content    string    `json:"content,omitempty"`
+	Category   string    `json:"category,omitempty"`
+	Owner      string    `json:"owner"`
+	Reviewer   string    `json:"reviewer,omitempty"`
+	Assignee   string    `json:"assignee,omitempty"`
+	Due        string    `json:"due,omitempty"`
+	File       string    `json:"file,omitempty"`
+	ResultFile string    `json:"resultFile,omitempty"`
+	Review     string    `json:"review,omitempty"`
+	Result     string    `json:"result,omitempty"`
+	ReviewedAt string    `json:"reviewedAt,omitempty"`
+	FinishedAt string    `json:"finishedAt,omitempty"`
+	Resolution string    `json:"resolution,omitempty"`
+	Menu       string    `json:"menu,omitempty"`
+	Status     string    `json:"status"`
+	CreatedAt  time.Time `json:"createdAt"`
+	UpdatedAt  time.Time `json:"updatedAt"`
+	Version    int       `json:"version"`
+}
+type RequestableMenu struct {
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Granted  bool   `json:"granted"`
+	Disabled bool   `json:"disabled"`
+}
+type CollaborationListRes struct {
+	Items    []CollaborationItem `json:"items"`
+	Eligible []string            `json:"eligible,omitempty"`
+	People   map[string]string   `json:"people,omitempty"`
+	Menus    []RequestableMenu   `json:"menus,omitempty"`
+	Admin    bool                `json:"admin"`
+}
+
+func collaborationUser(ctx context.Context, kind string) (*User, error) {
+	u := CurrentUser(ctx)
+	switch kind {
+	case "knowledge", "tasks", "feedback", "menu-requests":
+		if HasPage(u, kind) {
+			return u, nil
+		}
+	}
+	return nil, Error(403, "forbidden", "没有该协作菜单的权限")
+}
+func canSeeItem(u *User, kind string, item CollaborationItem) bool {
+	return kind == "knowledge" || HasPermission(u, "*") || item.Owner == u.ID || item.Reviewer == u.ID || item.Assignee == u.ID
+}
+func requestableMenus(u *User, records map[string]menuRecord) []RequestableMenu {
+	var list []RequestableMenu
+	for id, m := range records {
+		if m.Page == "" && m.ResourceID == "" || !menuNavigationVisible(id, records) || m.Page == "agent" {
+			continue
+		}
+		entry := RequestableMenu{ID: id, Name: m.Name, Disabled: !enabledMenuPath(id, records)}
+		if m.System {
+			entry.Granted = systemMenuAccessible(u, id, records)
+		} else {
+			entry.ID = "menu:" + id
+			entry.Granted = HasPermission(u, "resources.read") && menuAccessible(u, id, records)
+		}
+		for parent := m.ParentID; parent != ""; parent = records[parent].ParentID {
+			if entry.Disabled {
+				break
+			}
+			entry.Name = records[parent].Name + " / " + entry.Name
+		}
+		list = append(list, entry)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].Name < list[j].Name })
+	return list
+}
+
+func (c *CollaborationController) List(ctx context.Context, r *CollaborationListReq) (*CollaborationListRes, error) {
+	u, err := collaborationUser(ctx, r.Kind)
+	if err != nil {
+		return nil, err
+	}
+	out := &CollaborationListRes{Items: []CollaborationItem{}, Admin: HasPermission(u, "*")}
+	if r.Kind == "menu-requests" {
+		records, err := c.App.menuRecords(ctx)
+		if err != nil {
+			return nil, err
+		}
+		out.Menus = requestableMenus(u, records)
+	}
+	if r.ID == "" {
+		out.People = map[string]string{}
+		rows, err := c.App.listUsers.QueryContext(ctx)
+		if err != nil {
+			return nil, err
+		}
+		var users []*User
+		var revision string
+		for rows.Next() {
+			candidate, err := scanUser(rows, &revision)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			name := candidate.DisplayName
+			if name == "" {
+				name = candidate.Username
+			}
+			out.People[candidate.ID] = name
+			if !candidate.Disabled {
+				users = append(users, candidate)
+			}
+		}
+		if err = rows.Err(); err != nil {
+			return nil, err
+		}
+		rows.Close()
+		if r.Kind != "menu-requests" {
+			if err = c.App.resolveVersionedGrants(ctx, revision, users, ""); err != nil {
+				return nil, err
+			}
+			for _, candidate := range users {
+				if HasPage(candidate, r.Kind) {
+					out.Eligible = append(out.Eligible, candidate.ID)
+				}
+			}
+		}
+	}
+	projection := "body"
+	if r.Kind == "knowledge" && r.ID == "" {
+		projection = "CAST(json_merge_patch(body,'{\"content\":null}') AS VARCHAR)"
+	}
+	rows, err := c.App.DB.QueryContext(ctx, "SELECT "+projection+" FROM collaboration WHERE kind=? AND (?='' OR id=?) ORDER BY updated_at DESC,id", r.Kind, r.ID, r.ID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var body string
+		var item CollaborationItem
+		if err = rows.Scan(&body); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(body), &item); err != nil {
+			return nil, err
+		}
+		if canSeeItem(u, r.Kind, item) {
+			out.Items = append(out.Items, item)
+		}
+	}
+	return out, rows.Err()
+}
+
+type CollaborationSaveReq struct {
+	g.Meta   `path:"/api/v1/collaboration" method:"post" tags:"协作事务" summary:"提交协作操作"`
+	Kind     string `json:"kind"`
+	Action   string `json:"action"`
+	ID       string `json:"id"`
+	Version  int    `json:"version"`
+	Title    string `json:"title" v:"length:0,200"`
+	Content  string `json:"content"`
+	Category string `json:"category" v:"length:0,80"`
+	Reviewer string `json:"reviewer"`
+	Assignee string `json:"assignee"`
+	Due      string `json:"due"`
+	File     string `json:"file" v:"length:0,180"`
+	Data     string `json:"data"`
+	Note     string `json:"note" v:"length:0,10000"`
+	Menu     string `json:"menu"`
+}
+
+func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSaveReq) (*CollaborationItem, error) {
+	u, err := collaborationUser(ctx, r.Kind)
+	if err != nil {
+		return nil, err
+	}
+	denied := Error(403, "forbidden", "没有此操作权限")
+	invalid := Error(400, "invalid_collaboration", "请检查填写内容和操作状态")
+	conflict := Error(409, "conflict", "记录已更新，请刷新后重试")
+	if len(r.Content) > 1024*1024 || len(r.Data) > 8*1024*1024 {
+		return nil, Error(413, "too_large", "正文或附件过大")
+	}
+	if r.Kind == "menu-requests" {
+		c.App.authMu.Lock()
+		defer c.App.authMu.Unlock()
+	}
+	tx, err := c.App.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC()
+	var item CollaborationItem
+	create := r.Action == "create"
+	if create {
+		if r.ID != "" || r.Version != 0 {
+			return nil, invalid
+		}
+		item = CollaborationItem{ID: NewID(), Owner: u.ID, CreatedAt: now, Status: "pending", Title: strings.TrimSpace(r.Title), Content: r.Content}
+	} else {
+		var raw string
+		err = tx.QueryRowContext(ctx, "SELECT body FROM collaboration WHERE id=? AND kind=?", r.ID, r.Kind).Scan(&raw)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, Error(404, "not_found", "记录不存在")
+		}
+		if err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(raw), &item); err != nil {
+			return nil, err
+		}
+		if !canSeeItem(u, r.Kind, item) {
+			return nil, denied
+		}
+		if item.Version != r.Version {
+			return nil, conflict
+		}
+	}
+	person := func(id string) bool {
+		if id == "" {
+			return false
+		}
+		candidate, err := scanUser(tx.StmtContext(ctx, c.App.userByID).QueryRowContext(ctx, id))
+		return err == nil && !candidate.Disabled && resolveUserRolesWith(ctx, tx, candidate) == nil && HasPage(candidate, r.Kind)
+	}
+	note := strings.TrimSpace(r.Note)
+	admin := HasPermission(u, "*")
+	switch r.Kind {
+	case "knowledge":
+		if item.Owner != u.ID {
+			return nil, denied
+		}
+		switch r.Action {
+		case "create", "edit":
+			item.Status = "published"
+			item.Category = strings.TrimSpace(r.Category)
+			item.Title = strings.TrimSpace(r.Title)
+			item.Content = r.Content
+			if item.Category == "" || item.Title == "" || strings.TrimSpace(item.Content) == "" {
+				return nil, invalid
+			}
+		case "transfer":
+			if !person(r.Assignee) || r.Assignee == u.ID {
+				return nil, invalid
+			}
+			item.Owner = r.Assignee
+		default:
+			return nil, invalid
+		}
+	case "menu-requests":
+		if create {
+			records, err := menuRecordsWith(ctx, tx)
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range requestableMenus(u, records) {
+				if m.ID == r.Menu && !m.Granted && !m.Disabled {
+					item.Menu = m.ID
+					item.Title = m.Name
+					break
+				}
+			}
+			if item.Menu == "" {
+				return nil, invalid
+			}
+			var n int
+			if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM collaboration WHERE owner_id=? AND menu_id=? AND status IN ('pending','approved')", u.ID, item.Menu).Scan(&n); err != nil {
+				return nil, err
+			}
+			if n > 0 {
+				return nil, conflict
+			}
+		} else {
+			if !admin || item.Owner == u.ID {
+				return nil, denied
+			}
+			switch {
+			case item.Status == "pending" && r.Action == "approve":
+				if !person(item.Owner) {
+					return nil, invalid
+				}
+				records, err := menuRecordsWith(ctx, tx)
+				if err != nil {
+					return nil, err
+				}
+				found := false
+				for _, m := range requestableMenus(u, records) {
+					if m.ID == item.Menu && m.Name == item.Title && !m.Disabled {
+						found = true
+					}
+				}
+				if !found {
+					return nil, invalid
+				}
+				item.Status = "approved"
+			case item.Status == "pending" && r.Action == "reject":
+				item.Status = "rejected"
+			case item.Status == "approved" && r.Action == "revoke":
+				item.Status = "revoked"
+			default:
+				return nil, invalid
+			}
+			item.Reviewer = u.ID
+			item.Review = note
+			item.ReviewedAt = now.Format(time.RFC3339)
+			if err = bumpAuthorization(ctx, tx); err != nil {
+				return nil, err
+			}
+		}
+	case "tasks", "feedback":
+		switch r.Action {
+		case "create":
+			if item.Title == "" || strings.TrimSpace(item.Content) == "" || u.ID == r.Reviewer || !person(r.Reviewer) {
+				return nil, invalid
+			}
+			if r.Due != "" {
+				if _, err = time.Parse(time.DateOnly, r.Due); err != nil {
+					return nil, invalid
+				}
+			}
+			item.Reviewer = r.Reviewer
+			item.Due = r.Due
+		case "approve", "reject":
+			if item.Status != "pending" || u.ID == item.Owner || (!admin && item.Reviewer != u.ID) {
+				return nil, denied
+			}
+			if r.Action == "approve" {
+				if !person(r.Assignee) {
+					return nil, invalid
+				}
+				item.Assignee = r.Assignee
+				item.Status = "assigned"
+			} else {
+				if note == "" {
+					return nil, invalid
+				}
+				item.Status = "rejected"
+			}
+			item.Reviewer = u.ID
+			item.Review = note
+			item.ReviewedAt = now.Format(time.RFC3339)
+		case "start", "complete", "confirm", "resolve":
+			if item.Assignee != u.ID {
+				return nil, denied
+			}
+			switch {
+			case r.Action == "start" && item.Status == "assigned":
+				item.Status = "working"
+			case r.Action == "complete" && (item.Status == "assigned" || item.Status == "working") && note != "":
+				item.Result = note
+				item.Status = "done"
+				item.FinishedAt = now.Format(time.RFC3339)
+				if r.Kind == "feedback" {
+					item.Status = "testing"
+					item.FinishedAt = ""
+				}
+			case r.Kind == "feedback" && r.Action == "confirm" && item.Status == "testing":
+				item.Status = "confirmed"
+			case r.Kind == "feedback" && r.Action == "resolve" && item.Status == "confirmed" && note != "":
+				item.Status = "done"
+				item.Resolution = note
+				item.FinishedAt = now.Format(time.RFC3339)
+			default:
+				return nil, invalid
+			}
+		default:
+			return nil, invalid
+		}
+	}
+	if r.File != "" || r.Data != "" {
+		if (r.Kind != "tasks" && r.Kind != "feedback") || (!create && r.Action != "complete") || r.File == "" || strings.ContainsAny(r.File, "/\\\x00\r\n") {
+			return nil, invalid
+		}
+		binary, e := base64.StdEncoding.DecodeString(r.Data)
+		if e != nil || len(binary) == 0 || len(binary) > 5<<20 {
+			return nil, invalid
+		}
+		if _, err = tx.ExecContext(ctx, "INSERT INTO collaboration_files VALUES (?,?,?)", item.ID, r.Action, binary); err != nil {
+			return nil, err
+		}
+		if create {
+			item.File = r.File
+		} else {
+			item.ResultFile = r.File
+		}
+	}
+	item.Version++
+	item.UpdatedAt = now
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return nil, err
+	}
+	if create {
+		_, err = tx.ExecContext(ctx, "INSERT INTO collaboration VALUES (?,?,?,?,?,?,?,?)", item.ID, r.Kind, item.Owner, item.Menu, item.Status, string(raw), item.Version, now)
+	} else {
+		var result sql.Result
+		result, err = tx.ExecContext(ctx, "UPDATE collaboration SET owner_id=?,status=?,body=?,version=?,updated_at=? WHERE id=? AND version=?", item.Owner, item.Status, string(raw), item.Version, now, item.ID, r.Version)
+		if err == nil {
+			if n, e := result.RowsAffected(); e != nil || n != 1 {
+				return nil, conflict
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &item, nil
+}
+
+type CollaborationFileReq struct {
+	g.Meta `path:"/api/v1/collaboration/file" method:"get" tags:"协作事务" summary:"获取任务附件"`
+	Kind   string `json:"kind" in:"query"`
+	ID     string `json:"id" in:"query"`
+	Stage  string `json:"stage" in:"query"`
+}
+type CollaborationFileRes struct {
+	Data string `json:"data"`
+}
+
+func (c *CollaborationController) File(ctx context.Context, r *CollaborationFileReq) (*CollaborationFileRes, error) {
+	if r.ID == "" {
+		return nil, Error(400, "invalid", "请选择附件")
+	}
+	res, err := c.List(ctx, &CollaborationListReq{ID: r.ID, Kind: r.Kind})
+	if err != nil {
+		return nil, err
+	}
+	if len(res.Items) != 1 {
+		return nil, Error(403, "forbidden", "无权读取附件")
+	}
+	var data []byte
+	if err = c.App.DB.QueryRowContext(ctx, "SELECT content FROM collaboration_files WHERE item_id=? AND stage=?", r.ID, r.Stage).Scan(&data); err != nil {
+		return nil, err
+	}
+	return &CollaborationFileRes{Data: base64.StdEncoding.EncodeToString(data)}, nil
+}

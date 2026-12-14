@@ -26,14 +26,14 @@ try {
   await page.getByLabel('账号或手机号', { exact: true }).fill(session.username);
   await page.getByLabel('密码', { exact: true }).fill(session.password);
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await expect(page.getByText('我的报表与看板', { exact: true })).toBeVisible({ timeout: 30000 });
+  await expect(page.getByText('最近七天访问用户数', { exact: true })).toBeVisible({ timeout: 30000 });
   checks.push('native login through Rust to isolated backend');
   const storage = await page.evaluate(() => JSON.stringify({ local: { ...localStorage }, session: { ...sessionStorage } }));
   expect(storage).not.toContain(session.password);
   expect(storage).not.toMatch(/accessToken|refreshToken/);
   checks.push('WebView storage contains no login credentials');
   await page.reload();
-  await expect(page.getByText('我的报表与看板', { exact: true })).toBeVisible({ timeout: 30000 });
+  await expect(page.getByText('最近七天访问用户数', { exact: true })).toBeVisible({ timeout: 30000 });
   checks.push('native session restores after the main WebView reloads');
   const update = await invoke('client_update_check');
   expect(update.available).toBe(false);

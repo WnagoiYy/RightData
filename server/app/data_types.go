@@ -45,6 +45,8 @@ type Order struct {
 
 type QueryRequest struct {
 	allowHiddenOrder bool
+	hasSQLLimit      bool
+	workflowPage     bool
 	DatasetID        string      `json:"datasetId"`
 	Table            string      `json:"table"`
 	Fields           []string    `json:"fields,omitempty"`
@@ -57,9 +59,10 @@ type QueryRequest struct {
 }
 
 type QueryResult struct {
-	Fields []Field          `json:"fields"`
-	Rows   []map[string]any `json:"rows"`
-	Total  int64            `json:"total"`
+	Fields         []Field          `json:"fields"`
+	Rows           []map[string]any `json:"rows"`
+	Total          int64            `json:"total"`
+	WorkflowOffset *int             `json:"workflowOffset,omitempty"`
 }
 
 type DatasetSummary struct {
@@ -115,9 +118,10 @@ type SchemaMutationResult struct {
 }
 
 type ControlledSQLRequest struct {
-	DatasetID string         `json:"datasetId"`
-	SQL       string         `json:"sql"`
-	Params    map[string]any `json:"params,omitempty"`
+	WorkflowOffset *int           `json:"workflowOffset,omitempty"`
+	DatasetID      string         `json:"datasetId"`
+	SQL            string         `json:"sql"`
+	Params         map[string]any `json:"params,omitempty"`
 }
 
 func validatePublicIdentifier(name, kind string) error {
@@ -146,24 +150,6 @@ func qualifiedTable(name string) string {
 	return quoteIdentifier("vault") + "." + quoteIdentifier("main") + "." + quoteIdentifier(name)
 }
 
-func lockDatabase(ctx context.Context, database *Database) error {
-	if database.Mu.TryLock() {
-		return nil
-	}
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-ticker.C:
-			if database.Mu.TryLock() {
-				return nil
-			}
-		}
-	}
-}
-
 func normalizeFieldType(raw string) (string, error) {
 	t := strings.ToUpper(strings.Join(strings.Fields(strings.TrimSpace(raw)), " "))
 	aliases := map[string]string{"TEXT": "VARCHAR", "INT": "INTEGER", "BOOL": "BOOLEAN", "TIMESTAMPTZ": "TIMESTAMP WITH TIME ZONE"}
@@ -190,15 +176,23 @@ func normalizeFieldType(raw string) (string, error) {
 	return "", Error(400, "unsupported_type", "字段类型不在无损支持范围内")
 }
 
-func normalizeWireValue(v any, dataType string) any {
+// rowFields has already normalized dataType once for the entire column.
+func normalizeWireValue(v any, t string) any {
 	if v == nil {
 		return nil
 	}
-	t := strings.ToUpper(dataType)
 	if b, ok := v.([]byte); ok {
 		v = string(b)
 	}
-	if strings.Contains(t, "BIGINT") || strings.Contains(t, "HUGEINT") || strings.HasPrefix(t, "DECIMAL") {
+	if t == "BIGINT" || t == "UBIGINT" || t == "HUGEINT" || t == "UHUGEINT" || strings.HasPrefix(t, "DECIMAL(") {
+		switch typed := v.(type) {
+		case int64:
+			return strconv.FormatInt(typed, 10)
+		case uint64:
+			return strconv.FormatUint(typed, 10)
+		case fmt.Stringer:
+			return typed.String()
+		}
 		return fmt.Sprint(v)
 	}
 	if tm, ok := v.(time.Time); ok {

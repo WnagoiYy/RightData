@@ -1,5 +1,8 @@
+import type { UploadSource } from '../../lib/api'
+
 export type RequestOptions = {
   method?: string
+  query?: Record<string, string>
   body?: unknown
   idempotencyKey?: string
   signal?: AbortSignal
@@ -7,7 +10,7 @@ export type RequestOptions = {
 
 export type DataApi = {
   request<T>(path: string, options?: RequestOptions): Promise<T>
-  upload<T>(path: string, file: File, options?: { fields?: Record<string, string>; method?: string }): Promise<T>
+  upload<T>(path: string, file: UploadSource, options?: { fields?: Record<string, string>; method?: string }): Promise<T>
   download(path: string, name: string): Promise<void>
   readDownload(path: string, maxBytes?: number): Promise<Uint8Array>
   saveFile(name: string, bytes: Uint8Array): Promise<void>
@@ -96,7 +99,11 @@ export type UploadReceipt = {
 
 export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled' | 'expired'
 
+export type ExportJobReceipt = { jobId: string; state: JobState; canWait?: boolean }
+
 export type DataJob = {
+  // Only a new export receipt can opt into the first bounded status wait.
+  canWait?: boolean
   id: string
   kind: 'import' | 'export' | 'backup' | string
   datasetId: string

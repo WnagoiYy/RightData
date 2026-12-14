@@ -114,7 +114,27 @@ export async function installNativeMock(page, options = {}) {
         control.dacpCredential = input.credential;
         return { ok: true, value: { saved: true } };
       }
-      if (command === 'dacp_set_visible') {
+      if (command === 'app_environment_list') return { ok: true, value: Object.keys(control.environment || {}) };
+      if (command === 'app_environment_update') {
+        control.environment ??= {};
+        if (input.value === null) delete control.environment[input.name];
+        else control.environment[input.name] = input.value;
+        return { ok: true, value: Object.keys(control.environment).sort() };
+      }
+      if (command === 'ai_settings_get') {
+        if (!control.aiSettings) return { ok: true, value: { items: [] } };
+        const { apiKey, ...item } = control.aiSettings;
+        return { ok: true, value: { items: [{ ...item, apiKeyConfigured: Boolean(apiKey) }] } };
+      }
+      if (command === 'ai_settings_save') {
+        control.aiSettings = { ...input, apiKey: input.apiKey || control.aiSettings?.apiKey };
+        return { ok: true, value: { saved: true } };
+      }
+      if (command === 'embed_prewarm' || command === 'online_link_reset') {
+        control.requests.at(-1).online = args?.online;
+        return { ok: true, value: {} };
+      }
+      if (command === 'dacp_set_visible' || command === 'online_link_set_visible') {
         control.requests.at(-1).visible = args?.visible;
         return { ok: true, value: {} };
       }
@@ -125,7 +145,7 @@ export async function installNativeMock(page, options = {}) {
         if (control.onlineLinkError) throw control.onlineLinkError;
         return { ok: true, value: {} };
       }
-      if (command === 'online_link_resize' || command === 'online_link_set_visible' || command === 'online_link_close') return { ok: true, value: {} };
+      if (command === 'online_link_resize' || command === 'online_link_close') return { ok: true, value: {} };
       if (command === 'transport_get_logs') return { ok: true, value: { items: control.logs || [] } };
       if (command === 'client_update_check') {
         control.requests.at(-1).startup = args?.startup;
@@ -160,6 +180,7 @@ export async function installNativeMock(page, options = {}) {
         control.authenticated = true; return { ok: true, value: { authenticated: true, user, expiresIn: 900, remember: input.remember } };
       }
       if (command === 'auth_logout') { control.authenticated = false; return { ok: true, value: { loggedOut: true, remoteRevoked: true } }; }
+      if (command === 'mcp_exports') return { ok: true, value: [] };
       if (command === 'collector_job_list') return { ok: true, value: { items: [...control.collectorJobs.values()] } };
       if (command === 'collector_job_delete') {
         control.collectorJobs.delete(input.id);
@@ -179,11 +200,20 @@ export async function installNativeMock(page, options = {}) {
         return { ok: true, value: { runId } };
       }
       if (command === 'collector_run_pause' || command === 'collector_upload_start') return { ok: true, value: {} };
-      if (command === 'collector_run_list') return { ok: true, value: { items: control.collectorRuns.filter(item => !input.jobId || item.jobId === input.jobId) } };
+      if (command === 'collector_run_list') {
+        const runs = control.collectorRuns.filter(item => (!input.jobId || item.jobId === input.jobId)
+          && (!input.state || item.state === input.state)
+          && (!input.query || [item.name, item.taskdate].join(' ').includes(input.query)));
+        const start = ((input.page ?? 1) - 1) * (input.pageSize ?? 0);
+        return { ok: true, value: { items: input.pageSize ? runs.slice(start, start + input.pageSize) : runs, total: runs.length } };
+      }
       if (command === 'collector_runtime_list') return { ok: true, value: { items: [{ id: 'python-3.12', path: 'C:/Python312/python.exe', version: '3.12.8', valid: true }] } };
       if (command === 'collector_runtime_verify') return { ok: true, value: { valid: true, version: '3.12.8', dependencies: [] } };
-      if (command === 'python_settings_get') return { ok: true, value: { defaultPath: 'C:/Python312/python.exe' } };
-      if (command === 'python_settings_save') return { ok: true, value: { saved: true, defaultPath: input.defaultPath || '' } };
+      if (command === 'python_settings_get') return { ok: true, value: { defaultPath: control.pythonPath ?? 'C:/Python312/python.exe' } };
+      if (command === 'python_settings_save') {
+        control.pythonPath = input.defaultPath || '';
+        return { ok: true, value: { saved: true, defaultPath: control.pythonPath } };
+      }
       if (command === 'api_download_read') {
         if (control.exportReadError) throw control.exportReadError;
         const prefix = [JSON.stringify({ type: 'schema', fields }), JSON.stringify({ type: 'chunk', sequence: 0, rows: control.rows.map(row => fields.map(field => row[field.name])) })].join('\n') + '\n';
@@ -235,9 +265,15 @@ export async function installNativeMock(page, options = {}) {
       const url = new URL(input.path, 'http://test');
       const path = decodeURIComponent(url.pathname);
       if (control.pathErrors?.has(path)) throw control.pathErrors.get(path);
+      if (control.backendRequest && (path.startsWith('/api/v1/collaboration') || path === '/api/v1/overview' || path.startsWith('/api/v1/resources/') || path === '/api/v1/auth/me' || path === '/api/v1/menus')) {
+        return { ok: true, value: await control.backendRequest(input) };
+      }
       let data;
-      if (control.docsAssets?.has(path)) data = control.docsAssets.get(path);
-      else if (path === '/api/v1/auth/me') data = user;
+      if (control.requestHandlers?.has(path)) data = await control.requestHandlers.get(path)(input);
+      else if (path === '/api/v1/overview') data = { counts: { connections: 0, reports: 0, users: 1, dashboards: 0, bulletins: 0, screens: 0 }, days: Array.from({ length: 7 }, (_, i) => ({ date: '2026-12-0' + (i + 1), users: 0, reports: 0 })), items: [] };
+      else if (control.docsAssets?.has(path)) data = control.docsAssets.get(path);
+      else if (path === '/api/v1/auth/me') data = input.query?.includeMenus === 'true' && control.navigation
+        ? { ...user, navigation: control.navigation } : user;
       else if (path === '/api/v1/menus') {
         const items = [...control.configs.values()].filter(config => config.kind === 'menu' && !config.body.system).map(config => ({ id: config.id, name: config.name, ...config.body }));
         const system = [...control.configs.values()].filter(config => config.kind === 'menu' && config.body.system && config.body.enabled !== false).map(config => ({ id: config.id, name: config.name, ...config.body }));
@@ -254,7 +290,13 @@ export async function installNativeMock(page, options = {}) {
         data = {...input.body,version:input.body.version+1};
         control.configs.set('system:screen-default',{id:'system:screen-default',kind:'settings',body:{screenId:input.body.screenId},version:data.version});
       }
+      else if (path === '/api/v1/data-connections') data = {items:[{id:'rights-connection',name:'权益业务库',datasetId:'rights-db'}]};
       else if (path === '/api/v1/datasets') data = { datasets: Object.hasOwn(control, 'datasets') ? control.datasets : [{ id: 'rights-db', name: '权益业务库' }] };
+      else if (path === '/api/v1/table-info') data = { items: control.tableInfo || [] };
+      else if (path === '/api/v1/table-info/fields') {
+        const identity = ['datasetId', 'schemaName', 'tableName'].map(key => url.searchParams.get(key));
+        data = { fields: control.tableInfoFields?.get(JSON.stringify(identity)) || [] };
+      }
       else if (path.endsWith('/tables')) data = { tables: ['权益明细'] };
       else if (path.endsWith('/schema')) data = { fields };
       else if (path.endsWith('/query') || path.endsWith('/sql:query')) data = query();
@@ -357,7 +399,43 @@ export async function installNativeMock(page, options = {}) {
     if (window.top !== window) return;
     window.isTauri = true;
     window.__rightdataTestResponses = [];
-    window.__TAURI_INTERNALS__ = { invoke: async (command, args) => {
+    window.__rightdataFileRequest = input => {
+      if (!(input instanceof Uint8Array)) return input.request;
+      const length = new DataView(input.buffer, input.byteOffset, input.byteLength).getUint32(0, true);
+      const metadata = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(input.subarray(4, 4 + length)));
+      return { ...metadata, bytes: Array.from(input.subarray(4 + length)) };
+    };
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+    let callbackId = 0;
+    const callbacks = new Map();
+    window.__TAURI_INTERNALS__ = { transformCallback: callback => { const id = ++callbackId; callbacks.set(id, callback); return id; }, unregisterCallback: id => callbacks.delete(id), invoke: async (command, args) => {
+      if (command.startsWith('agent_') && window.__rightdataTestAgent) {
+        return window.__rightdataTestAgent(command, args, callbacks);
+      }
+      if (command === 'collector_preview' && args.progress) {
+        if (args.request.agent) {
+          window.__lastAgentPreview = args.request;
+          const callback = callbacks.get(args.progress.id);
+          const steps = args.request.agent.nodeIds.map((nodeId, index) => {
+            const step = { nodeId, state: 'succeeded', detail: { rowCount: 2, check: { field: 'city_id', value: 999, matchedRows: 1, sample: '[{"city_id":999,"amount":30}]' } } };
+            callback({ index, message: step });
+            return step;
+          });
+          const yesterday = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai' }).format(new Date(Date.now() - 86400000));
+          return { taskdate: args.request.date ?? yesterday, steps };
+        }
+        const node = args.request.flow.nodes.find(node => node.data.kind === 'source');
+        const callback = callbacks.get(args.progress.id);
+        callback({index:0,message:{nodeId:node.id,state:'running'}});
+        await new Promise(resolve => setTimeout(resolve,750));
+        callback({index:1,message:{nodeId:node.id,state:'succeeded',detail:{rowCount:1,sample:'[{"地市":"贵阳"}]'}}});
+        return {taskdate:args.request.date};
+      }
+      if (command === 'plugin:event|listen') return ++callbackId;
+      if (command === 'plugin:event|unlisten') return;
+      if (command === 'api_upload' || command === 'desktop_save_file') {
+        args = { request: window.__rightdataFileRequest(args) };
+      }
       const result = await window.__rightdataTestNative(command, args);
       if (command === 'api_request' && args?.request?.path?.startsWith('/api/v1/jobs/')) window.__rightdataTestResponses.push(args.request.path.split('/')[4]);
       if (!result.ok) throw result.error;

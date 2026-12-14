@@ -51,8 +51,11 @@ test('迟到目录不能重新显示已停用大屏，目录不变时保留当�
   await expect(page.locator('iframe[title="数据大屏"]')).toHaveCount(1);
   const prepares = control.screenPrepares.length;
   const requests = control.requests.filter(request => request.path === '/api/v1/screens').length;
-  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  await expect.poll(() => control.requests.filter(request => request.path === '/api/v1/screens').length).toBeGreaterThan(requests);
+  await page.evaluate(() => {
+    for (let i = 0; i < 5; i++) window.dispatchEvent(new Event('focus'));
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect.poll(() => control.requests.filter(request => request.path === '/api/v1/screens').length).toBe(requests + 1);
   expect(control.screenPrepares).toHaveLength(prepares);
 
   await page.evaluate(() => { window.__holdNextCatalog = true; window.dispatchEvent(new Event('focus')); });

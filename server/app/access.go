@@ -37,20 +37,27 @@ var permissionPages = []PermissionMenu{
 	{ID: "page:bulletins", Name: "通报配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read"}},
 	{ID: "page:screen-resources", Name: "大屏配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read"}},
 	{ID: "page:files", Name: "文件管理", ParentID: "group:resources", Permissions: []string{"files.read"}},
+	{ID: "page:mcp", Name: "MCP管理", ParentID: "group:resources", Permissions: []string{}},
+	{ID: "page:agent", Name: "AI 助手", ParentID: "group:resources", Permissions: []string{"agent.use"}},
 	{ID: "page:docs", Name: "接口管理", ParentID: "group:resources", Permissions: []string{"docs.read"}},
 	{ID: "page:online-links", Name: "在线链接", ParentID: "group:resources", Permissions: []string{"resources.read"}},
 	{ID: "page:data", Name: "数据查询", ParentID: "group:data-management", Permissions: []string{"data.read"}},
+	{ID: "page:table-info", Name: "数据表信息", ParentID: "group:data-management", Permissions: []string{"data.read"}},
 	{ID: "page:dacp", Name: "DACP查询", ParentID: "group:data-management", Permissions: []string{}},
 	{ID: "page:import", Name: "数据导入", ParentID: "group:data-management", Permissions: []string{"data.write"}},
 	{ID: "page:databases", Name: "数据库运维", ParentID: "group:data-management", Permissions: []string{"datasets.manage"}},
 	{ID: "page:collector", Name: "流程开发", ParentID: "group:data-management", Permissions: []string{"data.write"}},
-	{ID: "page:system-settings", Name: "系统配置", ParentID: "group:config", Permissions: []string{"config.write"}},
+	{ID: "page:system-settings", Name: "系统设置", ParentID: "group:config", Permissions: []string{"config.write"}},
 	{ID: "page:access-log", Name: "访问日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:relay-log", Name: "中转日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:query-log", Name: "查询日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:import-log", Name: "导入日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:export-log", Name: "导出日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:collector-log", Name: "流程日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
+	{ID: "page:knowledge", Name: "系统文档", ParentID: "group:collaboration", Permissions: []string{}},
+	{ID: "page:tasks", Name: "任务系统", ParentID: "group:collaboration", Permissions: []string{}},
+	{ID: "page:feedback", Name: "问题反馈", ParentID: "group:collaboration", Permissions: []string{}},
+	{ID: "page:menu-requests", Name: "菜单申请", ParentID: "group:collaboration", Permissions: []string{}},
 }
 
 // Explicit menu assignments also constrain API capabilities. Direct permissions
@@ -84,28 +91,33 @@ func menuProvidesDataRead(id string) bool {
 		return true
 	}
 	switch id {
-	case "page:screens", "page:connections", "page:queries", "page:reports", "page:dashboards", "page:bulletins", "page:screen-resources", "page:data", "page:import", "page:databases":
+	case "page:screens", "page:connections", "page:queries", "page:reports", "page:dashboards", "page:bulletins", "page:screen-resources", "page:data", "page:table-info", "page:import", "page:databases":
 		return true
 	}
 	return false
 }
 
-func permissionScopePages(permission string) []string {
-	pages := []string{}
+// Derived from the static page catalogue only. Saved grants are resolved for
+// every request and never stored here.
+var pagesByPermission = func() map[string][]string {
+	pages := make(map[string][]string)
 	for _, page := range permissionPages {
-		if slices.Contains(page.Permissions, permission) {
-			pages = append(pages, page.ID)
+		for _, permission := range page.Permissions {
+			pages[permission] = append(pages[permission], page.ID)
 		}
 	}
-	switch permission {
-	case "datasets.password", "datasets.download":
-		pages = append(pages, "page:databases")
-	case "files.write":
-		pages = append(pages, "page:files")
-	case "data.write", "data.export", "schema.manage", "sql.execute":
-		pages = append(pages, "page:data", "page:databases")
+	for _, permission := range []string{"datasets.password", "datasets.download"} {
+		pages[permission] = append(pages[permission], "page:databases")
+	}
+	pages["files.write"] = append(pages["files.write"], "page:files")
+	for _, permission := range []string{"data.write", "data.export", "schema.manage", "sql.execute"} {
+		pages[permission] = append(pages[permission], "page:data", "page:databases")
 	}
 	return pages
+}()
+
+func permissionScopePages(permission string) []string {
+	return pagesByPermission[permission]
 }
 
 func menuPermissions(id string) []string {
@@ -210,7 +222,7 @@ func hasDynamicMenu(user *User, id string) bool {
 }
 
 type PermissionMenusReq struct {
-	g.Meta `path:"/api/v1/permission-menus" method:"get" tags:"系统管理" summary:"菜单授权目录"`
+	g.Meta `path:"/api/v1/permission-menus" method:"get" tags:"权限管理" summary:"菜单授权目录"`
 }
 type PermissionMenusRes struct {
 	Items  []PermissionMenu `json:"items"`
@@ -256,7 +268,7 @@ func (c *ConfigController) PermissionMenus(ctx context.Context, r *PermissionMen
 }
 
 type UserRolesSaveReq struct {
-	g.Meta          `path:"/api/v1/users/{id}/roles" method:"put" tags:"系统管理" summary:"分配用户角色"`
+	g.Meta          `path:"/api/v1/users/{id}/roles" method:"put" tags:"权限管理" summary:"分配用户角色"`
 	ID              string   `json:"id" in:"path"`
 	RoleIDs         []string `json:"roleIds"`
 	ExpectedRoleIDs []string `json:"expectedRoleIds"`
@@ -326,7 +338,7 @@ func (c *AuthController) SaveUserRoles(ctx context.Context, r *UserRolesSaveReq)
 }
 
 type RoleMenusSaveReq struct {
-	g.Meta  `path:"/api/v1/roles/{id}/menus" method:"put" tags:"系统管理" summary:"保存角色菜单权限"`
+	g.Meta  `path:"/api/v1/roles/{id}/menus" method:"put" tags:"权限管理" summary:"保存角色菜单权限"`
 	ID      string   `json:"id" in:"path"`
 	MenuIDs []string `json:"menuIds"`
 	Version int64    `json:"version"`

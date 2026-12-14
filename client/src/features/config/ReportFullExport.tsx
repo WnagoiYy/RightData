@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { App, Button } from 'antd'
 import { stableOperation, settleOperation } from '../data/data-utils'
 import { ExcelExportNotice } from '../data/ExcelExportNotice'
-import type { DataJob, JobState } from '../data/types'
+import type { DataJob, ExportJobReceipt } from '../data/types'
 import { formatError } from './core'
 import type { ConfigApi, ExecuteOptions } from './types'
 
@@ -19,11 +19,12 @@ export function ReportFullExport({ api, resourceId, version, name, options }: { 
   useEffect(() => {
     if (!job || terminal.has(job.state)) return
     const controller = new AbortController()
+    const query = job.canWait ? { waitMs: '1000' } : undefined
     const timer = window.setTimeout(() => {
-      api.request<DataJob>(`/api/v1/jobs/${encodeURIComponent(job.id)}`, { signal: controller.signal }).then(data => { if (!controller.signal.aborted) setJob(data) }).catch(cause => {
+      api.request<DataJob>(`/api/v1/jobs/${encodeURIComponent(job.id)}`, { query, signal: controller.signal }).then(data => { if (!controller.signal.aborted) setJob(data) }).catch(cause => {
         if (!controller.signal.aborted) notification.error({ key: noticeKey, title: '导出进度读取失败', description: formatError(cause), actions: <Button onClick={() => { setJob(current => current ? { ...current } : current); setRetry(value => value + 1) }}>重试</Button> })
       })
-    }, 1000)
+    }, query ? 0 : 1000)
     return () => { clearTimeout(timer); controller.abort() }
   }, [api, job, retry, notification, noticeKey])
   const submit = async () => {
@@ -33,9 +34,9 @@ export function ReportFullExport({ api, resourceId, version, name, options }: { 
     const operation = stableOperation('report-export', { resourceId, ...body })
     submittingRef.current = true; setSubmitting(true)
     try {
-      const result = await api.request<{ jobId: string; state: JobState }>(`/api/v1/resources/${encodeURIComponent(resourceId)}/export-jobs`, { method: 'POST', body, idempotencyKey: operation.key })
+      const result = await api.request<ExportJobReceipt>(`/api/v1/resources/${encodeURIComponent(resourceId)}/export-jobs`, { method: 'POST', body, idempotencyKey: operation.key })
       settleOperation(operation)
-      setJob({ id: result.jobId, state: result.state, kind: 'export', datasetId: '', progress: {}, createdAt: '', updatedAt: '', expiresAt: '' })
+      setJob({ id: result.jobId, state: result.state, canWait: result.canWait, kind: 'export', datasetId: '', progress: {}, createdAt: '', updatedAt: '', expiresAt: '' })
       setRevision(value => value + 1)
     } catch (cause) { notification.error({ title: '导出创建失败', description: formatError(cause) }) }
     finally { submittingRef.current = false; setSubmitting(false) }

@@ -9,18 +9,62 @@ import (
 type DataController struct{ App *App }
 
 type DatasetsAPIRequest struct {
-	g.Meta `path:"/api/v1/datasets" method:"get" tags:"Data" summary:"List accessible business datasets"`
+	g.Meta       `path:"/api/v1/datasets" method:"get" tags:"Data" summary:"List accessible business datasets"`
+	IncludeFirst bool `json:"includeFirst,omitempty" in:"query"`
 }
 type DatasetsAPIResponse struct {
-	Datasets []DatasetSummary `json:"datasets"`
+	Datasets []DatasetSummary   `json:"datasets"`
+	First    *TablesAPIResponse `json:"first,omitempty"`
+}
+
+type ReadConnectionsRequest struct {
+	g.Meta `path:"/api/v1/data-connections" method:"get" tags:"Data" summary:"List readable registered database connections"`
+}
+type ReadConnection struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	DatasetID string `json:"datasetId"`
+}
+type ReadConnectionsResponse struct {
+	Items []ReadConnection `json:"items"`
+}
+
+func (c *DataController) ReadConnections(ctx context.Context, _ *ReadConnectionsRequest) (*ReadConnectionsResponse, error) {
+	user, err := Require(ctx, "data.read")
+	if err != nil {
+		return nil, err
+	}
+	connections, err := c.App.listConnections(ctx, user)
+	if err != nil {
+		return nil, safePublicError(err, "读取连接失败")
+	}
+	datasets, err := c.App.ListDatasets(ctx)
+	if err != nil {
+		return nil, err
+	}
+	available := map[string]bool{}
+	for _, d := range datasets {
+		available[d.ID] = true
+	}
+	items := []ReadConnection{}
+	for _, v := range connections {
+		if available[v.FileID] {
+			items = append(items, ReadConnection{v.ID, v.Name, v.FileID})
+		}
+	}
+	return &ReadConnectionsResponse{Items: items}, nil
 }
 
 type TablesAPIRequest struct {
-	g.Meta    `path:"/api/v1/datasets/{datasetId}/tables" method:"get" tags:"Data" summary:"List permitted tables"`
-	DatasetID string `json:"datasetId" in:"path"`
+	g.Meta        `path:"/api/v1/datasets/{datasetId}/tables" method:"get" tags:"Data" summary:"List permitted tables"`
+	DatasetID     string `json:"datasetId" in:"path"`
+	IncludeSchema bool   `json:"includeSchema,omitempty" in:"query"`
+	Preferred     string `json:"preferred,omitempty" in:"query"`
 }
 type TablesAPIResponse struct {
-	Tables []string `json:"tables"`
+	Tables   []string `json:"tables"`
+	Selected string   `json:"selected,omitempty"`
+	Fields   []Field  `json:"fields,omitempty"`
 }
 
 type SchemaAPIRequest struct {
@@ -69,25 +113,27 @@ type SchemaMutateAPIRequest struct {
 }
 
 type ControlledSQLAPIRequest struct {
-	g.Meta    `path:"/api/v1/datasets/{datasetId}/sql:query" method:"post" tags:"Data" summary:"Run the controlled SELECT subset"`
-	DatasetID string         `json:"datasetId" in:"path"`
-	SQL       string         `json:"sql"`
-	Params    map[string]any `json:"params,omitempty"`
+	WorkflowOffset *int `json:"workflowOffset,omitempty"`
+	g.Meta         `path:"/api/v1/datasets/{datasetId}/sql:query" method:"post" tags:"Data" summary:"Run the controlled SELECT subset"`
+	DatasetID      string         `json:"datasetId" in:"path"`
+	SQL            string         `json:"sql"`
+	Params         map[string]any `json:"params,omitempty"`
 }
 
 func (c *DataController) Tables(ctx context.Context, req *TablesAPIRequest) (*TablesAPIResponse, error) {
-	tables, err := c.App.ListTables(ctx, req.DatasetID)
-	if err != nil {
-		return nil, err
-	}
-	return &TablesAPIResponse{Tables: tables}, nil
+	return c.App.tableSelection(ctx, req.DatasetID, req.Preferred, req.IncludeSchema, false)
 }
 func (c *DataController) Datasets(ctx context.Context, req *DatasetsAPIRequest) (*DatasetsAPIResponse, error) {
 	items, err := c.App.ListDatasets(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return &DatasetsAPIResponse{Datasets: items}, nil
+	res := &DatasetsAPIResponse{Datasets: items}
+	if req != nil && req.IncludeFirst && len(items) > 0 {
+		// Keep the selector usable when a database is cold, busy, or unavailable.
+		res.First, _ = c.App.tableSelection(ctx, items[0].ID, "", true, true)
+	}
+	return res, nil
 }
 func (c *DataController) Schema(ctx context.Context, req *SchemaAPIRequest) (*SchemaAPIResponse, error) {
 	fields, err := c.App.Schema(ctx, req.DatasetID, req.Table)
@@ -121,7 +167,7 @@ func (c *DataController) MutateSchema(ctx context.Context, req *SchemaMutateAPIR
 	return &result, nil
 }
 func (c *DataController) ControlledSQL(ctx context.Context, req *ControlledSQLAPIRequest) (*QueryResult, error) {
-	result, err := c.App.QueryControlledSQL(ctx, ControlledSQLRequest{DatasetID: req.DatasetID, SQL: req.SQL, Params: req.Params})
+	result, err := c.App.QueryControlledSQL(ctx, ControlledSQLRequest{DatasetID: req.DatasetID, SQL: req.SQL, Params: req.Params, WorkflowOffset: req.WorkflowOffset})
 	if err != nil {
 		return nil, err
 	}

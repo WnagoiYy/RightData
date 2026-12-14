@@ -103,7 +103,8 @@ test('看板截图可导出为 JPEG', async ({ page }) => {
   await page.locator('.rd-config-name-button').filter({ hasText: '权益运营看板' }).click();
   await page.getByRole('button', { name: '预览', exact: true }).click();
   await expect(page.getByRole('cell', { name: '贵阳' })).toBeVisible();
-  await page.getByRole('button', { name: '导出 JPEG' }).dispatchEvent('click');
+  await page.getByRole('button', { name: '导出', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'JPEG' }).click();
   await expect.poll(() => control.saves.length).toBe(1);
   expect(control.saves[0].suggestedName).toBe('权益运营看板.jpg');
   expect(control.saves[0].bytes.slice(0, 3)).toEqual([255, 216, 255]);
@@ -130,7 +131,8 @@ test('通报 iframe 保持 opaque sandbox、禁止联网并可导出图片', asy
   expect(srcdoc).not.toMatch(/authorization|tauri|api_request/i);
   await expect(frame.contentFrame().getByText('已加载 4 条记录')).toBeVisible();
 
-  await page.getByRole('button', { name: '导出 JPEG' }).dispatchEvent('click');
+  await page.getByRole('button', { name: '导出', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'JPEG' }).click();
   await expect.poll(() => control.saves.length).toBe(1);
   expect(control.saves[0].suggestedName).toBe('权益日报.jpg');
   expect(control.saves[0].bytes.slice(0, 3)).toEqual([255, 216, 255]);

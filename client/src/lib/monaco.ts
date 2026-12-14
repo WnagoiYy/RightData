@@ -17,3 +17,4 @@ self.MonacoEnvironment = {
 loader.config({ monaco })
 
 export { monaco }
+export { default } from '@monaco-editor/react'

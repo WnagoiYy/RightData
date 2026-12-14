@@ -13,22 +13,28 @@ test('报表全部搜索控件遵守尺寸规范，范围分隔和精确数值�
   await page.goto('/#resource:daily-menu');
   const toolbar = page.locator('.rd-report-querybar');
   const more = toolbar.getByRole('button', { name: '更多筛选条件' });
-  const panel = page.getByRole('group', { name: '更多筛选条件' });
+  const panel = toolbar.getByRole('group', { name: '更多筛选条件' });
   const query = toolbar.getByRole('button', { name: '查询', exact: true });
   const results = page.locator('.rd-report-runtime .rd-config-data-surface');
   await expect(query).not.toHaveClass(/loading/);
   await expect(more).toHaveAttribute('aria-expanded', 'false');
   const before = await results.boundingBox();
   const toolbarBefore = await toolbar.boundingBox();
+  const queryBefore = await query.boundingBox();
   await more.press('Enter');
   await expect(panel).toBeVisible();
   await expect(panel).toBeFocused();
   await expect(more).toHaveAttribute('aria-expanded', 'true');
   expect(await results.boundingBox()).toEqual(before);
-  expect(await toolbar.boundingBox()).toEqual(toolbarBefore);
-  expect((await panel.boundingBox()).y).toBeGreaterThan((await more.boundingBox()).y);
+  expect(await query.boundingBox()).toEqual(queryBefore);
+  const toolbarExpanded = await toolbar.boundingBox();
+  const panelBox = await panel.boundingBox();
+  expect(toolbarExpanded).toMatchObject({ x: toolbarBefore.x, y: toolbarBefore.y, width: toolbarBefore.width });
+  expect(toolbarExpanded.height).toBeGreaterThan(toolbarBefore.height);
+  expect(panelBox.width).toBe(toolbarExpanded.width - 26);
+  expect(panelBox.y).toBeGreaterThan(queryBefore.y + queryBefore.height);
 
-  const params = page.locator('.rd-report-querybar label.rd-config-param, .rd-report-filter-panel label.rd-config-param');
+  const params = toolbar.locator('label.rd-config-param');
   await expect(params).toHaveCount(types.length);
   const expectedWidths = [180, 180, 180, 300, 180, 280, 200, 380, 180];
   for (let index = 0; index < types.length; index++) {
@@ -45,6 +51,8 @@ test('报表全部搜索控件遵守尺寸规范，范围分隔和精确数值�
   await query.click();
   await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/daily-report/execute').at(-1)?.body.filters).toEqual([{ logic: 'and', rules: [{ field: 'field3', op: 'gte', value: '9007199254740993' }, { field: 'field3', op: 'lte', value: '9007199254740999' }] }]);
   await expect(panel).toBeHidden();
+  expect(await toolbar.boundingBox()).toEqual(toolbarBefore);
+  expect(await results.boundingBox()).toEqual(before);
   await page.screenshot({ path: testInfo.outputPath('search-desktop.png') });
   await more.click();
   await page.getByRole('combobox', { name: '下拉选项', exact: true }).click();

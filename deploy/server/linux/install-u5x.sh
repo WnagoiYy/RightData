@@ -25,7 +25,7 @@ test -f "$HOME/.termux/boot/rightdata-services"
 probe_instance() {
     probe_host=$1
     shift
-    curl --noproxy '*' -fsS --max-time 4 "http://$probe_host:8003/api/probe" 2>/dev/null |
+    curl --cacert "$root/tls/issuer.crt" --noproxy '*' -fsS --max-time 4 "https://$probe_host:8003/api/probe" 2>/dev/null |
         python -c 'import json,sys
 try:
     doc=json.load(sys.stdin)
@@ -150,7 +150,7 @@ start "$backup/startup.log"
 wait_ready "$version" || { echo "The new release did not report version $version. Private startup log: $backup/startup.log" >&2; exit 1; }
 new_pid=$(live_pid)
 test "$new_pid" != "$old_pid"
-tr '\000' '\n' <"/proc/$new_pid/environ" | grep -qx 'RIGHTDATA_ADDRESS=0.0.0.0:8003'
+tr '\000' '\n' <"/proc/$new_pid/environ" | grep -qx 'RIGHTDATA_ADDRESS=127.0.0.1:18003'
 test "$(stat -c '%d:%i' "$root/data")" = "$data_dir_id"
 cmp -s "$root/launch.sh" "$backup/launch.sh"
 cmp -s "$HOME/.termux/boot/rightdata-services" "$backup/rightdata-services"

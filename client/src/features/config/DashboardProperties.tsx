@@ -10,7 +10,7 @@ import { dashboardShelves, metricNames } from './dashboard-shelves'
 const dashboardValueFormatOptions: Array<{ value: DashboardValueFormat; label: string }> = [{ value: 'raw', label: '无' }, { value: 'auto', label: '自动' }, { value: 'integer', label: '整数' }, { value: 'decimal', label: '两位小数' }, { value: 'percent', label: '百分比' }]
 export function WidgetPropertyPanel({ api, widget, onChange, onEditChart }: { onEditChart?: () => void; api: ConfigApi; widget: DashboardWidget; onChange: (patch: Partial<DashboardWidget>) => void }) {
   const fields = widget.source?.fields ?? []
-  const widths = dashboardColumnWidths(widget, fields.map((field) => field.fieldName))
+  const widths: Record<string, number> = widget.type === 'table' ? dashboardColumnWidths(widget, fields.map(field => field.fieldName)) : {}
   const widthTotal = Math.round(Object.values(widths).reduce((sum, width) => sum + width, 0) * 100) / 100
 
   const isAnalysisChart = ['bar', 'line', 'progress'].includes(widget.type)

@@ -1,6 +1,8 @@
 import { createContext, useContext, useSyncExternalStore } from 'react';
 
 export const ActivePage = createContext(true);
+// A native child WebView paints above DOM dropdowns and dialogs.
+export const AccountOverlay = createContext(false);
 
 function subscribe(listener: () => void) {
   document.addEventListener('visibilitychange', listener);

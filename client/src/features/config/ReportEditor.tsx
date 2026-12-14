@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from 'react'
 import { Checkbox, Empty, Input, InputNumber, Modal, Radio, Select, Space, Switch, Table, Tabs, Tag, Tooltip, type TableColumnsType } from 'antd'
 import { AlignCenterOutlined, AlignLeftOutlined, AlignRightOutlined } from '@ant-design/icons'
 import { defaultReportUnit, isNumericField, normalizedReportSearch, reportExample, reportSearchTypes, reportShowTypes, reportUnitOptions } from './report-format'
-import { LegacyReportEditor, type ReportEditorProps } from './LegacyReportEditor'
+import { LegacyReportEditor, LegacyReportSortEditor, type ReportEditorProps } from './LegacyReportEditor'
 import { SourcePicker, type SourceField } from './SourcePicker'
 import { ResourceFilterEditor } from './ResourceFilterEditor'
 import { formatError } from './core'
@@ -42,7 +42,7 @@ export function ReportEditor(props: ReportEditorProps) {
       } catch (cause) { if (current === sequence.current) setSourceError(formatError(cause, '读取字段失败')) }
       finally { if (current === sequence.current) setSourceLoading(false) }
     }
-    if (fields.length || value.primaryDefinitionId) Modal.confirm({ title: '切换数据来源？', content: '字段显示、查询与编辑设置将重新读取。', okText: '切换', cancelText: '取消', onOk: change })
+    if (fields.length || value.primaryDefinitionId) Modal.confirm({ title: '切换数据来源？', content: '将重新读取字段，并清空固定过滤和默认排序。', okText: '切换', cancelText: '取消', onOk: change })
     else void change()
   }
 
@@ -74,7 +74,12 @@ export function ReportEditor(props: ReportEditorProps) {
   const legacy = !value.source && !!(value.primaryDefinitionId || value.definitionIds?.length)
   const fieldOptions = fields.map(field => ({ value: field.fieldName, label: field.labelName || field.fieldName }))
   return <div className="rd-report-editor">
-    <Tabs activeKey={activeTab} onChange={setActiveTab} items={[{ key: 'basic', label: '基础信息' }, { key: 'display', label: '字段显示' }, { key: 'query', label: '查询与编辑' }]} />
+    <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
+      { key: 'basic', label: '基础信息' },
+      { key: 'display', label: '字段显示' },
+      { key: 'query', label: '查询与编辑' },
+      { key: 'sort-filter', label: '排序与过滤' },
+    ]} />
     <Failure error={sourceError} />
     <div hidden={activeTab !== 'basic'} className="rd-report-basic">
       <div><SourcePicker api={api} value={value.source} disabled={sourceLoading} onChange={changeSource} />
@@ -87,7 +92,12 @@ export function ReportEditor(props: ReportEditorProps) {
     <div hidden={activeTab !== 'query'}>
       {canDrillDown && <label className="rd-config-field rd-report-drill-target"><span>下钻报表</span><Select aria-label="下钻报表" allowClear showSearch optionFilterProp="label" value={drillDownReportId || undefined} options={resources.filter(item => item.kind === 'report' && item.body.enabled && (item.body as ReportBody).canSearch !== false && ((item.body as ReportBody).fields ?? []).some(field => field.searchType !== '无')).map(item => ({ value: item.id, label: item.name }))} onChange={id => onChange({ ...value, drillDownReportId: id, fields: fields.map(field => ({ ...field, drillDownField: '' })) })} /></label>}
       <Table className="rd-report-fields" rowKey="fieldName" size="small" dataSource={fields} columns={queryColumns} pagination={false} scroll={{ x: canDrillDown ? 1280 : 1050 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请在基础信息中选择数据表" /> }} />
-      <div className="rd-report-query-settings"><section><strong>固定过滤</strong><ResourceFilterEditor fields={fieldOptions} value={value.fixedFilters ?? []} onChange={fixedFilters => onChange({ ...value, fixedFilters })} /></section><section><label className="rd-config-field"><span>默认排序</span><Select aria-label="默认排序" mode="multiple" value={value.sortRules ?? []} options={fields.flatMap(field => [{ value: `${field.fieldName} asc`, label: `${field.labelName} ↑` }, { value: `${field.fieldName} desc`, label: `${field.labelName} ↓` }])} onChange={sortRules => onChange({ ...value, sortRules })} /></label></section></div>
+    </div>
+    <div className="rd-report-sort-filter" hidden={activeTab !== 'sort-filter'}>
+      {legacy ? <LegacyReportSortEditor value={value} onChange={onChange} /> : <>
+        <section><strong>固定过滤</strong><ResourceFilterEditor fields={fieldOptions} value={value.fixedFilters ?? []} onChange={fixedFilters => onChange({ ...value, fixedFilters })} /></section>
+        <label className="rd-config-field"><span>默认排序</span><Select aria-label="默认排序" mode="multiple" value={value.sortRules ?? []} options={fieldOptions.flatMap(field => [{ value: `${field.value} asc`, label: `${field.label} ↑` }, { value: `${field.value} desc`, label: `${field.label} ↓` }])} onChange={sortRules => onChange({ ...value, sortRules })} /></label>
+      </>}
     </div>
   </div>
 }
