@@ -176,15 +176,20 @@ func (c *FolderController) Browse(ctx context.Context, r *FolderQuery) (*FolderP
 	}
 	restriction, args := resourceRestriction(r.Kind, u, false)
 	args = append(args, filterArgs...)
+	legacyCategory := "NULL"
+	if r.Kind == "knowledge" {
+		// Only legacy documents without a folder reference use the original category.
+		legacyCategory = "CASE WHEN folder_id IS NULL THEN nullif(json_extract_string(body,'$.category'),'') END"
+	}
 	sqlText := `WITH RECURSIVE subtree(id) AS (SELECT CAST(? AS VARCHAR) UNION ALL SELECT f.id FROM resource_folders f JOIN subtree s ON f.parent_id=s.id WHERE f.kind=?),
- entries AS (SELECT id,` + name + ` AS entry_name,folder_id,owner_id,updated_at,false AS directory,` + extra + ` AS details FROM ` + table + " WHERE true" + restriction + filter
+ entries AS (SELECT id,` + name + ` AS entry_name,coalesce(folder_id,'') AS folder_id,owner_id,updated_at,false AS directory,` + extra + ` AS details,` + legacyCategory + ` AS legacy_category FROM ` + table + " WHERE true" + restriction + filter
 	args = append([]any{r.Parent, r.Kind}, args...)
 	if r.Scope == "" && filter == "" {
-		sqlText += " UNION ALL SELECT id,name,parent_id,owner_id,updated_at,true,json_object() FROM resource_folders WHERE kind=?"
+		sqlText += " UNION ALL SELECT id,name,parent_id,owner_id,updated_at,true,json_object(),NULL FROM resource_folders WHERE kind=?"
 		args = append(args, r.Kind)
 	}
 	sqlText += `) SELECT e.id,e.entry_name,e.folder_id,e.owner_id,e.updated_at,e.directory,CAST(e.details AS VARCHAR),
- coalesce(nullif(u.nickname,''),u.username,''),coalesce(p.name,'根目录'),count(*) OVER()
+ coalesce(nullif(u.nickname,''),u.username,''),coalesce(p.name,e.legacy_category,'根目录'),count(*) OVER()
  FROM entries e LEFT JOIN users u ON u.id=e.owner_id LEFT JOIN resource_folders p ON p.id=e.folder_id`
 	order := "e.directory DESC,CASE WHEN e.directory THEN lower(e.entry_name) END,e.updated_at DESC,e.id"
 	if r.Scope == "recent" {
