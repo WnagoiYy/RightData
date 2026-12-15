@@ -70,9 +70,17 @@ async fn dispatch(service: Arc<Network>, request: &Value) -> Result<Value> {
     }
 }
 
-async fn handle(service: Arc<Network>, mut stream: impl AsyncRead + AsyncWrite + Unpin) -> Result<()> {
+async fn handle(service: Arc<Network>, #[cfg(unix)] mut stream: impl AsyncRead + AsyncWrite + Unpin, #[cfg(windows)] mut stream: tokio::net::windows::named_pipe::NamedPipeServer) -> Result<()> {
     let request: Value = tokio::time::timeout(std::time::Duration::from_secs(5), read_frame(&mut stream)).await??;
     let id = request.get("id").cloned().unwrap_or(Value::Null);
+    #[cfg(windows)]
+    let result = if request["op"] == "installSignedUpdate" && request["v"] == 1 && request["id"].is_string() {
+        match crate::signed_update::handle(&mut stream, &request).await {
+            Ok(()) => return Ok(()),
+            Err(error) => Err(error),
+        }
+    } else { dispatch(service, &request).await };
+    #[cfg(not(windows))]
     let result = dispatch(service, &request).await;
     let response = match result { Ok(data) => json!({"v":1,"id":id,"ok":true,"data":data}), Err(error) => json!({"v":1,"id":id,"ok":false,"error":{"code":"network_service_error","message":error.to_string()}}) };
     write_frame(&mut stream, &response).await?;

@@ -113,6 +113,11 @@ fn service_main(_arguments: Vec<OsString>) {
     }
 }
 
+pub fn update_root() -> Result<&'static std::path::Path> {
+    ensure_scm_service_context()?;
+    DATA_DIR.get().map(PathBuf::as_path).context("未初始化服务目录")
+}
+
 fn ensure_scm_service_context() -> Result<()> {
     if !SCM_SERVICE_CONTEXT.load(Ordering::Acquire) {
         return Err(anyhow!(
@@ -127,6 +132,7 @@ fn run_service() -> Result<()> {
         .get()
         .cloned()
         .ok_or_else(|| anyhow!("Windows service data directory was not initialized"))?;
+    crate::signed_update::cleanup(&data_dir);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let status_slot: Arc<Mutex<Option<ServiceStatusHandle>>> = Arc::new(Mutex::new(None));
     let handler_status_slot = Arc::clone(&status_slot);

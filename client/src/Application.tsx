@@ -402,7 +402,7 @@ function Application() {
         if (!result.verified) throw new Error('安装包未通过验证');
         unlisten?.();
         unlisten = undefined;
-        notification.info({ key, title: `正在安装更新 ${version}`, duration: 0 });
+        showDownload(100);
         await native('client_update_install', { request, automatic: true });
         launched = true;
       } catch (cause) {

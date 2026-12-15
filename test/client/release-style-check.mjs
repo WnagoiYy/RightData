@@ -78,7 +78,8 @@ try {
   await page.getByText('正在下载更新 0.1.11', { exact: true }).waitFor();
   await page.getByRole('progressbar').waitFor();
   finishDownload();
-  await page.getByText('正在安装更新 0.1.11', { exact: true }).waitFor();
+  await page.locator('[role="progressbar"][aria-valuenow="100"]').waitFor();
+  assert.equal(await page.getByText('正在安装更新 0.1.11', { exact: true }).count(), 0);
   const updateCommands = control.requests.filter(item => item.command.startsWith('client_update_'));
   assert.deepEqual(updateCommands, [
     { command: 'client_update_check', startup: true },

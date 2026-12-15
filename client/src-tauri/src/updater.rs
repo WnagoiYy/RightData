@@ -253,6 +253,11 @@ impl UpdateManager {
         startup: bool,
     ) -> Result<UpdateCheckResult> {
         let _operation = self.operation.lock().await;
+        #[cfg(windows)]
+        if startup && std::env::var_os("RIGHTDATA_SKIP_FAILED_UPDATE").is_some() {
+            self.record("service_update_recovery", format_args!("version={current_version}"));
+            return Ok(check_result(current_version, None, self.trusted_key.is_some()));
+        }
         let timeout = if startup {
             STARTUP_UPDATE_TIMEOUT
         } else {
@@ -475,6 +480,22 @@ impl UpdateManager {
         #[cfg(not(target_os = "macos"))]
         let process_id = {
             let _ = bundle_id;
+            #[cfg(windows)]
+            if automatic {
+                let m = &verified.pending.manifest;
+                let mut pipe = crate::network_service::install_signed_update(&verified.path, &m.version, m.size, &m.signature, &m.sha256).await?;
+                self.record("service_verified", format_args!("version={version}"));
+                let mut watcher = launch_restart_watcher(version, &self.staging_dir.join("update.log")).await?;
+                let pid = watcher.id().ok_or_else(|| update_install_error("update_restart_failed", "重启程序已退出"))?;
+                if pipe.write_u8(1).await.is_err() {
+                    let _ = watcher.kill().await;
+                    return Err(update_install_error("update_commit_failed", "后台安装未能启动"));
+                }
+                pid
+            } else {
+                launch_installer(&verified.path)?
+            }
+            #[cfg(not(windows))]
             launch_installer(&verified.path, automatic)?
         };
         Ok(UpdateInstallResult {
@@ -638,7 +659,32 @@ impl UpdateManager {
 }
 
 #[cfg(windows)]
-fn launch_installer(path: &Path, automatic: bool) -> Result<u32> {
+async fn launch_restart_watcher(version: &str, log: &Path) -> Result<tokio::process::Child> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    use std::process::Stdio;
+    let failure = || update_install_error("update_restart_failed", "无法启动更新重启程序");
+    let exe = std::env::current_exe().map_err(|_| failure())?;
+    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(failure)?)
+        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+    let mut child = tokio::process::Command::new(shell)
+        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+            include_str!("../../../deploy/windows/restart-after-update.ps1")])
+        .env("RIGHTDATA_RESTART_PARENT", std::process::id().to_string())
+        .env("RIGHTDATA_RESTART_VERSION", version)
+        .env("RIGHTDATA_RESTART_EXE", exe)
+        .env("RIGHTDATA_RESTART_LOG", log)
+        .creation_flags(0x08000000)
+        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+        .spawn().map_err(|_| failure())?;
+    let mut output = BufReader::new(child.stdout.take().ok_or_else(failure)?).lines();
+    match tokio::time::timeout(Duration::from_secs(12), output.next_line()).await {
+        Ok(Ok(Some(line))) if line == "ready" => Ok(child),
+        _ => { let _ = child.kill().await; Err(failure()) }
+    }
+}
+
+#[cfg(windows)]
+fn launch_installer(path: &Path) -> Result<u32> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_CANCELLED, GetLastError};
@@ -662,10 +708,6 @@ fn launch_installer(path: &Path, automatic: bool) -> Result<u32> {
     info.fMask = SEE_MASK_NOCLOSEPROCESS;
     info.lpVerb = verb.as_ptr();
     info.lpFile = file.as_ptr();
-    let options: Vec<_> = "/P /R /UPDATE".encode_utf16().chain([0]).collect();
-    if automatic {
-        info.lpParameters = options.as_ptr();
-    }
     info.nShow = SW_SHOWNORMAL;
 
     if unsafe { ShellExecuteExW(&mut info) } == 0 {

@@ -337,8 +337,8 @@ pub async fn client_update_install(
     match &result {
         Ok(update) => {
             updater.record("install_handoff", format_args!("version={} helper_pid={}", update.version, update.process_id));
-            #[cfg(target_os = "macos")]
-            {
+            #[cfg(any(windows, target_os = "macos"))]
+            if cfg!(target_os = "macos") || automatic.unwrap_or(false) {
                 let app = app.clone();
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(300)).await;

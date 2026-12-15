@@ -10,6 +10,8 @@ mod proxy;
 mod launch_agent;
 #[cfg(windows)]
 mod windows_service;
+#[cfg(windows)]
+mod signed_update;
 
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;

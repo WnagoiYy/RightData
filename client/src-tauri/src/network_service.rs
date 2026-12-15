@@ -176,8 +176,7 @@ async fn call<T: for<'de> Deserialize<'de>>(
 }
 
 #[cfg(windows)]
-async fn exchange(request: &[u8], op: &str) -> Result<Vec<u8>> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+async fn open_pipe(op: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
     let (pipe_name, custom_pipe) = pipe_target()?;
@@ -217,13 +216,29 @@ async fn exchange(request: &[u8], op: &str) -> Result<Vec<u8>> {
             Err(_) => break,
         }
     }
-    let mut pipe = pipe.ok_or_else(service_unavailable)?;
+    pipe.ok_or_else(service_unavailable)
+}
+
+#[cfg(windows)]
+async fn exchange(request: &[u8], op: &str) -> Result<Vec<u8>> {
+    exchange_body(request, op, None).await.map(|(response, _)| response)
+}
+
+#[cfg(windows)]
+async fn exchange_body(request: &[u8], op: &str, body: Option<(&std::path::Path, u64)>) -> Result<(Vec<u8>, tokio::net::windows::named_pipe::NamedPipeClient)> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut pipe = open_pipe(op).await?;
     pipe.write_u32(request.len() as u32)
         .await
         .map_err(|_| service_unavailable())?;
     pipe.write_all(request)
         .await
         .map_err(|_| service_unavailable())?;
+    if let Some((path, size)) = body {
+        let file = tokio::fs::File::open(path).await.map_err(|_| TransportError::storage("无法读取已验证的升级包"))?;
+        let copied = tokio::io::copy(&mut file.take(size), &mut pipe).await.map_err(|_| service_unavailable())?;
+        if copied != size { return Err(TransportError::storage("升级包传输不完整")); }
+    }
     pipe.flush().await.map_err(|_| service_unavailable())?;
     let length = pipe.read_u32().await.map_err(|_| service_unavailable())? as usize;
     if length == 0 || length > MAX_FRAME_SIZE {
@@ -237,7 +252,23 @@ async fn exchange(request: &[u8], op: &str) -> Result<Vec<u8>> {
     pipe.read_exact(&mut response)
         .await
         .map_err(|_| service_unavailable())?;
-    Ok(response)
+    Ok((response, pipe))
+}
+
+#[cfg(windows)]
+pub async fn install_signed_update(path: &std::path::Path, version: &str, size: u64, signature: &str, sha256: &str) -> Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    let id = Uuid::new_v4().to_string();
+    let request = serde_json::json!({"id":id,"v":1,"op":"installSignedUpdate","version":version,"size":size,"signature":signature,"sha256":sha256}).to_string();
+    if request.len() > MAX_FRAME_SIZE || size == 0 || size > 256 * 1024 * 1024 {
+        return Err(TransportError::storage("升级包超出后台安装限制"));
+    }
+    let (bytes, pipe) = tokio::time::timeout(std::time::Duration::from_secs(100),
+        exchange_body(request.as_bytes(), "start", Some((path, size)))).await.map_err(|_| service_timeout())??;
+    let reply: PipeResponse = serde_json::from_slice(&bytes).map_err(|_| service_unavailable())?;
+    if reply.v != PROTOCOL_VERSION || reply.id != id || !reply.ok || reply.data.as_ref().and_then(|v| v["verified"].as_bool()) != Some(true) {
+        return Err(TransportError::storage("网络服务未通过安装验证，请手动检查更新"));
+    }
+    Ok(pipe)
 }
 
 #[cfg(windows)]
