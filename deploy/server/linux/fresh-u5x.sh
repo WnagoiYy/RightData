@@ -13,7 +13,8 @@ test -n "$3"
 exec 9>.deploy.lock
 flock -n 9
 echo "$1  .incoming/fresh.tar.gz" | sha256sum -c --status -
-old=$(curl --noproxy '*' -fsS http://127.0.0.1:8003/api/probe | python -c 'import json,sys;print(json.load(sys.stdin)["data"]["instanceId"])')
+# Require the operator to confirm the existing data directory before replacing it.
+old=$(stat -c '%d:%i' "$root/data")
 test "$old" = "$3"
 test ! -e .incoming/fresh
 mkdir .incoming/fresh
@@ -75,7 +76,7 @@ fi
 ./tls/start.sh
 nohup setsid proot-distro login --bind "$root:/mnt/rightdata-mobile" rightdata-debian -- /bin/sh /mnt/rightdata-mobile/launch.sh 9>&- </dev/null >rightdata.log 2>&1 &
 for n in $(seq 90); do
- if curl --noproxy '*' --cacert tls/issuer.crt --max-time 4 -fsS https://127.0.0.1:8003/api/probe 2>/dev/null | python -c 'import sys,json; d=json.load(sys.stdin)["data"]; assert d["ready"] and d["version"]==sys.argv[1] and d["instanceId"]!=sys.argv[2];print(d["version"],d["instanceId"])' "$2" "$old" 2>/dev/null; then
+ if [ "$(stat -c '%d:%i' "$root/data")" != "$old" ] && curl --noproxy '*' --cacert tls/issuer.crt --max-time 4 -fsS https://127.0.0.1:8003/api/probe 2>/dev/null | python -c 'import sys,json; d=json.load(sys.stdin)["data"]; assert d["ready"] and d["version"]==sys.argv[1] and d["service"]=="RightData" and d["apiVersion"]=="1";print(d["version"])' "$2" 2>/dev/null; then
    exit 0
  fi
  sleep 1

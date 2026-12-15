@@ -1,6 +1,10 @@
 import React from "react";
 import ReactDOM from "react-dom/client";
+import dayjs from "dayjs";
+import "dayjs/locale/zh-cn";
 import App from "./Application";
+
+dayjs.locale("zh-cn");
 
 class StartupBoundary extends React.Component<React.PropsWithChildren, { failed: boolean }> {
   state = { failed: false };

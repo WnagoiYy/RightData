@@ -98,14 +98,14 @@ test('role column select-all uses the filter and retains rows that fail to save'
 
 test('菜单权限按角色分列，支持多列保存、分组选择及失败重试', async ({ page }) => {
   const control = await setup(page);
-  control.configs.set('admin', { id: 'admin', kind: 'role', name: '实例管理员', version: 1, body: { permissions: ['*'], menuIds: [] } });
+  control.configs.set('admin', { id: 'admin', kind: 'role', name: '系统管理员', version: 1, body: { permissions: ['*'], menuIds: [] } });
   await page.goto('/#menu-permissions');
   const box = (name, role = '业务查看员') => page.getByRole('checkbox', { name: name + '：' + role, exact: true });
   const save = page.getByRole('button', { name: '保存权限' });
   await expect(page.getByRole('columnheader').filter({ hasText: '配置维护员' })).toBeVisible();
   await expect(page.getByRole('combobox', { name: '选择角色' })).toHaveCount(0);
-  await expect(box('权限管理', '实例管理员')).toBeDisabled();
-  await expect(box('接口管理', '实例管理员')).toBeChecked();
+  await expect(box('权限管理', '系统管理员')).toBeDisabled();
+  await expect(box('接口管理', '系统管理员')).toBeChecked();
   await box('资源中心').check();
   await expect(box('接口管理')).toBeChecked();
   await box('权益日常明细').check();

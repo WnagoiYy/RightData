@@ -90,7 +90,7 @@ try {
 }
 
 async function verifyWorkflow() {
-  await invoke('transport_configure', { request: { serverUrl: session.address, allowPublicRelay: false, rebindInstance: true } });
+  await invoke('transport_configure', { request: { serverUrl: session.address, allowPublicRelay: false } });
   await page.goto('http://localhost:1420/#overview');
   await page.reload();
   const home = page.getByText('最近七天访问用户数', { exact: true });

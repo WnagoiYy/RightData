@@ -7,6 +7,7 @@ import (
 )
 
 type ReportExportSpec struct {
+	ScopeHash  string         `json:"scopeHash,omitempty"`
 	ResourceID string         `json:"resourceId"`
 	Version    int64          `json:"version"`
 	Params     map[string]any `json:"params,omitempty"`
@@ -39,13 +40,27 @@ func (a *App) reportExportAccess(ctx context.Context, resourceID string) (*Share
 	return cfg, report, nil
 }
 
-func (a *App) reportExportSpec(ctx context.Context, request ReportExportSpec) (ExportJobSpec, error) {
+func (a *App) reportExportSpec(ctx context.Context, request *ReportExportSpec, submitting bool) (ExportJobSpec, error) {
 	cfg, report, err := a.reportExportAccess(ctx, request.ResourceID)
 	if err != nil {
 		return ExportJobSpec{}, err
 	}
 	if cfg.Version != request.Version {
 		return ExportJobSpec{}, Error(409, "version_conflict", "报表配置已变化，请重新发起导出")
+	}
+	if report.DataPermission != nil && report.DataPermission.Enabled {
+		start := len(report.FixedFilters)
+		if _, err = applyReportPermission(ctx, &report); err != nil {
+			return ExportJobSpec{}, err
+		}
+		hash, err := requestFingerprint(report.FixedFilters[start:])
+		if err != nil {
+			return ExportJobSpec{}, err
+		}
+		if !submitting && request.ScopeHash != hash {
+			return ExportJobSpec{}, Error(403, "report_scope_changed", "数据权限已变化，请重新导出")
+		}
+		request.ScopeHash = hash
 	}
 	source, schema, err := a.editorSchema(ctx, *report.Source)
 	if err != nil {
@@ -80,7 +95,7 @@ func (a *App) reportExportSpec(ctx context.Context, request ReportExportSpec) (E
 
 func (c *ResourceController) CreateExport(ctx context.Context, req *ResourceExportReq) (*CreateExportJobRes, error) {
 	request := ReportExportSpec{ResourceID: req.ID, Version: req.Version, Params: req.Params, Filters: req.Filters, OrderBy: req.OrderBy}
-	spec, err := c.App.reportExportSpec(ctx, request)
+	spec, err := c.App.reportExportSpec(ctx, &request, true)
 	if err != nil {
 		return nil, err
 	}

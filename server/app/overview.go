@@ -39,11 +39,12 @@ type OverviewDay struct {
 }
 
 type OverviewItem struct {
-	Kind        string    `json:"kind"`
-	Name        string    `json:"name"`
-	PublishedAt time.Time `json:"publishedAt"`
-	MenuID      string    `json:"menuId,omitempty"`
-	ScreenID    string    `json:"screenId,omitempty"`
+	ResourceCode string    `json:"resourceCode,omitempty"`
+	Kind         string    `json:"kind"`
+	Name         string    `json:"name"`
+	PublishedAt  time.Time `json:"publishedAt"`
+	MenuID       string    `json:"menuId,omitempty"`
+	ScreenID     string    `json:"screenId,omitempty"`
 }
 
 type OverviewRes struct {
@@ -55,8 +56,8 @@ type OverviewRes struct {
 
 // Snapshots never contain a user's grants or navigation targets.
 type overviewRelease struct {
-	id, kind, name string
-	at             time.Time
+	id, kind, name, code string
+	at                   time.Time
 }
 type overviewSnapshot struct {
 	at       time.Time
@@ -173,8 +174,8 @@ func (a *App) buildOverview(ctx context.Context, now time.Time) (*overviewSnapsh
 	}
 	// Saving an enabled report, dashboard or bulletin puts that revision live.
 	// Screens use their explicit publication time, never a draft save time.
-	rows, err = a.DB.QueryContext(ctx, `SELECT c.id,c.kind,c.name,c.body,coalesce(p.published_at,c.updated_at)
- FROM configs c LEFT JOIN screen_publications p ON c.id=p.screen_id
+	rows, err = a.DB.QueryContext(ctx, `SELECT c.id,c.kind,c.name,c.body,coalesce(p.published_at,c.updated_at),COALESCE(n.code,'')
+ FROM configs c LEFT JOIN resource_numbers n ON n.resource_id=c.id LEFT JOIN screen_publications p ON c.id=p.screen_id
  WHERE c.kind IN ('report','dashboard','h5','screen') AND (c.kind<>'screen' OR p.screen_id IS NOT NULL)
  ORDER BY 5 DESC,c.id`)
 	if err != nil {
@@ -184,7 +185,7 @@ func (a *App) buildOverview(ctx context.Context, now time.Time) (*overviewSnapsh
 	for rows.Next() {
 		var r overviewRelease
 		var body string
-		if err = rows.Scan(&r.id, &r.kind, &r.name, &body, &r.at); err != nil {
+		if err = rows.Scan(&r.id, &r.kind, &r.name, &body, &r.at, &r.code); err != nil {
 			return nil, err
 		}
 		var p ResourcePolicy
@@ -259,7 +260,7 @@ func (a *App) OverviewAt(ctx context.Context, now time.Time) (*OverviewRes, erro
 				continue
 			}
 		}
-		item := OverviewItem{Kind: r.kind, Name: r.name, PublishedAt: r.at.In(overviewZone)}
+		item := OverviewItem{ResourceCode: r.code, Kind: r.kind, Name: r.name, PublishedAt: r.at.In(overviewZone)}
 		if HasPermission(u, "resources.read") {
 			entries := candidates[r.id]
 			sort.Slice(entries, func(i, j int) bool { return entries[i].ID < entries[j].ID })

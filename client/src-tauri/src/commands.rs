@@ -166,18 +166,11 @@ pub async fn transport_configure(
     // This must precede the service status/configure calls below so a delayed
     // startup adoption cannot overwrite the settings being saved here.
     state.initialize_network_service().await?;
-    let previous = state.state_view().await.settings;
     let service_status = network_service::status().await;
     if let Ok(status) = &service_status {
-        let previous_instance = (!request.rebind_instance
-            && previous.server_url.trim_end_matches('/')
-                == request.server_url.trim().trim_end_matches('/'))
-        .then(|| previous.bound_instance_id.clone())
-        .flatten();
         network_service::configure(&ServiceConfig {
             server_url: request.server_url.clone(),
             discovery_url: request.discovery_url.clone(),
-            bound_instance_id: previous_instance,
             allow_public_relay: false,
             enabled: status.enabled,
         })
@@ -188,17 +181,20 @@ pub async fn transport_configure(
         return Err(error.clone());
     }
 
-    let result = state.configure(request).await?;
-    if let Ok(status) = service_status {
-        network_service::configure(&ServiceConfig {
-            server_url: result.settings.server_url.clone(),
-            discovery_url: result.settings.discovery_url.clone(),
-            bound_instance_id: result.settings.bound_instance_id.clone(),
-            allow_public_relay: result.settings.allow_public_relay,
-            enabled: status.enabled,
-        })
-        .await?;
-    }
+    let result = match state.configure(request).await {
+        Ok(result) => result,
+        Err(error) => {
+            if let Ok(status) = service_status {
+                network_service::configure(&ServiceConfig {
+                    server_url: status.server_url,
+                    discovery_url: status.discovery_url,
+                    allow_public_relay: false,
+                    enabled: status.enabled,
+                }).await?;
+            }
+            return Err(error);
+        }
+    };
     if !result.session.authenticated {
         clear_preview_windows(&app, &previews);
     }
@@ -252,7 +248,7 @@ pub async fn export_event_enqueue(
     request: ExportEventInput,
 ) -> Result<()> {
     require_main_window(&window)?;
-    let (binding, _) = state.client_event_context().await?;
+    let binding = state.client_event_context().await?;
     queue.enqueue_export(&binding, &request.job_id, request.outcome)?;
     Ok(())
 }
@@ -363,7 +359,7 @@ pub async fn deliver_client_events(app: &AppHandle) {
 async fn flush_pending_client_events(app: &AppHandle) -> Result<()> {
     let state = app.state::<AppState>();
     let queue = app.state::<ClientEventQueue>();
-    let (binding, _) = match state.client_event_context().await {
+    let binding = match state.client_event_context().await {
         Ok(context) => context,
         Err(error) if error.status == Some(401) => return Ok(()),
         Err(error) => return Err(error),
@@ -527,6 +523,16 @@ fn file_input<T: serde::de::DeserializeOwned>(
         }
     };
     Ok((input, Some(file)))
+}
+
+#[tauri::command]
+pub async fn pick_database_package(window: Webview, app: AppHandle) -> Result<Option<String>> {
+    require_main_window(&window)?;
+    let Some(file) = app.dialog().file().add_filter("RightData", &["zip"]).blocking_pick_file() else {
+        return Ok(None);
+    };
+    let path = file.into_path().map_err(|_| TransportError::validation("invalid_source", "恢复包路径无效"))?;
+    Ok(Some(path.to_string_lossy().into_owned()))
 }
 
 #[tauri::command]
@@ -1400,12 +1406,11 @@ mod integration_tests {
             .configure(ConfigureInput {
                 server_url,
                 discovery_url: None,
-                rebind_instance: false,
             })
             .await
             .unwrap();
         assert_eq!(configured.connection.mode, ConnectionMode::Direct);
-        assert!(configured.connection.instance_id.is_some());
+        assert!(configured.connection.ready);
 
         let auth = state
             .login(LoginInput {

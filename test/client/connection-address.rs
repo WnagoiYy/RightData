@@ -6,7 +6,7 @@ fn encoded_document_preserves_addresses_and_other_settings() {
     let original = json!({
         "serverUrl": "http://127.0.0.1:8003",
         "discoveryUrl": "https://示例.测试/节点",
-        "boundInstanceId": "instance-a", "enabled": false, "allowPublicRelay": true,
+        "enabled": false, "allowPublicRelay": true,
         "migrations": {"discoveryDefaultV1": true}
     });
     let bytes = encode_document(&original).unwrap();

@@ -74,7 +74,8 @@ type OnlineLinkPayload struct {
 }
 
 type OnlineLinkCreateReq struct {
-	g.Meta `path:"/api/v1/online-links" method:"post" tags:"在线链接" summary:"创建在线链接"`
+	FolderID string `json:"folderId"`
+	g.Meta   `path:"/api/v1/online-links" method:"post" tags:"在线链接" summary:"创建在线链接"`
 	OnlineLinkPayload
 }
 
@@ -140,10 +141,15 @@ func (c *OnlineLinkController) Create(ctx context.Context, req *OnlineLinkCreate
 	}
 	password := onlineLinkPassword(req.Password)
 	encodedTags, _ := json.Marshal(item.Tags)
+	c.App.folderMu.Lock()
+	defer c.App.folderMu.Unlock()
+	if _, err = folderPath(ctx, c.App.DB, "online-links", req.FolderID); err != nil {
+		return nil, err
+	}
 	if _, err = c.App.DB.ExecContext(ctx, `
-		INSERT INTO online_links(id,name,url,password,tags_json,rating,owner_id,created_at,updated_at,version)
-		VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		item.ID, item.Name, item.URL, password, string(encodedTags), item.Rating, item.OwnerID, item.CreatedAt, item.UpdatedAt, item.Version); err != nil {
+		INSERT INTO online_links(id,name,url,password,tags_json,rating,owner_id,created_at,updated_at,version,folder_id)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		item.ID, item.Name, item.URL, password, string(encodedTags), item.Rating, item.OwnerID, item.CreatedAt, item.UpdatedAt, item.Version, req.FolderID); err != nil {
 		return nil, err
 	}
 	item.PasswordConfigured = password != ""

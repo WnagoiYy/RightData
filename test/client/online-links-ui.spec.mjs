@@ -26,7 +26,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 980, height: 640 
     await expect(page.locator('.rd-screen-gallery')).toBeVisible();
     await page.evaluate(() => { location.hash = '#online-links'; });
     const workspace = page.locator('.online-links-workspace');
-    await expect(workspace.getByRole('button', { name: '新建' })).toBeVisible();
+    await expect(workspace.getByRole('button', { name: '新建链接', exact: true })).toBeVisible();
     await expect(page.locator('.app-content')).toHaveCSS('padding', '16px 20px');
     const content = await page.locator('.app-content').boundingBox();
     const toolbar = await workspace.locator('.toolbar').boundingBox();
@@ -60,7 +60,7 @@ test('在线链接可直接点击网址打开并返回列表', async ({ page }) 
   await expect(page.getByText('【腾讯文档】权益资料库')).toBeVisible();
   await expect(page.getByText('三大计划日报更新')).toHaveCount(0);
 
-  await page.getByRole('button', { name: '新建' }).click();
+  await page.getByRole('button', { name: '新建链接', exact: true }).click();
   await expect(page.getByRole('dialog', { name: '新建在线链接' })).toBeVisible();
   await page.getByRole('button', { name: '取消' }).click();
 
@@ -96,7 +96,7 @@ test('在线链接可直接点击网址打开并返回列表', async ({ page }) 
   expect((await back.boundingBox()).x).toBe((await content.boundingBox()).x + 12);
   expect((await back.boundingBox()).y).toBe(12);
   await back.click();
-  await expect(page.getByRole('button', { name: '新建' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '新建链接', exact: true })).toBeVisible();
   await expect(content).toHaveCSS('padding', '16px 20px');
   await expect.poll(() => control.requests.filter(item => item.command === 'online_link_reset').length).toBeGreaterThan(resets);
 });

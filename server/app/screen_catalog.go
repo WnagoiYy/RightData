@@ -17,8 +17,9 @@ type ScreenListReq struct {
 }
 
 type ScreenSummary struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ResourceCode string `json:"resourceCode,omitempty"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
 }
 
 type ScreenListRes struct {
@@ -43,14 +44,14 @@ func (c *ScreensController) List(ctx context.Context, _ *ScreenListReq) (*Screen
 	if _, err := RequirePage(ctx, "resources.read", "screens"); err != nil {
 		return nil, err
 	}
-	rows, err := c.App.DB.QueryContext(ctx, `SELECT id,name FROM configs WHERE kind='screen' ORDER BY name,id`)
+	rows, err := c.App.DB.QueryContext(ctx, `SELECT id,name,COALESCE(n.code,'') FROM configs LEFT JOIN resource_numbers n ON n.resource_id=id WHERE kind='screen' ORDER BY name,id`)
 	if err != nil {
 		return nil, err
 	}
 	var candidates []ScreenSummary
 	for rows.Next() {
 		var screen ScreenSummary
-		if err = rows.Scan(&screen.ID, &screen.Name); err != nil {
+		if err = rows.Scan(&screen.ID, &screen.Name, &screen.ResourceCode); err != nil {
 			rows.Close()
 			return nil, err
 		}

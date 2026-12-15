@@ -1,3 +1,4 @@
+import { native, unwrap, type NativeResponse } from '../../lib/api'
 import { WorkspaceTable } from '../../components/WorkspaceTable'
 import {
   App,
@@ -21,6 +22,7 @@ import {
   CopyOutlined,
   DatabaseOutlined,
   DownloadOutlined,
+  EditOutlined,
   EyeOutlined,
   FileProtectOutlined,
   HddOutlined,
@@ -46,7 +48,53 @@ function duckdbName(value: string): string {
 }
 
 export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeatureProps) {
-  const { message } = App.useApp()
+  const { message, modal, notification } = App.useApp()
+  const [transfer, setTransfer] = useState<'export' | 'restore' | null>(null)
+  const [pendingRestart, setPendingRestart] = useState(false)
+  const confirmTransfer = (restore: boolean) => {
+    if (transfer) return
+    modal.confirm({
+      centered: true,
+      title: restore ? '上传并恢复全部数据库？' : '导出全部数据库？',
+      content: restore
+        ? '仅选择可信的 RightData 恢复包。下次重启服务端时将替换全部账号、配置、数据库和关联文件。上传后产生的更改不会保留，所有用户需重新登录。'
+        : '恢复包包含系统库、日志库、业务库、关联文件和明文数据库密码。请妥善保管。',
+      okText: restore ? '选择恢复包' : '导出',
+      cancelText: '取消',
+      okButtonProps: { danger: restore },
+      onOk: () => { void runTransfer(restore) },
+    })
+  }
+
+  const runTransfer = async (restore: boolean) => {
+    const key = 'database-package'
+    const options = { key, placement: 'bottomRight' as const }
+    const base = '/api/v1/data-files/package/'
+    setTransfer(restore ? 'restore' : 'export')
+    try {
+      const filePath = restore ? await native<string | null>('pick_database_package') : null
+      if (restore && !filePath) {
+        notification.info({ ...options, message: '已取消上传' })
+        return
+      }
+      notification.info({ ...options, duration: 0, message: restore ? '正在上传并校验恢复包' : '正在导出数据库' })
+      if (restore) {
+        unwrap(await native<NativeResponse>('api_upload', { request: { path: base + 'restore', filePath, timeoutMs: 3600000 } }))
+        setPendingRestart(true)
+        notification.success({ ...options, message: '校验通过，请重启服务端完成恢复', duration: 10 })
+      } else {
+        const { saved } = await native<{ saved: boolean }>('api_download', { request: {
+          path: base + 'download', suggestedName: 'RightData-' + new Date().toISOString().slice(0, 10) + '.zip', timeoutMs: 3600000,
+        } })
+        if (saved) notification.success({ ...options, message: '恢复包已保存' })
+        else notification.info({ ...options, message: '已取消保存' })
+      }
+    } catch (error) {
+      notification.error({ ...options, message: errorMessage(error) })
+    } finally {
+      setTransfer(null)
+    }
+  }
   const [files, setFiles] = useState<DataFile[]>([])
   const [loading, setLoading] = useState(false)
   const [filter, setFilter] = useState<FileFilter>('all')
@@ -59,8 +107,15 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
   const [revealedPassword, setRevealedPassword] = useState('')
   const [passwordFile, setPasswordFile] = useState<DataFile | null>(null)
   const [passwordLoading, setPasswordLoading] = useState(false)
-  const [createForm] = Form.useForm<{ name: string; password: string }>()
-  const [uploadForm] = Form.useForm<{ name: string; password: string }>()
+  const [details,setDetails]=useState<DataFile>()
+  const [savingDetails,setSavingDetails]=useState(false)
+  const [detailsForm]=Form.useForm()
+  const metadataFields=<>
+    <Form.Item name="databaseName" label="数据库名称"><Input maxLength={100} /></Form.Item>
+    <Form.Item name="remark" label="备注信息"><Input.TextArea maxLength={500} autoSize={{minRows:2,maxRows:4}} /></Form.Item>
+  </>
+  const [createForm] = Form.useForm<{ name: string; password: string; databaseName?:string; remark?:string }>()
+  const [uploadForm] = Form.useForm<{ name: string; password: string; databaseName?:string; remark?:string }>()
 
   const canManage = hasPermission(permissions, 'datasets.manage')
   const canRevealPassword = hasPermission(permissions, 'datasets.password')
@@ -114,7 +169,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
     try {
       await api.request('/api/v1/data-files', {
         method: 'POST',
-        body: { name: duckdbName(values.name), password: values.password || '' },
+        body: { name: duckdbName(values.name), databaseName:values.databaseName||'',remark:values.remark||'', password: values.password || '' },
       })
       message.success('数据库已创建')
       setCreateOpen(false)
@@ -136,7 +191,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
     setUploading(true)
     try {
       await api.upload('/api/v1/data-files/upload', uploadFile, {
-        fields: { name: duckdbName(values.name), password: values.password },
+        fields: { name: duckdbName(values.name), databaseName:values.databaseName||'',remark:values.remark||'', password: values.password },
       })
       message.success('数据库文件已上传')
       setUploadOpen(false)
@@ -214,7 +269,9 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
         <span><b>{name}</b><small>{file.id}</small></span>
       </div>,
     },
-    { title: '类型', dataIndex: 'kind', width: 96, render: (kind) => kind === 'backup' ? <Tag color="gold">备份</Tag> : <Tag color="blue">业务库</Tag> },
+    {title:'数据库名称',dataIndex:'databaseName',width:160,ellipsis:true,render:v=>v||'—'},
+    {title:'备注信息',dataIndex:'remark',width:200,ellipsis:true,render:v=>v||'—'},
+    { title: '类型', dataIndex: 'kind', width: 96, render: (kind) => kind === 'backup' ? <Tag color="gold">备份</Tag> : kind === 'system' ? <Tag>系统库</Tag> : <Tag color="blue">业务库</Tag> },
     { title: '大小', dataIndex: 'size', width: 100, align: 'right', render: formatBytes },
     { title: '连接', dataIndex: 'connections', width: 180, render: (connections: DataFile['connections']) => connections.length ? <Space size={[3, 3]} wrap>{connections.map((connection) => <Tag key={connection.id}>{connection.name}</Tag>)}</Space> : <span className="rd-muted">未注册连接</span> },
     { title: '创建时间', dataIndex: 'createdAt', width: 172, render: (value: string) => new Date(value).toLocaleString('zh-CN', { hour12: false }) },
@@ -222,8 +279,9 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
       title: '操作',
       key: 'actions',
       fixed: 'right',
-      width: 244,
+      width: 150,
       render: (_value, file) => <Space size={1}>
+        <Button type="text" size="small" icon={<EditOutlined/>} onClick={()=>{setDetails(file);detailsForm.setFieldsValue({databaseName:file.databaseName,remark:file.remark})}}>编辑</Button>
         {file.kind === 'business' && <Tooltip title="创建一致性备份"><Button type="text" size="small" icon={<SafetyCertificateOutlined />} disabled={Boolean(backupJob && !terminalStates.has(backupJob.state))} onClick={() => void createBackup(file)}>备份</Button></Tooltip>}
         {canRevealPassword && <Tooltip title="查看数据库密码"><Button type="text" size="small" icon={<EyeOutlined />} onClick={() => void revealPassword(file)}>密码</Button></Tooltip>}
         {canDownload && <Tooltip title="保存数据库文件"><Button type="text" size="small" icon={<DownloadOutlined />} onClick={() => void downloadDatabase(file)}>下载</Button></Tooltip>}
@@ -251,7 +309,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
           onChange={setFilter}
         />
       </div>
-      <Space size={6}>
+      <Space size={6} wrap>
         {canReadJobs && <JobRecoveryControls
       kind="backup"
       kindLabel="备份"
@@ -261,6 +319,10 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
       onRecover={(id, label) => { void refreshBackupJob(id, label) }}
     />}
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadFiles()}>刷新</Button>
+        {permissions?.includes('*') && <>
+          <Button icon={<DownloadOutlined />} loading={transfer === 'export'} disabled={!!transfer} onClick={() => confirmTransfer(false)}>一键导出</Button>
+          <Button icon={<CloudUploadOutlined />} loading={transfer === 'restore'} disabled={!!transfer || pendingRestart} onClick={() => confirmTransfer(true)}>一键上传</Button>
+        </>}
         <Button icon={<CloudUploadOutlined />} onClick={() => setUploadOpen(true)}>上传数据库</Button>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>新建数据库</Button>
       </Space>
@@ -285,14 +347,25 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
         columns={columns}
         dataSource={visibleFiles}
         pagination={{ pageSize: 20, showSizeChanger: true, showTotal: (total) => `共 ${total} 个文件` }}
-        scroll={{ x: 1040 }}
+        scroll={{ x: 1320 }}
         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据库文件" /> }}
       />
     </div>
 
+    <Modal centered title="编辑数据库信息" open={!!details} confirmLoading={savingDetails} onCancel={()=>setDetails(undefined)} onOk={async()=>{
+      if(!details||savingDetails)return
+      setSavingDetails(true)
+      try{
+        await api.request('/api/v1/data-files/'+encodePath(details.id)+'/details',{method:'PATCH',body:detailsForm.getFieldsValue()})
+        setDetails(undefined);message.success('数据库信息已保存');await loadFiles()
+      }catch(e){message.error(errorMessage(e))}finally{setSavingDetails(false)}
+    }}>
+      <Form form={detailsForm} labelCol={{flex:'104px'}} wrapperCol={{flex:1}}>{metadataFields}</Form>
+    </Modal>
     <Modal open={createOpen} title="新建数据库" okText="创建" cancelText="取消" confirmLoading={createSaving} onCancel={() => setCreateOpen(false)} onOk={() => void createDatabase()}>
       <Form form={createForm} layout="horizontal" labelCol={{ flex: '104px' }} wrapperCol={{ flex: 1 }} initialValues={{ password: '' }}>
         <Form.Item name="name" label="文件名称" rules={[{ required: true, message: '请输入文件名称' }]} extra="未填写扩展名时自动添加 .duckdb"><Input prefix={<HddOutlined />} placeholder="例如 sales.duckdb" /></Form.Item>
+        {metadataFields}
         <Form.Item name="password" label="数据库密码"><Input.Password placeholder="留空时由服务端生成" /></Form.Item>
       </Form>
     </Modal>
@@ -310,6 +383,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
           </Upload.Dragger>
         </Form.Item>
         <Form.Item name="name" label="保存名称" rules={[{ required: true }]}><Input /></Form.Item>
+        {metadataFields}
         <Form.Item name="password" label="数据库密码" rules={[{ required: true, message: '上传已有数据库必须提供密码' }]}><Input.Password /></Form.Item>
       </Form>
     </Modal>

@@ -13,7 +13,6 @@ const MAX_FRAME_SIZE: usize = 64 * 1024;
 pub struct ServiceConfig {
     pub server_url: String,
     pub discovery_url: Option<String>,
-    pub bound_instance_id: Option<String>,
     pub allow_public_relay: bool,
     pub enabled: bool,
 }
@@ -28,7 +27,6 @@ pub struct ServiceStatus {
     pub device_id: String,
     pub server_url: String,
     pub discovery_url: Option<String>,
-    pub bound_instance_id: Option<String>,
     pub allow_public_relay: bool,
     pub proxy_url: Option<String>,
     pub proxy_token: Option<String>,
@@ -124,6 +122,10 @@ async fn call<T: for<'de> Deserialize<'de>>(
     limit: Option<usize>,
     offset: Option<usize>,
 ) -> Result<T> {
+    #[cfg(debug_assertions)]
+    if crate::local_development() {
+        return Err(service_unavailable());
+    }
     let id = Uuid::new_v4().to_string();
     let request = PipeRequest {
         v: PROTOCOL_VERSION,
@@ -529,7 +531,6 @@ mod tests {
         let config = ServiceConfig {
             server_url: "https://rightdata.internal".into(),
             discovery_url: Some("https://discovery.example".into()),
-            bound_instance_id: Some("instance-1".into()),
             allow_public_relay: false,
             enabled: true,
         };
@@ -546,7 +547,6 @@ mod tests {
         let value = serde_json::to_value(request).unwrap();
         assert_eq!(value["v"], 1);
         assert_eq!(value["op"], "configure");
-        assert_eq!(value["config"]["boundInstanceId"], "instance-1");
         assert_eq!(value["config"]["enabled"], true);
         assert!(value.get("proxyToken").is_none());
     }

@@ -132,7 +132,7 @@ export function MenuPermissionsWorkspace({ api, onChanged, systemMenus }: { api:
         title: <span className="role-column-heading">
           <span>{role.name}</span>
           {role.body.enabled === false && <Tag>停用</Tag>}
-          {unrestricted && <Tooltip title="实例管理员拥有全部菜单权限"><LockOutlined aria-label="实例管理员拥有全部菜单权限" /></Tooltip>}
+          {unrestricted && <Tooltip title="系统管理员拥有全部菜单权限"><LockOutlined aria-label="系统管理员拥有全部菜单权限" /></Tooltip>}
           {checkbox('全选', visibleIds)}
         </span>,
         render: (_: unknown, row: MenuRow) => {

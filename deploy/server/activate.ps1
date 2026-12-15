@@ -6,8 +6,6 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw 'Invalid version' }
 $candidate = "$root/releases/$Version"
 if (-not (Test-Path -LiteralPath "$candidate/rightdata.exe")) { throw 'Missing executable' }
 $previous = if (Test-Path "$root/current.json") { Get-Content "$root/current.json" -Raw } else { $null }
-$expected = $null
-try { $expected = (Invoke-RestMethod -TimeoutSec 5 http://127.0.0.1:8003/api/probe).data.instanceId } catch {}
 function Stop-Backend {
     Stop-ScheduledTask -TaskName 'RightData-Server' -ErrorAction SilentlyContinue
     $prefix = [IO.Path]::GetFullPath("$root/releases/")
@@ -21,7 +19,7 @@ function Wait-Backend {
         Start-Sleep -Seconds 2
         try {
             $probe = (Invoke-RestMethod -TimeoutSec 3 http://127.0.0.1:8003/api/probe).data
-            if ($probe.service -eq 'rightdata' -and $probe.ready -and (!$expected -or $probe.instanceId -eq $expected)) { return $probe }
+            if ($probe.service -eq 'rightdata' -and $probe.ready -and ($probe.apiVersion -eq '1')) { return $probe }
         } catch {}
     }
     throw 'Backend health check failed'
@@ -38,7 +36,7 @@ try {
     [IO.File]::WriteAllText("$root/current.json", (@{version=$Version} | ConvertTo-Json))
     Start-ScheduledTask -TaskName 'RightData-Server'
     $probe = Wait-Backend
-    @{version=$Version; instanceId=$probe.instanceId; ready=$true; checkedAt=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json -Compress
+    @{version=$Version; ready=$true; checkedAt=[DateTime]::UtcNow.ToString('o')} | ConvertTo-Json -Compress
 } catch {
     Stop-Backend
     if ($previous) {

@@ -18,7 +18,7 @@ func TestLogNamesResolveExistingReferencesWithoutManagementPermissions(t *testin
 	}
 	now := time.Now().UTC()
 	for _, statement := range []string{
-		`INSERT INTO data_files VALUES ('seed','physical.duckdb','business','','not-opened','private-password','owner',CURRENT_TIMESTAMP)`,
+		`INSERT INTO data_files(id,name,kind,source_id,path,password,owner_id,created_at) VALUES ('seed','physical.duckdb','business','','not-opened','private-password','owner',CURRENT_TIMESTAMP)`,
 		`INSERT INTO connections VALUES ('connection-name','权益业务库','seed','owner',CURRENT_TIMESTAMP)`,
 	} {
 		if _, err := a.DB.ExecContext(ctx, statement); err != nil {
@@ -40,7 +40,7 @@ func TestLogNamesResolveExistingReferencesWithoutManagementPermissions(t *testin
 	actor := &app.User{ID: actorID, Permissions: []string{"*"}}
 	a.QueryAudit(userContext(t, actor), "seed", "权益明细", "structured", "SELECT 1", "success", 0)
 	_, err := a.AcceptClientEvent(ctx, actor, app.ClientEventInput{
-		EventID: "018f47d2-bb75-7b64-8f12-7bb36b975ba2", InstanceID: a.InstanceID,
+		EventID: "018f47d2-bb75-7b64-8f12-7bb36b975ba2",
 		OccurredAt: now.Format(time.RFC3339Nano), Category: "client_export", Action: "file_generation", TargetID: "export-named-job", Outcome: "success",
 	})
 	if err != nil {

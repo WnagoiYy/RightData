@@ -1,3 +1,5 @@
+import { TaskLocation } from './TaskLocation';
+import { StringPicker } from '../../components/StringPicker';
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { App, AutoComplete, Button, Drawer, Dropdown, Input, InputNumber, Modal, Select, Space, Spin, Switch, Table, Tag, Tooltip } from 'antd';
 import {
@@ -840,14 +842,14 @@ export default function CollectorWorkspace({ permissions, api }: { permissions: 
           <div className="workflow-editor-title">
             <Button type="text" icon={<ArrowLeftOutlined />} onClick={closeEditor}>返回流程列表</Button>
             <span className="workflow-editor-divider" />
-            <Input className="workflow-name-input" bordered={false} value={meta.name} onChange={event => updateMeta({ name: event.target.value })} aria-label="流程名称" />
+            <Input className="workflow-name-input" variant="borderless" value={meta.name} onChange={event => updateMeta({ name: event.target.value })} aria-label="流程名称" />
             <Tag color="blue">本机</Tag>
 
           </div>
           <div className="workflow-editor-actions">
             <span className="workflow-enabled-control"><span>启用</span><Switch size="small" checked={meta.enabled} onChange={enabled => updateMeta({ enabled })} /></span>
             <Button aria-label="流程设置" icon={<SettingOutlined />} onClick={() => { setSelectedNodeId(undefined); setPanelRequest(value => value + 1); }}>流程设置</Button>
-            <Input type="date" aria-label="测试账期" value={testDate} onChange={event => { resetResults(); setTestDate(event.target.value); }} style={{ width: 150 }} />
+            <StringPicker type="date" aria-label="测试账期" value={testDate} onChange={date => { resetResults(); setTestDate(date); }} style={{ width: 150 }} />
             <Button aria-label="测试" loading={testing} icon={<PlayCircleOutlined />} onClick={() => void previewFlow()}>{testing ? '测试中' : '测试'}</Button>
             <Button type="primary" aria-label="保存流程" icon={<SaveOutlined />} loading={saving} disabled={!canWrite || testing} onClick={() => void save()}>保存流程</Button>
           </div>
@@ -903,9 +905,9 @@ export default function CollectorWorkspace({ permissions, api }: { permissions: 
   return (
     <div className="workspace-stack collector-list-workspace">
       <div className="toolbar">
-        <Select aria-label="流程位置" value={scope} onChange={setScope} options={[{ value: 'local', label: '本机' }, { value: 'cloud', label: '云端' }]} style={{ width: 100 }} />
+        <TaskLocation label="流程位置" value={scope} onChange={setScope} />
         <Button disabled={!canWrite} onClick={() => setPasteOpen(true)}>粘贴创建</Button>
-        <Input type="date" aria-label="运行账期" value={testDate} onChange={event => setTestDate(event.target.value)} style={{ width: 150 }} />
+        <StringPicker type="date" aria-label="运行账期" value={testDate} onChange={setTestDate} style={{ width: 150 }} />
         <Button type="primary" aria-label="新建流程" icon={<PlusOutlined />} disabled={!canWrite} onClick={() => open()}>新建流程</Button>
         <Button icon={<SettingOutlined />} onClick={() => setRuntimeOpen(true)}>Python 环境</Button>
         <div className="toolbar-spacer" />
@@ -936,18 +938,18 @@ export default function CollectorWorkspace({ permissions, api }: { permissions: 
             title: '操作', align: 'center', fixed: 'right', width: scope === 'cloud' ? 72 : 148,
             render: (_, job: CollectorJob) => scope === 'cloud' ? (
               <Tooltip title="下载到本机" trigger={['hover', 'focus']}>
-                <Button type="text" aria-label="下载到本机" icon={<CloudDownloadOutlined />} loading={transferBusy} disabled={!canWrite} onClick={() => void transfer('download', job.id)} />
+                <Button type="link" aria-label="下载到本机" icon={<CloudDownloadOutlined />} loading={transferBusy} disabled={!canWrite} onClick={() => void transfer('download', job.id)} />
               </Tooltip>
             ) : (
               <div className="workflow-row-actions">
                 <Tooltip title="编辑" trigger={['hover', 'focus']}>
-                  <Button type="text" aria-label="编辑" icon={<EditOutlined />} onClick={() => open(job)} />
+                  <Button type="link" aria-label="编辑" icon={<EditOutlined />} onClick={() => open(job)} />
                 </Tooltip>
                 <Tooltip title="运行" trigger={['hover', 'focus']}>
-                  <Button type="text" aria-label="运行" icon={<PlayCircleOutlined />} loading={runningId === job.id} disabled={!canWrite || !!runningId || Boolean(job.configurationError)} onClick={() => void run(job.id)} />
+                  <Button type="link" aria-label="运行" icon={<PlayCircleOutlined />} loading={runningId === job.id} disabled={!canWrite || !!runningId || Boolean(job.configurationError)} onClick={() => void run(job.id)} />
                 </Tooltip>
                 <Tooltip title="日志" trigger={['hover', 'focus']}>
-                  <Button type="text" aria-label="日志" icon={<FileTextOutlined />} onClick={() => void showLogs(job.id)} />
+                  <Button type="link" aria-label="日志" icon={<FileTextOutlined />} onClick={() => void showLogs(job.id)} />
                 </Tooltip>
                 <Dropdown trigger={['click']} placement="bottomRight" autoFocus menu={{
                   items: [
@@ -955,7 +957,7 @@ export default function CollectorWorkspace({ permissions, api }: { permissions: 
                     { key: 'sync', label: '同步云端', icon: <CloudUploadOutlined />, disabled: !canWrite || transferBusy, onClick: () => void transfer('sync', job.id) },
                   ],
                 }}>
-                  <Button type="text" aria-label="更多操作" title="更多操作" aria-haspopup="menu" icon={<EllipsisOutlined />} />
+                  <Button type="link" aria-label="更多操作" title="更多操作" aria-haspopup="menu" icon={<EllipsisOutlined />} />
                 </Dropdown>
               </div>
             ),
@@ -1028,7 +1030,7 @@ function FlowSettingsPanel({ meta, onChange }: { meta: FlowMeta; onChange: (patc
       <label className="workflow-field"><span>默认账期</span><Select value={meta.dateOffsetDays ?? -1} options={[{ value: -1, label: '昨天' }, { value: 0, label: '今天' }, { value: -2, label: '前天' }]} onChange={dateOffsetDays => onChange({ dateOffsetDays })} /></label>
       {meta.scheduleEnabled && <>
         <label className="workflow-field"><span>调度方式</span><Select value={meta.scheduleMode} options={[{ value: 'daily-until-success', label: '每天重试至成功' }, { value: 'cron', label: 'Cron' }]} onChange={scheduleMode => onChange({ scheduleMode, scheduleExpression: meta.scheduleExpression || '0 9 * * *' })} /></label>
-        {meta.scheduleMode === 'daily-until-success' ? <><div className="workflow-field-grid"><label className="workflow-field"><span>开始时间</span><Input type="time" value={meta.startAt} onChange={event => onChange({ startAt: event.target.value })} /></label><label className="workflow-field"><span>结束时间</span><Input type="time" value={meta.endAt} onChange={event => onChange({ endAt: event.target.value })} /></label></div><label className="workflow-field"><span>重试间隔（分钟）</span><InputNumber min={1} max={1440} value={meta.intervalMinutes} onChange={value => onChange({ intervalMinutes: value || 60 })} /></label></> : <CronEditor value={meta.scheduleExpression || '0 9 * * *'} onChange={scheduleExpression => onChange({ scheduleExpression })} />}
+        {meta.scheduleMode === 'daily-until-success' ? <><div className="workflow-field-grid"><label className="workflow-field"><span>开始时间</span><StringPicker type="time" value={meta.startAt} onChange={startAt => onChange({ startAt })} /></label><label className="workflow-field"><span>结束时间</span><StringPicker type="time" value={meta.endAt} onChange={endAt => onChange({ endAt })} /></label></div><label className="workflow-field"><span>重试间隔（分钟）</span><InputNumber min={1} max={1440} value={meta.intervalMinutes} onChange={value => onChange({ intervalMinutes: value || 60 })} /></label></> : <CronEditor value={meta.scheduleExpression || '0 9 * * *'} onChange={scheduleExpression => onChange({ scheduleExpression })} />}
       </>}
     </div>
   );

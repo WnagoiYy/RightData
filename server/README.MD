@@ -2,11 +2,11 @@
 
 基于 GoFrame 2.10.0 和 DuckDB 2.0.0 新开发的 HTTP 数据服务。依赖固定在 `go.mod` / `go.sum`；Go 最低版本为 1.24，本机验证使用 Go 1.26.2。
 
-业务界面、Excel 解析和生成由客户端负责。服务端不依赖 Tauri 或 iroh，不信任中转进程声明的用户身份；客户端经直连或中转访问同一实例时使用相同业务会话。
+业务界面、Excel 解析和生成由客户端负责。服务端不依赖 Tauri 或 iroh，不信任中转进程声明的用户身份；客户端经直连或中转访问同一服务地址时使用相同业务会话。
 
 ## 启动
 
-在 `server/` 目录运行 `go run .`。默认地址为 `http://127.0.0.1:8003`。匿名 `GET /api/probe` 只返回服务标识、稳定实例 ID、API 主版本和就绪状态。
+在 `server/` 目录运行 `go run .`。默认地址为 `http://127.0.0.1:8003`。匿名 `GET /api/probe` 只返回服务标识、API 主版本和就绪状态。
 
 首次启动自动创建系统库 `data/system.duckdb`、日志库 `data/log.duckdb`、启动凭据、管理员与测试用户。两个数据库各用独立随机密码，保存在受保护的 `startup.credential` 中。旧实例升级时会迁移审计、查询日志及客户端事件，并在校验后移除系统库中的旧日志表。完整实例备份应包含整个数据目录。连接管理中的“系统数据”备份仅包含系统库。
 
@@ -97,9 +97,9 @@ Access Token 有效期 15 分钟；默认记住登录的恢复凭据为 30 天�
 
 ## 权限与事务
 
-全局能力包括 `data.read`、`data.write`、`data.export`、`schema.manage`、`sql.execute`、`datasets.manage`、`datasets.password`、`datasets.download`、`files.read`、`files.write`、`jobs.read`、`jobs.cancel`、`config.read`、`config.write`、`resources.read`、`docs.read`、`logs.read`、`users.manage`、`system.manage`。`*` 是实例管理员。
+全局能力包括 `data.read`、`data.write`、`data.export`、`schema.manage`、`sql.execute`、`datasets.manage`、`datasets.password`、`datasets.download`、`files.read`、`files.write`、`jobs.read`、`jobs.cancel`、`config.read`、`config.write`、`resources.read`、`docs.read`、`logs.read`、`users.manage`、`system.manage`。`*` 是系统管理员。
 
-业务数据不再要求个人数据集、表、行或列授权。读取由当前可见页面或有效资源菜单提供的 `data.read` 能力控制；写入、导出和结构变更分别要求角色能力 `data.write`、`data.export` 和 `schema.manage`，实例管理员的 `*` 仍可覆盖这些能力。接口请求中的筛选、资源绑定和查询定义条件仍作为业务条件执行。既有 `grants` 记录只为旧实例兼容保留存储，不参与查询、写入、导出或结构授权，也不再作为公开授权配置方式。普通文件及数据库文件管理仍校验归属，系统库及其备份需系统管理权限；数据读取能力不会授予完整库文件或密码。
+业务数据不再要求个人数据集、表、行或列授权。读取由当前可见页面或有效资源菜单提供的 `data.read` 能力控制；写入、导出和结构变更分别要求角色能力 `data.write`、`data.export` 和 `schema.manage`，系统管理员的 `*` 仍可覆盖这些能力。接口请求中的筛选、资源绑定和查询定义条件仍作为业务条件执行。既有 `grants` 记录只为旧实例兼容保留存储，不参与查询、写入、导出或结构授权，也不再作为公开授权配置方式。普通文件及数据库文件管理仍校验归属，系统库及其备份需系统管理权限；数据读取能力不会授予完整库文件或密码。
 
 记录写入、结构变更、共享配置保存及后台任务通过 HTTP 请求头 `Idempotency-Key` 传入幂等标识。业务写入与提交凭据同事务提交；同键同请求返回原结果，异体冲突返回 409。配置保存还需 `version`，初次为 0，后续携带读取版本。
 
@@ -107,7 +107,7 @@ Access Token 有效期 15 分钟；默认记住登录的恢复凭据为 30 天�
 
 独立授权入口：`PUT /api/v1/users/{id}/roles` 只更新角色关系，接收 `roleIds` 与 `expectedRoleIds`，并发变更返回 409，不修改账号状态或附加权限。`GET /api/v1/permission-menus` 返回内置页面和动态业务菜单目录；`PUT /api/v1/roles/{id}/menus` 接收 `menuIds` 与角色 `version`，保存菜单授权并保留角色其他字段。客户端分别提供“用户角色”和“菜单权限”页面，服务端同步检查相应页面权限。
 
-角色 `menuIds` 使用 `page:<页面标识>` 和 `menu:<配置 ID>`；空数组表示不授予菜单，省略字段的旧角色延续按功能权限开放菜单的行为。已有用户附加权限独立保留；实例管理员始终拥有全部入口。新角色默认菜单为空，多个启用角色的菜单取并集；勾选业务父菜单允许其有效子菜单，但仍受菜单启用状态、原有角色限制、资源权限和所需能力约束。授权每次请求重新计算，撤销无需重新登录。
+角色 `menuIds` 使用 `page:<页面标识>` 和 `menu:<配置 ID>`；空数组表示不授予菜单，省略字段的旧角色延续按功能权限开放菜单的行为。已有用户附加权限独立保留；系统管理员始终拥有全部入口。新角色默认菜单为空，多个启用角色的菜单取并集；勾选业务父菜单允许其有效子菜单，但仍受菜单启用状态、原有角色限制、资源权限和所需能力约束。授权每次请求重新计算，撤销无需重新登录。
 
 菜单可通过 `roleIds` 限制允许访问的角色，并继续校验菜单权限及上级菜单。菜单列表、资源直达和资源取数都由服务端验证访问条件；隐藏客户端入口不能代替授权检查。查询定义运行时仍校验调用者的读取能力并执行定义内业务条件，定义保存不会授予 SQL 工作台权限。
 
@@ -166,7 +166,6 @@ ZIP 最多 50 MiB（实例上传限制更低时取较低值），最多 2048 个
 ```json
 {
   "eventId": "018f47d2-bb75-7b64-8f12-7bb36b975b62",
-  "instanceId": "GET /api/probe 返回的 instanceId",
   "occurredAt": "2026-10-23T02:30:00.123+08:00",
   "category": "client_export",
   "action": "file_generation",
@@ -175,7 +174,7 @@ ZIP 最多 50 MiB（实例上传限制更低时取较低值），最多 2048 个
 }
 ```
 
-`eventId` 是客户端持久化的稳定 UUID；重试必须原样使用同一请求内容。`instanceId` 必须等于创建该任务的当前服务实例，`occurredAt` 使用 RFC 3339；服务端按同一时刻的 UTC RFC3339Nano 规范形式保存，并保留纳秒精度。`targetId` 必须是当前登录用户所有且 `kind=export` 的任务。补报只要求已登录及任务归属，不再次要求 `data.export` 或 `jobs.read`，因此任务完成后撤回业务权限不会阻断待发事件。`client_export` 只接受 `file_generation`；`relay` 只接受 `connect`、`disconnect`，且不要求导出任务。结果限 `success`、`failed`、`canceled`。
+`eventId` 是客户端持久化的稳定 UUID；重试必须原样使用同一请求内容。`occurredAt` 使用 RFC 3339；服务端按同一时刻的 UTC RFC3339Nano 规范形式保存，并保留纳秒精度。`targetId` 必须是当前登录用户所有且 `kind=export` 的任务。补报只要求已登录及任务归属，不再次要求 `data.export` 或 `jobs.read`，因此任务完成后撤回业务权限不会阻断待发事件。`client_export` 只接受 `file_generation`；`relay` 只接受 `connect`、`disconnect`，且不要求导出任务。结果限 `success`、`failed`、`canceled`。
 
 成功响应的 `data` 为 `{"eventId":"...","receivedAt":"...","applied":true}`。`receivedAt` 以 UTC 微秒精度持久化。同一用户以同一 `eventId` 重试同一内容时返回最初的完整确认，`receivedAt` 与 `applied` 都不改变，也不重复写审计；同一标识用于不同内容返回 HTTP 409。服务分别保存事件发生时间和接收时间。每个导出任务的 `file_generation` 最新报告先按 `occurredAt` 排序，同一发生时间由字典序较大的规范化 `eventId` 胜出；较旧事件仍获确认，但 `applied=false`，不会覆盖最新报告。
 

@@ -87,7 +87,7 @@ with tempfile.TemporaryDirectory(prefix="linux-package-", dir="test/runtime") as
             stop()
             token = ""
             second = start(log)
-            assert second["instanceId"] == first["instanceId"]
+            assert second["ready"] and second["apiVersion"] == first["apiVersion"]
             login()
             result = api(f"/api/v1/datasets/{database}/tables/smoke/query", "POST", {"fields": ["id"], "limit": 10, "offset": 0})
             assert result["total"] == 1 and result["rows"][0]["id"] == "9007199254740993"

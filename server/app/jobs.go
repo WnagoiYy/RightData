@@ -407,7 +407,7 @@ func (a *App) runJob(ctx context.Context, job Job) (jobArtifact, error) {
 			return jobArtifact{}, Error(500, "invalid_job_payload", "导出任务参数损坏")
 		}
 		if payload.ReportExport != nil {
-			spec, err := a.reportExportSpec(ctx, *payload.ReportExport)
+			spec, err := a.reportExportSpec(ctx, payload.ReportExport, false)
 			if err != nil {
 				return jobArtifact{}, err
 			}
@@ -1129,6 +1129,8 @@ func (a *App) StartCleanup() {
 }
 
 func (a *App) cleanupExpired(ctx context.Context) {
+	a.snapshotMu.RLock()
+	defer a.snapshotMu.RUnlock()
 	now := time.Now().UTC()
 	rows, err := a.DB.QueryContext(ctx, `SELECT id,result FROM jobs WHERE expires_at<? AND result IS NOT NULL`, now)
 	if err == nil {

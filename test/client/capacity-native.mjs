@@ -23,8 +23,8 @@ const readers = (await readdir(join(root, 'test/build/latency-web/assets'))).fil
 assert.equal(readers.length, 1);
 const runtime = await realpath(join(root, 'test/runtime'));
 const work = await mkdtemp(join(runtime, 'file-ipc-'));
-const instanceId = randomUUID();
-const pipe = '\\\\.\\pipe\\rightdata-capacity-' + instanceId;
+const runId = randomUUID();
+const pipe = '\\\\.\\pipe\\rightdata-capacity-' + runId;
 const user = { id: 'fixture', username: 'ipc-test', permissions: ['data.write'], disabled: false };
 const token = randomUUID();
 const file = Buffer.alloc(1024 * 1024);
@@ -52,7 +52,7 @@ const server = createServer(async (request, response) => {
     const body = Buffer.concat(parts);
     let data;
     if (request.url === '/api/probe') {
-      data = { service: 'RightData', instanceId, apiVersion: '1', ready: true };
+      data = { service: 'RightData', apiVersion: '1', ready: true };
     } else if (request.url === '/api/v1/auth/login') {
       assert.equal(JSON.parse(body).username, user.username);
       data = { user, expiresIn: 3600, accessToken: token, refreshToken: randomUUID() };
@@ -97,7 +97,7 @@ const control = createPipe(socket => {
     const request = JSON.parse(bytes.subarray(4));
     const status = {
       running: true, enabled: true, autoStart: false, deviceId: 'ipc-fixture',
-      serverUrl: base, boundInstanceId: instanceId, allowPublicRelay: false,
+      serverUrl: base, allowPublicRelay: false,
       mode: 'direct', ready: true,
     };
     const reply = Buffer.from(JSON.stringify({ v: 1, id: request.id, ok: true, data: status }));
@@ -137,12 +137,12 @@ try {
   }
   assert.ok(page, 'Isolated preview missing');
   await page.waitForFunction(() => !!window.__TAURI_INTERNALS__?.invoke);
-  const result = await page.evaluate(async ({ base, instanceId, username }) => {
+  const result = await page.evaluate(async ({ base, username }) => {
     const invoke = window.__TAURI_INTERNALS__.invoke;
     const state = await invoke('transport_get_state');
     if (state.settings.serverUrl.replace(/\/$/, '') !== base) throw Error('Unexpected backend');
     const probe = await invoke('transport_probe');
-    if (probe.instanceId !== instanceId) throw Error('Wrong fixture');
+    if (probe.service !== 'RightData' || !probe.ready) throw Error('Wrong fixture');
     await invoke('auth_login', { request: { username, password: 'temporary-fixture-password', remember: false } });
     const me = await invoke('api_request', { request: {
       method: 'GET', path: '/api/v1/auth/me', query: { includeMenus: 'true' },
@@ -180,7 +180,7 @@ try {
       records.push({ binary, samples });
     }
     return records;
-  }, { base, instanceId, username: user.username });
+  }, { base, username: user.username });
   assert.equal(badRequest, undefined);
   assert.equal(verified, 26);
   for (const binary of [false, true]) {

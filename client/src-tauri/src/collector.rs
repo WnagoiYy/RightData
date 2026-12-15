@@ -369,7 +369,16 @@ pub(crate) use crate::workflow::dates::expand_dates;
 pub(crate) async fn run_dacp_sql(
     manager: &DacpManager,
     state: &AppState,
+    config: Value,
+) -> CommandResult<Value> {
+    run_dacp_mode(manager, state, config, false).await
+}
+
+pub(crate) async fn run_dacp_mode(
+    manager: &DacpManager,
+    state: &AppState,
     mut config: Value,
+    direct_preview: bool,
 ) -> CommandResult<Value> {
     let credential = manager.load_credential(state).await?;
     let sql = config
@@ -406,7 +415,7 @@ pub(crate) async fn run_dacp_sql(
         "teamName":field("teamName").unwrap_or(""), "limit":config["limit"],
         "dimcode":"", "isExplain":false, "hasRemote":"false"
     });
-    crate::dacp_rows::fetch(&credential, body, sql).await
+    crate::dacp_rows::fetch_mode(&credential, body, sql, direct_preview).await
 }
 
 fn dacp_auth_error() -> TransportError {
@@ -699,6 +708,7 @@ pub async fn workflow_file_dialog(
     crate::dacp::require_main(&window)?;
     let (filter, extensions): (&str, &[&str]) = match kind.as_str() {
         "spreadsheet-source" => ("Excel", &["xls", "xlsx"]),
+        "data-file" => ("数据文件", &["xls","xlsx","csv","txt","tsv"]),
         "text-source" => ("文本数据", &["csv", "tsv", "txt"]),
         "json-source" => ("JSON", &["json"]),
         "excel" | "excel-write" => ("Excel", &["xlsx"]),

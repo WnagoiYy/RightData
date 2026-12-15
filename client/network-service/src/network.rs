@@ -88,7 +88,6 @@ async fn read_startup_preference(root: &Path) -> Result<Option<bool>> {
 pub struct Config {
     pub server_url: String,
     pub discovery_url: Option<String>,
-    pub bound_instance_id: Option<String>,
     pub allow_public_relay: bool,
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,7 +98,6 @@ impl Default for Config {
         Self {
             server_url: crate::build_defaults::SERVER_URL.into(),
             discovery_url: Some(crate::build_defaults::DISCOVERY_URL.into()),
-            bound_instance_id: None,
             allow_public_relay: false,
             enabled: true,
             published_addresses: None,
@@ -107,6 +105,28 @@ impl Default for Config {
     }
 }
 impl Config {
+    fn relay_config(&self) -> Option<&Self> {
+        (self.server_url.starts_with("https://") && self.discovery_url.is_some()).then_some(self)
+    }
+
+    pub fn address_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(self.server_url.as_bytes()))
+    }
+
+    fn direct_url(&self) -> String {
+        // Integration tests model two different LANs on one loopback device.
+        #[cfg(debug_assertions)]
+        if let Ok(port) = std::env::var("RIGHTDATA_TEST_LOOPBACK_PORT")
+            && let Ok(port) = port.parse::<u16>()
+            && let Ok(mut url) = Url::parse(&self.server_url)
+            && url.host_str() == Some("localhost") && port != 0
+            && url.set_port(Some(port)).is_ok()
+        {
+            return url.as_str().trim_end_matches('/').into();
+        }
+        self.server_url.clone()
+    }
     pub fn validate(&mut self) -> Result<()> {
         self.allow_public_relay = false;
         let url = validate_url(&self.server_url, false)?;
@@ -125,23 +145,8 @@ impl Config {
         } else {
             self.discovery_url = None;
         }
-        if let Some(id) = &self.bound_instance_id {
-            validate_instance_id(id)?;
-        }
         Ok(())
     }
-}
-
-pub fn validate_instance_id(value: &str) -> Result<()> {
-    ensure!(
-        !value.is_empty()
-            && value.len() <= 100
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')),
-        "服务实例标识无效"
-    );
-    Ok(())
 }
 
 pub fn validate_url(raw: &str, discovery: bool) -> Result<Url> {
@@ -183,7 +188,6 @@ struct Health {
     checked: Option<Instant>,
     direct_successes: u8,
     direct_validated: Option<Instant>,
-    instance_id: Option<String>,
 }
 
 fn record_direct_probe_success(health: &mut Health) {
@@ -206,7 +210,6 @@ fn record_direct_probe_failure(health: &mut Health, reachable: bool, error: Stri
     health.reachable = reachable;
     health.direct_successes = 0;
     health.direct_validated = None;
-    health.instance_id = None;
     if health.ready && health.mode == "peer" {
         health.error = None;
         return;
@@ -349,8 +352,12 @@ impl PeerStats {
         self.backoff_until.is_none_or(|until| now >= until)
     }
 
-    fn score(&self) -> f64 {
+    fn score(&self, now: Instant) -> f64 {
+        // A dead node can remain listed for a lease. Prefer a healthy alternative
+        // but allow immediate recovery after backoff when it is the only route.
+        let recently_failed = self.backoff_until.is_some_and(|until| now.saturating_duration_since(until) < Duration::from_secs(60));
         self.latency_ewma_ms.unwrap_or(PEER_UNKNOWN_LATENCY_MS)
+            + if recently_failed { 5_000.0 } else { 0.0 }
             + self.inflight.load(Ordering::Relaxed) as f64 * PEER_INFLIGHT_PENALTY_MS
     }
 }
@@ -383,7 +390,7 @@ impl PeerSelector {
                 self.peers
                     .get(id)
                     .filter(|stats| stats.available(now))
-                    .map(|stats| (id, stats.score()))
+                    .map(|stats| (id, stats.score(now)))
             })
             .min_by(|(left_id, left_score), (right_id, right_score)| {
                 left_score
@@ -487,7 +494,6 @@ impl Network {
             &mut config.published_addresses,
             &mut config.server_url,
             &mut config.discovery_url,
-            &mut config.bound_instance_id,
         );
         config.validate()?;
         let encoded_config = crate::connection_address::encode_document(&config)?;
@@ -597,6 +603,18 @@ impl Network {
     pub async fn config_snapshot(&self) -> Config {
         self.config.read().await.clone()
     }
+    pub async fn reusable_route(&self, expected: &Config) -> Option<(String, Option<String>)> {
+        let _guard = self.transition.read().await;
+        if !expected.enabled || *self.config.read().await != *expected {
+            return None;
+        }
+        let health = self.health.read().await;
+        (health.ready && !should_refresh_health_on_demand(&health))
+            .then(|| (health.mode.clone(), health.peer_id.clone()))
+    }
+    pub fn config_changes(&self) -> watch::Receiver<()> {
+        self.config_changes.subscribe()
+    }
     pub fn proxy_authorization(&self) -> String {
         format!(
             "Basic {}",
@@ -621,13 +639,15 @@ impl Network {
             .read()
             .await
             .map(|value| format!("http://{value}"));
-        json!({"running":true,"enabled":config.enabled,"autoStart":*self.auto_start.read().await,"deviceId":self.device_id(),"serverUrl":config.server_url,"discoveryUrl":config.discovery_url,"boundInstanceId":config.bound_instance_id,"allowPublicRelay":config.allow_public_relay,"proxyUrl":proxy,"proxyToken":self.proxy_token,"mode":if config.enabled { health.mode } else { "disconnected".into() },"ready":config.enabled && health.ready,"peerId":health.peer_id,"lastError":health.error})
+        json!({"running":true,"enabled":config.enabled,"autoStart":*self.auto_start.read().await,"deviceId":self.device_id(),"serverUrl":config.server_url,"discoveryUrl":config.discovery_url,"allowPublicRelay":config.allow_public_relay,"proxyUrl":proxy,"proxyToken":self.proxy_token,"mode":if config.enabled { health.mode } else { "disconnected".into() },"ready":config.enabled && health.ready,"peerId":health.peer_id,"lastError":health.error})
     }
     pub async fn configure(self: &Arc<Self>, mut config: Config) -> Result<Value> {
         config.validate()?;
         let _guard = self.transition.write().await;
         config.published_addresses = self.config.read().await.published_addresses.clone();
-        self.apply_config(config).await?;
+        if *self.config.read().await != config {
+            self.apply_config(config).await?;
+        }
         Ok(self.status().await)
     }
     async fn apply_config(self: &Arc<Self>, config: Config) -> Result<()> {
@@ -637,7 +657,6 @@ impl Network {
             old.allow_public_relay != config.allow_public_relay
                 || old.enabled != config.enabled
                 || old.server_url != config.server_url
-                || old.bound_instance_id != config.bound_instance_id
         };
         write_atomic(
             &self.root.join("network.json"),
@@ -715,16 +734,14 @@ impl Network {
         });
         Ok(())
     }
-    pub async fn refresh_health(&self) -> Result<String> {
+    pub async fn refresh_health(&self) -> Result<()> {
         let started = Instant::now();
         let _probe = self.probe_lock.lock().await;
         {
             let health = self.health.read().await;
-            if health.checked.is_some_and(|at| at >= started) {
-                if health.error.is_none() {
-                    if let Some(instance) = &health.instance_id {
-                        return Ok(instance.clone());
-                    }
+            if health.checked.is_some_and(|at| at >= started) && health.mode != "peer" {
+                if health.error.is_none() && health.direct_validated.is_some_and(|at| at >= started) {
+                    return Ok(());
                 }
                 bail!("{}", health.error.as_deref().unwrap_or("服务探测未成功"));
             }
@@ -733,10 +750,10 @@ impl Network {
         ensure!(config.enabled, "本机网络服务已暂停");
         let mut transient = false;
         let mut reachable = false;
-        let checked: Result<String> = async {
+        let checked: Result<()> = async {
             let mut response = self
                 .client
-                .get(format!("{}/api/probe", config.server_url))
+                .get(format!("{}/api/probe", config.direct_url()))
                 .send()
                 .await
                 .map_err(|error| {
@@ -788,16 +805,8 @@ impl Network {
                 value.get("ready").and_then(Value::as_bool) == Some(true),
                 "服务尚未就绪"
             );
-            let instance = value
-                .get("instanceId")
-                .and_then(Value::as_str)
-                .filter(|id| !id.is_empty())
-                .context("服务实例标识缺失")?;
-            validate_instance_id(instance)?;
-            if let Some(expected) = &config.bound_instance_id {
-                ensure!(expected == instance, "服务实例不匹配");
-            }
-            Ok(instance.into())
+            ensure!(value.get("apiVersion").and_then(Value::as_str) == Some("1"), "服务接口版本不兼容");
+            Ok(())
         }
         .await;
         {
@@ -805,9 +814,8 @@ impl Network {
             ensure!(*current_config == config, "网络设置已变更，请重试请求");
             let mut health = self.health.write().await;
             match &checked {
-                Ok(instance) => {
+                Ok(()) => {
                     record_direct_probe_success(&mut health);
-                    health.instance_id = Some(instance.clone());
                 }
                 Err(error) if transient => {
                     record_transient_probe_failure(&mut health, reachable, error.to_string())
@@ -831,11 +839,32 @@ impl Network {
             let health = self.health.read().await;
             should_refresh_health_on_demand(&health)
         };
-        if stale {
+        let relay = config.relay_config();
+        if stale && let Some(relay) = relay {
+            // Give LAN a head start. A slow but working LAN must remain usable
+            // when the directory or all advertised peers are unavailable.
+            let probe = self.refresh_health();
+            tokio::pin!(probe);
+            if tokio::time::timeout(Duration::from_millis(650), &mut probe).await.is_err() {
+                let peer = self.connect_peer(relay);
+                tokio::pin!(peer);
+                tokio::select! {
+                    result = &mut peer => match result {
+                        Ok(route) => return Ok(route),
+                        Err(error) => if probe.await.is_err() { return Err(error); },
+                    },
+                    result = &mut probe => {
+                        if result.is_err() && !self.health.read().await.reachable {
+                            return peer.await;
+                        }
+                    }
+                }
+            }
+        } else if stale {
             let _ = self.refresh_health().await;
         }
         let health = self.health.read().await.clone();
-        let target = Url::parse(&config.server_url)?;
+        let target = Url::parse(&config.direct_url())?;
         if health.ready && health.mode == "direct" {
             let connected = tokio::time::timeout(
                 Duration::from_secs(3),
@@ -869,11 +898,34 @@ impl Network {
             target.scheme() == "https",
             "外网节点连接需要 HTTPS 服务地址，以验证服务身份"
         );
-        let instance = config
-            .bound_instance_id
-            .as_ref()
-            .context("外网连接需要预置或已验证的服务实例标识")?;
-        let nodes = discovery::lookup(self, &config).await?;
+        self.connect_peer(relay.context("当前地址没有可用的中转配置")?).await
+    }
+
+    pub async fn fallback_after_timeout(&self, expected: &Config) -> Result<(Tunnel, String, Option<String>)> {
+        let _setup = self.transition.read().await;
+        ensure!(expected.enabled && *self.config.read().await == *expected, "网络设置已变更");
+        let relay = expected.relay_config().context("当前地址没有可用的中转配置")?;
+        {
+            let mut health = self.health.write().await;
+            if health.mode == "direct" {
+                record_direct_probe_failure(&mut health, false, "直连握手超时".into());
+            }
+        }
+        self.connect_peer(relay).await
+    }
+
+    pub async fn note_peer_timeout(&self, peer: &str) {
+        // A stale pooled connection does not prove a fresh dial will fail.
+        // Lower its priority without blocking a sole available node.
+        if let Some(stats) = self.peer_selector.lock().await.peers.get_mut(peer) {
+            let now = Instant::now();
+            if stats.available(now) { stats.backoff_until = Some(now); }
+        }
+    }
+
+    async fn connect_peer(&self, config: &Config) -> Result<(Tunnel, String, Option<String>)> {
+        let key = config.address_key();
+        let nodes = discovery::lookup(self, config).await?;
         let endpoint = self.endpoint().await?;
         let candidates = nodes
             .into_iter()
@@ -917,11 +969,12 @@ impl Network {
             };
             let started = Instant::now();
             let attempt_endpoint = endpoint.clone();
+            let key = key.clone();
             
             let connected = tokio::time::timeout(remaining.min(Duration::from_secs(5)), async move {
                 let connection = attempt_endpoint.connect(node.address()?, ALPN).await?;
                 let (mut send, mut receive) = connection.open_bi().await?;
-                write_frame(&mut send, &json!({"v":1,"op":"backend-api-tls","expectedInstanceId":instance,"targetAlias":"backend"})).await?;
+                write_frame(&mut send, &json!({"v":1,"op":"backend-api-tls","addressKey":key,"targetAlias":"backend"})).await?;
                 let reply: Value = read_frame(&mut receive).await?;
                 ensure!(reply.get("ok").and_then(Value::as_bool) == Some(true), "节点拒绝后端隧道");
                 let (caller, mut pump) = tokio::io::duplex(256 * 1024);
@@ -944,6 +997,7 @@ impl Network {
                         .record_success(&peer_id, started.elapsed());
                     let mut current = self.health.write().await;
                     current.ready = true;
+                    current.checked = Some(Instant::now());
                     current.mode = "peer".into();
                     current.peer_id = Some(peer_id.clone());
                     current.error = None;
@@ -1040,14 +1094,10 @@ impl Network {
                                         == Some("backend"),
                                 "非法隧道请求"
                             );
-                            let instance = service.refresh_health().await?;
-                            ensure!(
-                                request.get("expectedInstanceId").and_then(Value::as_str)
-                                    == Some(instance.as_str()),
-                                "服务实例不匹配"
-                            );
                             let config = service.config.read().await.clone();
-                            let backend = Url::parse(&config.server_url)?;
+                            ensure!(request.get("addressKey").and_then(Value::as_str) == Some(config.address_key().as_str()), "服务地址不匹配");
+                            service.refresh_health().await?;
+                            let backend = Url::parse(&config.direct_url())?;
                             ensure!(
                                 backend.scheme() == "https",
                                 "节点仅转发端到端 TLS 连接"
@@ -1061,7 +1111,7 @@ impl Network {
                         })
                         .await;
                         let Ok(Ok(mut socket)) = setup else {
-                            let _ = write_frame(&mut send, &json!({"v":1,"ok":false,"error":{"code":"tunnel_rejected","message":"节点后端不可用或实例不匹配"}})).await;
+                            let _ = write_frame(&mut send, &json!({"v":1,"ok":false,"error":{"code":"tunnel_rejected","message":"节点后端不可用或服务地址不匹配"}})).await;
                             let _ = send.finish();
                             return;
                         };
@@ -1250,45 +1300,18 @@ pub async fn maintain(service: Arc<Network>) {
 
 // The maintenance worker holds the transition read lock throughout this check.
 async fn maintain_node(service: &Network) -> Option<Duration> {
-    let mut config = service.config.read().await.clone();
-    if !config.enabled {
-        return None;
-    }
-
-    // Reuse a recent direct identity check from a request or config change.
+    let config = service.config.read().await.clone();
+    if !config.enabled { return None; }
     let recent = {
         let health = service.health.read().await;
-        if health.ready
-            && health.mode == "direct"
-            && health.error.is_none()
+        health.ready && health.mode == "direct" && health.error.is_none()
             && health.direct_validated.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
-        {
-            health.instance_id.clone()
-        } else {
-            None
-        }
     };
-    let instance = match recent {
-        Some(instance) => instance,
-        None => match service.refresh_health().await {
-            Ok(instance) => instance,
-            Err(_) => {
-                let _ = discovery::unregister(service, &config).await;
-                return (config.discovery_url.is_some() || config.bound_instance_id.is_none())
-                    .then_some(MAINTENANCE_RETRY_INTERVAL);
-            }
-        },
-    };
-    // Bind automatically only to the directly reached local service.
-    if config.bound_instance_id.is_none() {
-        config.bound_instance_id = Some(instance);
-        *service.config.write().await = config.clone();
-        let _ = write_atomic(
-            &service.root.join("network.json"),
-            &crate::connection_address::encode_document(&config).unwrap_or_default(),
-        )
-        .await;
+    if !recent && service.refresh_health().await.is_err() {
+        let _ = discovery::unregister(service, &config).await;
+        return Some(MAINTENANCE_RETRY_INTERVAL);
     }
+    if !config.server_url.starts_with("https://") { return None; }
     config.discovery_url.as_ref()?;
     if discovery::register(service, &config).await.is_err() {
         return Some(MAINTENANCE_RETRY_INTERVAL);
@@ -1339,6 +1362,19 @@ fn should_refresh_health_on_demand(health: &Health) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_uses_only_the_normalized_origin() {
+        let key = |url: &str| {
+            let mut c = Config { server_url: url.into(), ..Config::default() };
+            c.validate().unwrap();
+            c.address_key()
+        };
+        assert_eq!(key("https://EXAMPLE.org:443/"), key("https://example.org"));
+        assert_ne!(key("http://example.org"), key("https://example.org"));
+        assert_ne!(key("https://example.org:8003"), key("https://example.org:8004"));
+        assert_ne!(key("https://a.example.org"), key("https://b.example.org"));
+    }
 
     #[test]
     fn peer_only_allows_tls_and_public_relay_stays_off() {
@@ -1405,7 +1441,7 @@ mod tests {
                     assert!(request.starts_with("GET /api/probe "));
                     (
                         "200 OK",
-                        r#"{"service":"RightData","ready":true,"instanceId":"health-test"}"#,
+                        r#"{"service":"RightData","ready":true,"apiVersion":"1"}"#,
                     )
                 } else if index == 1 {
                     assert!(request.starts_with("GET /api/probe "));
@@ -1427,7 +1463,6 @@ mod tests {
         let config = Config {
             server_url: format!("http://{address}"),
             discovery_url: None,
-            bound_instance_id: Some("health-test".into()),
             allow_public_relay: false,
             enabled: true,
             published_addresses: None,
@@ -1444,7 +1479,6 @@ mod tests {
         assert_eq!(crate::connection_address::decode_document::<Config>(&migrated).unwrap(), config);
         assert_eq!(maintain_node(&service).await, None);
         assert_eq!(maintain_node(&service).await, None);
-        assert_eq!(service.health.read().await.instance_id.as_deref(), Some("health-test"));
         assert!(service.refresh_health().await.is_err());
         let (mut tunnel, mode, _) = service.connect_backend(&config).await.unwrap();
         assert_eq!(mode, "direct");
@@ -1478,7 +1512,7 @@ mod tests {
         record_transient_probe_failure(&mut health, false, "timeout".into());
         assert!(!health.ready);
         record_direct_probe_success(&mut health);
-        record_direct_probe_failure(&mut health, true, "instance mismatch".into());
+        record_direct_probe_failure(&mut health, true, "wrong service".into());
         assert!(!health.ready);
         assert!(health.direct_validated.is_none());
         health.checked = Some(Instant::now() - FAILED_PROBE_RETRY);
@@ -1531,15 +1565,6 @@ mod tests {
         assert!(validate_url("http://127.0.0.1:18040", true).is_ok());
     }
 
-    #[test]
-    fn instance_ids_match_discovery_path_contract() {
-        for valid in ["a", "instance_01-west", &"x".repeat(100)] {
-            assert!(validate_instance_id(valid).is_ok(), "{valid}");
-        }
-        for invalid in ["", "a/b", "a?query", "contains space", &"x".repeat(101)] {
-            assert!(validate_instance_id(invalid).is_err(), "{invalid}");
-        }
-    }
 
     #[test]
     fn startup_default_enables_only_before_user_choice() {
@@ -1606,8 +1631,11 @@ mod tests {
         drop(during_load);
 
         let retry_at = failed_at + Duration::from_millis(PEER_BACKOFF_BASE_MS + 1);
+        let (preferred, load) = selector.reserve_best(&ids, &HashSet::new(), retry_at).unwrap();
+        assert_eq!(preferred, "healthy");
+        drop(load);
         let (after_backoff, recovered_load) = selector
-            .reserve_best(&ids, &HashSet::new(), retry_at)
+            .reserve_best(&ids, &HashSet::from(["healthy".to_owned()]), retry_at)
             .expect("recovered peer after backoff");
         assert_eq!(after_backoff, "recovered");
         selector.record_success("recovered", Duration::from_millis(30));

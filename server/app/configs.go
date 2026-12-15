@@ -13,14 +13,15 @@ import (
 
 type ConfigController struct{ App *App }
 type SharedConfig struct {
-	ID        string          `json:"id"`
-	Kind      string          `json:"kind"`
-	Name      string          `json:"name"`
-	Body      json.RawMessage `json:"body"`
-	OwnerID   string          `json:"ownerId"`
-	OwnerName string          `json:"ownerName,omitempty"`
-	Version   int64           `json:"version"`
-	UpdatedAt time.Time       `json:"updatedAt"`
+	ResourceCode string          `json:"resourceCode,omitempty"`
+	ID           string          `json:"id"`
+	Kind         string          `json:"kind"`
+	Name         string          `json:"name"`
+	Body         json.RawMessage `json:"body"`
+	OwnerID      string          `json:"ownerId"`
+	OwnerName    string          `json:"ownerName,omitempty"`
+	Version      int64           `json:"version"`
+	UpdatedAt    time.Time       `json:"updatedAt"`
 }
 type ConfigListReq struct {
 	g.Meta `path:"/api/v1/configs" method:"get" tags:"共享配置" summary:"共享配置列表"`
@@ -36,7 +37,7 @@ func (c *ConfigController) List(ctx context.Context, r *ConfigListReq) (*ConfigL
 	if !HasPermission(u, "config.read") && !HasPermission(u, "users.manage") {
 		return nil, Error(403, "forbidden", "没有配置查看权限")
 	}
-	rows, err := c.App.DB.QueryContext(ctx, "SELECT c.id,c.kind,c.name,c.body,c.owner_id,c.version,c.updated_at,COALESCE(NULLIF(u.nickname,''),u.username,'') FROM configs c LEFT JOIN users u ON u.id=c.owner_id WHERE (?='' OR kind=?) AND (?='' OR c.name=?) AND ((kind='role' AND ?) OR (kind<>'role' AND ? AND (? OR kind='query'))) ORDER BY c.updated_at DESC LIMIT 1000", r.Kind, r.Kind, r.Name, r.Name, HasPermission(u, "users.manage"), HasPermission(u, "config.read"), HasPermission(u, "config.write"))
+	rows, err := c.App.DB.QueryContext(ctx, "SELECT c.id,c.kind,c.name,c.body,c.owner_id,c.version,c.updated_at,COALESCE(NULLIF(u.nickname,''),u.username,''),COALESCE(n.code,'') FROM configs c LEFT JOIN resource_numbers n ON n.resource_id=c.id LEFT JOIN users u ON u.id=c.owner_id WHERE (?='' OR kind=?) AND (?='' OR c.name=?) AND ((kind='role' AND ?) OR (kind<>'role' AND ? AND (? OR kind='query'))) ORDER BY c.updated_at DESC LIMIT 1000", r.Kind, r.Kind, r.Name, r.Name, HasPermission(u, "users.manage"), HasPermission(u, "config.read"), HasPermission(u, "config.write"))
 	if err != nil {
 		return nil, err
 	}
@@ -45,7 +46,7 @@ func (c *ConfigController) List(ctx context.Context, r *ConfigListReq) (*ConfigL
 	for rows.Next() {
 		var cfg SharedConfig
 		var body string
-		if err = rows.Scan(&cfg.ID, &cfg.Kind, &cfg.Name, &body, &cfg.OwnerID, &cfg.Version, &cfg.UpdatedAt, &cfg.OwnerName); err != nil {
+		if err = rows.Scan(&cfg.ID, &cfg.Kind, &cfg.Name, &body, &cfg.OwnerID, &cfg.Version, &cfg.UpdatedAt, &cfg.OwnerName, &cfg.ResourceCode); err != nil {
 			return nil, err
 		}
 		cfg.Body = json.RawMessage(body)
@@ -58,6 +59,7 @@ func (c *ConfigController) List(ctx context.Context, r *ConfigListReq) (*ConfigL
 }
 
 type ConfigSaveReq struct {
+	SeriesPrefix   string `json:"seriesPrefix,omitempty"`
 	g.Meta         `path:"/api/v1/configs/{id}" method:"put" tags:"共享配置" summary:"按版本保存共享配置"`
 	ID             string          `json:"id" in:"path" v:"required|length:1,100"`
 	Kind           string          `json:"kind" v:"required|in:report,dashboard,h5,screen,query,settings,menu,role"`
@@ -155,6 +157,9 @@ func (c *ConfigController) Save(ctx context.Context, r *ConfigSaveReq) (*SharedC
 	if current != r.Version {
 		return nil, Error(409, "version_conflict", "配置已更新，请重新读取后保存")
 	}
+	if currentKind != "" && currentKind != r.Kind && (isResourceKind(currentKind) || isResourceKind(r.Kind)) {
+		return nil, Error(409, "config_kind_mismatch", "资源类型不可更改")
+	}
 	if currentKind == "role" && !HasPermission(u, "users.manage") {
 		return nil, Error(403, "forbidden", "没有角色管理权限")
 	}
@@ -171,6 +176,12 @@ func (c *ConfigController) Save(ctx context.Context, r *ConfigSaveReq) (*SharedC
 	_, err = tx.ExecContext(ctx, `INSERT INTO configs VALUES (?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET kind=excluded.kind,name=excluded.name,body=excluded.body,version=excluded.version,updated_at=excluded.updated_at`, result.ID, result.Kind, result.Name, string(result.Body), result.OwnerID, result.Version, result.UpdatedAt)
 	if err != nil {
 		return nil, err
+	}
+	if isResourceKind(r.Kind) {
+		result.ResourceCode, err = saveResourceNumber(ctx, tx, r)
+		if err != nil {
+			return nil, err
+		}
 	}
 	encoded, _ := json.Marshal(result)
 	if _, err = tx.ExecContext(ctx, "INSERT INTO _rd_operations VALUES (?,?,?,?,?)", key, u.ID, fingerprint, string(encoded), time.Now().UTC()); err != nil {
@@ -237,6 +248,11 @@ func (c *ConfigController) Delete(ctx context.Context, r *ConfigDeleteReq) (*Emp
 	n, _ := res.RowsAffected()
 	if n == 0 {
 		return nil, Error(409, "version_conflict", "配置不存在或版本已更新")
+	}
+	if isResourceKind(kind) {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM resource_numbers WHERE resource_id=?", r.ID); err != nil {
+			return nil, err
+		}
 	}
 	if kind == "role" {
 		if _, err = tx.ExecContext(ctx, "DELETE FROM user_roles WHERE role_id=?", r.ID); err != nil {

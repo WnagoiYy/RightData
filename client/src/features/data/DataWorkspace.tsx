@@ -659,17 +659,17 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             { title: '字段', dataIndex: 'name', render: (name, field) => <span className="rd-schema-name"><b>{name}</b>{field.primaryKey && <Tag color="blue">PK</Tag>}{field.unique && <Tag>唯一</Tag>}</span> },
             { title: '类型', dataIndex: 'dataType', width: 160 },
             { title: '可空', dataIndex: 'nullable', width: 64, render: (value) => value ? '是' : '否' },
-            { title: '操作', key: 'actions', width: 108, render: (_value, field) => <Space size={0}>
-              <Tooltip title="重命名"><Button type="text" size="small" icon={<EditOutlined />} onClick={() => {
+            { title: '操作', key: 'actions', fixed:'right', width: 108, render: (_value, field) => <Space size={0}>
+              <Tooltip title="重命名"><Button type="link" size="small" icon={<EditOutlined />} onClick={() => {
                 schemaForm.setFieldsValue({ name: field.name, dataType: field.dataType, nullable: field.nullable })
                 setSchemaAction({ kind: 'rename', field })
               }} /></Tooltip>
-              <Tooltip title="修改类型"><Button type="text" size="small" icon={<ToolOutlined />} onClick={() => {
+              <Tooltip title="修改类型"><Button type="link" size="small" icon={<ToolOutlined />} onClick={() => {
                 schemaForm.setFieldsValue({ name: field.name, dataType: field.dataType, nullable: field.nullable })
                 setSchemaAction({ kind: 'alter', field })
               }} /></Tooltip>
               <Popconfirm title={`删除字段 ${field.name}？`} okText="删除" cancelText="取消" onConfirm={() => void mutateSchema({ action: 'drop_column', table: tableName, column: field.name }, '字段已删除')}>
-                <Button danger type="text" size="small" icon={<DeleteOutlined />} />
+                <Button danger type="link" size="small" icon={<DeleteOutlined />} />
               </Popconfirm>
             </Space> },
           ]}

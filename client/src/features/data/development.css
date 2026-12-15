@@ -1,0 +1,207 @@
+.dev-workspace .toolbar,
+.dev-days {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.dev-days {
+  gap: 4px;
+}
+.dev-days button {
+  width: 10px;
+  height: 16px;
+  border: 0;
+  background: #dfe6f3;
+  border-radius: 3px;
+  cursor: pointer;
+  padding: 0;
+}
+.dev-days [data-state='ok'] {
+  background: #58b584;
+}
+.dev-days [data-state='waiting'] {
+  background: #e9ab3d;
+}
+.dev-days [data-state='failed'] {
+  background: #f16c63;
+}
+.dev-days button:hover {
+  outline: 1px solid #316bee;
+}
+.dev-body {
+  display: flex;
+  min-height: 0;
+  flex: 1;
+  flex-direction: column;
+  background: #fff;
+  border: 1px solid var(--rd-line);
+  border-radius: 8px;
+  padding: 0 16px 14px;
+  overflow: hidden;
+}
+.dev-content {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  flex-direction: column;
+  gap: 16px;
+  overflow: auto;
+  padding: 2px;
+}
+.dev-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr));
+  gap: 12px 20px;
+  align-items: center;
+}
+.dev-grid label {
+  display: grid;
+  grid-template-columns: 105px minmax(0, 1fr);
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+.dev-grid .ant-switch {
+  justify-self: start;
+}
+.dev-grid .ant-input-number {
+  width: 100%;
+}
+.dev-grid .dev-wide {
+  grid-column: 1/-1;
+}
+.dev-grid > button {
+  justify-self: start;
+}
+.dev-sql {
+  flex: 1;
+  min-height: 136px;
+  border: 1px solid var(--rd-line);
+  overflow: hidden;
+}
+.dev-preview {
+  display: flex;
+  min-height: 100px;
+  height: 32%;
+  margin-top: 12px;
+  resize: vertical;
+  overflow: hidden;
+}
+
+.dev-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) clamp(318px, 28%, 408px);
+  flex: 1;
+  min-height: 0;
+  gap: 14px;
+}
+.dev-split .dev-body {
+  min-width: 0;
+  padding: 12px;
+}
+.dev-split .ant-tabs-nav {
+  margin-bottom: 10px;
+}
+.dev-split .ant-tabs-small > .ant-tabs-nav .ant-tabs-tab {
+  padding: 4px 0;
+  font-size: 13px;
+}
+.dev-split .dev-body:has(> .ant-tabs) {
+  padding-top: 4px;
+}
+.dev-tab-label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.dev-tab-close {
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  font-size: 10px;
+  color: var(--rd-muted);
+  cursor: pointer;
+}
+.dev-tab-close:hover,
+.dev-tab-close:focus-visible {
+  color: var(--rd-heading);
+  background: #eaf1ff;
+}
+.dev-split .ant-tabs-tab .ant-input {
+  width: 115px;
+}
+.dev-tab-name {
+  display: block;
+  max-width: 180px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  user-select: none;
+}
+.dev-split .dev-content {
+  gap: 10px;
+}
+.dev-split .dev-sql {
+  position: relative;
+  border-radius: 6px;
+}
+.dev-split .dev-check {
+  flex: 0 0 131px;
+  min-height: 131px;
+}
+.dev-sql-heading {
+  color: var(--rd-heading);
+  font-weight: 600;
+  line-height: 20px;
+  margin-bottom: -4px;
+}
+.dev-split .dev-sql > section {
+  isolation: isolate;
+}
+.dev-split .dev-sql .dev-test {
+  position: absolute;
+  z-index: 2;
+  top: 7px;
+  right: 10px;
+}
+.dev-first {
+  align-self: flex-start;
+}
+.dev-rules > strong {
+  color: var(--rd-heading);
+  padding: 4px 2px 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid var(--rd-line);
+}
+.dev-rules .dev-grid {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.dev-rules .dev-grid label {
+  grid-template-columns: 98px minmax(0, 1fr);
+}
+.dev-rules .ant-select {
+  min-width: 0;
+}
+.dev-preview {
+  flex-shrink: 0;
+  max-height: 55%;
+}
+@media (max-width: 850px) {
+  .dev-split {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(380px, 60%) auto;
+    overflow: auto;
+  }
+  .dev-split .dev-rules .dev-content {
+    overflow: visible;
+  }
+  .dev-split .dev-rules {
+    overflow: visible;
+  }
+}

@@ -11,10 +11,10 @@ import (
 )
 
 // The load generator runs on a separate computer. Only the randomized,
-// loopback-only guest address and instance identifier cross this channel.
+// loopback-only guest address crosses this channel.
 func serveCapacityNetwork(t *testing.T, a *app.App, base string) {
 	input := json.NewDecoder(os.Stdin)
-	fmt.Printf("NETWORK_READY %s %s\n", base, a.InstanceID)
+	fmt.Printf("NETWORK_READY %s\n", base)
 	for _, level := range []struct{ clients, count int }{{4, 512}, {8, 768}, {16, 768}, {32, 1024}} {
 		var report struct {
 			Clients     int

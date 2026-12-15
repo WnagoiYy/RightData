@@ -1,3 +1,4 @@
+import { StringPicker } from '../../components/StringPicker';
 import { useRef, useState } from 'react';
 import { App, Button, Form, Input, Modal, Switch } from 'antd';
 import { collector, type CollectorNode } from '../../lib/collector';
@@ -54,7 +55,7 @@ export function SaveReportFlow({ reports, onClose, onOpenWorkflow }: { reports: 
     <Form form={form} layout="vertical" initialValues={{ name: `${first.result.report}分析`, scheduled: false, time: '09:00' }} disabled={saving}>
       <Form.Item label="流程名称" name="name" rules={[{ required: true, whitespace: true, message: '请输入流程名称' }]}><Input maxLength={150} /></Form.Item>
       <Form.Item label="每天定时执行" name="scheduled" valuePropName="checked"><Switch aria-label="每天定时执行" /></Form.Item>
-      {scheduled && <Form.Item label="执行时间（北京时间）" name="time" rules={[{ required: true, pattern: /^([01]\d|2[0-3]):[0-5]\d$/, message: '请输入有效的执行时间' }]}><Input type="time" /></Form.Item>}
+      {scheduled && <Form.Item label="执行时间（北京时间）" name="time" rules={[{ required: true, pattern: /^([01]\d|2[0-3]):[0-5]\d$/, message: '请输入有效的执行时间' }]}><StringPicker type="time" /></Form.Item>}
     </Form>
   </Modal>;
 }

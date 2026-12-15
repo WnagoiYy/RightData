@@ -1,11 +1,15 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import type { Policy } from './Settings';
+import { ResourceBrowser, recordRecent } from '../../components/ResourceBrowser';
+import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { App, Button, DatePicker, Empty, Form, Input, Modal, Select, Space, Tag, Upload } from 'antd';
-import { PlusOutlined, ReloadOutlined, PaperClipOutlined } from '@ant-design/icons';
+import { FileTextOutlined, FolderOutlined, PlusOutlined, ReloadOutlined, PaperClipOutlined } from '@ant-design/icons';
 import MDEditor from '@uiw/react-md-editor';
 import rehypeSanitize from 'rehype-sanitize';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { ApiError, errorMessage, type Api, type User } from '../../lib/api';
 import { usePageVisible } from '../../lib/page-visibility';
+import { menuTableTree } from '../../lib/navigation';
+import '../config/config.css';
 import './collaboration.css';
 
 type Page = 'knowledge' | 'tasks' | 'feedback' | 'menu-requests';
@@ -31,12 +35,16 @@ type Item = {
   file?: string;
   resultFile?: string;
 };
-type Entry = { id: string; name: string; granted: boolean; disabled: boolean };
+type Entry = {
+  id: string; configId: string; parentId: string; name: string; granted: boolean; disabled: boolean;
+  directory: boolean; system: boolean; order: number; ownerId: string; version: number; updatedAt: string;
+};
 type Data = {
   items: Item[];
   menus?: Entry[];
   people?: Record<string, string>;
   eligible?: string[];
+  policy?:Policy;
   admin: boolean;
 };
 const states: Record<string, string> = {
@@ -82,6 +90,8 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
     feedback = page === 'feedback';
   const noun = docs ? '文档' : requests ? '菜单' : feedback ? '问题' : '任务';
   const [data, setData] = useState<Data>({ items: [], admin: false });
+  const [folderId,setFolderId]=useState('')
+  const [revision,refresh]=useState(0)
   const [search, setSearch] = useState('');
   const [status, setStatus] = useState<string>();
   const [relation, setRelation] = useState<'owner' | 'reviewer' | 'assignee'>();
@@ -93,7 +103,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
   const sequence = useRef(0);
   const report = useCallback(
     (e: unknown) => {
-      notification.error({ message: errorMessage(e) });
+      notification.error({ title: errorMessage(e) });
     },
     [notification],
   );
@@ -110,26 +120,37 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
     }
   }, [api, page, report]);
   useEffect(() => {
-    if (visible) void load();
+    if (visible && !docs) void load();
+    const reload=()=>{if(visible&&!docs&&!requests)void load()};
+    window.addEventListener("collaboration-settings-changed",reload);
     return () => {
+      window.removeEventListener("collaboration-settings-changed",reload);
       sequence.current++;
     };
-  }, [visible, load]);
+  }, [visible, load, docs]);
   const person = (id?: string) => (id ? (data.people?.[id] ?? '已停用用户') : '—');
   const people = (data.eligible ?? [])
     .map((value) => ({ value, label: person(value) }))
     .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'));
-  const selectPerson = (exclude?: string) => (
-    <Select showSearch optionFilterProp="label" options={people.filter((p) => p.value !== exclude)} />
+  const selectPerson = (exclude?: string, ids?:string[]) => (
+    <Select showSearch optionFilterProp="label" options={people.filter((p) => p.value !== exclude && (!ids||ids.includes(p.value)))} />
   );
   const action = dialog?.action;
   const create = action === 'create';
   const open = async (action: string, item?: Item, menu?: Entry) => {
     try {
+      if(!docs&&!requests&&(action==='create'||action==='approve')){
+        const next=await api.request<Data>(path,{query:{kind:page,peopleOnly:'true'}});
+        setData(old=>({...old,policy:next.policy,eligible:next.eligible,people:next.people}));
+        if(action==='create'&&!next.policy?.reviewers?.some(id=>id!==user.id))return notification.warning({title:'暂无其他审核人，请联系管理员配置'});
+        if(action==='approve'&&!next.policy?.assignees?.length)return notification.warning({title:'暂无处理人，请联系管理员配置'});
+      }
+      if(docs && action==='transfer')setData(await api.request<Data>(path,{query:{kind:page,peopleOnly:'true'}}))
       if (docs && item && action !== 'transfer') {
         const res = await api.request<Data>(path, { query: { kind: page, id: item.id } });
         item = res.items[0];
         if (!item) throw new Error('文档已不存在');
+        recordRecent(api,'knowledge',item.id)
       }
       setText(item?.content ?? '');
       setDialog({ action, item, menu });
@@ -159,6 +180,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
         method: 'POST',
         body: {
           ...fields,
+          ...(docs && create ? {folderId}:{}),
           due: due?.format('YYYY-MM-DD'),
           kind: page,
           action,
@@ -168,8 +190,8 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
         },
       });
       setDialog(undefined);
-      notification.success({ message: docs ? '文档已保存' : '已提交' });
-      await load();
+      notification.success({ title: docs ? '文档已保存' : '已提交' });
+      if(docs)refresh(v=>v+1);else await load();
     } catch (e) {
       report(e);
     } finally {
@@ -185,9 +207,9 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
         name,
         Uint8Array.from(atob(res.data), (c) => c.charCodeAt(0)),
       );
-      notification.success({ message: '附件已保存' });
+      notification.success({ title: '附件已保存' });
     } catch (e) {
-      if (e instanceof ApiError && e.code === 'canceled') notification.info({ message: '已取消保存' });
+      if (e instanceof ApiError && e.code === 'canceled') notification.info({ title: '已取消保存' });
       else report(e);
     }
   };
@@ -215,7 +237,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
           )}
         </Space>
       );
-    if (item.status === 'pending' && item.owner !== user.id && (data.admin || item.reviewer === user.id))
+    if (item.status === 'pending' && item.owner !== user.id && (data.admin || (item.reviewer === user.id && data.policy?.reviewers?.includes(user.id))))
       return (
         <Space>
           {button('approve', item)}
@@ -223,7 +245,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
         </Space>
       );
     if (requests && data.admin && item.status === 'approved') return button('revoke', item);
-    if (item.assignee !== user.id) return null;
+    if (requests || (!data.admin && (item.assignee !== user.id || !data.policy?.assignees?.includes(user.id)))) return null;
     if (item.status === 'assigned') return button('start', item);
     if (item.status === 'working') return button('complete', item);
     if (item.status === 'testing') return button('confirm', item);
@@ -237,13 +259,14 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
       (!relation || i[relation] === user.id),
   );
   const editor = docs && action !== 'transfer';
+  const editingDoc = editor && action !== 'view';
   const attach = (
     <Form.Item label="附件" name="attachment" valuePropName="fileList" getValueFromEvent={(e) => e.fileList}>
       <Upload
         maxCount={1}
         beforeUpload={(file) => {
           if (!file.size || file.size > 5 * 1024 * 1024) {
-            notification.warning({ message: '请选择非空且不超过 5 MB 的附件' });
+            notification.warning({ title: '请选择非空且不超过 5 MB 的附件' });
             return Upload.LIST_IGNORE;
           }
           return false;
@@ -254,7 +277,14 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
     </Form.Item>
   );
   const [history, setHistory] = useState(false);
-  const menuList = (data.menus ?? []).filter((m) => match(m.name));
+  const [expanded, setExpanded] = useState<React.Key[]>();
+  const tree = useMemo(() => menuTableTree(data.menus ?? [], m => ({
+    parentId: m.parentId, order: m.order, system: m.system, page: m.configId?.replace(/^page:/, ''),
+  }), m => m.configId ?? m.id), [data.menus]);
+  const menuList = search.trim()
+    ? (data.menus ?? []).filter(m => match(m.name + ' ' + (m.configId ?? m.id)))
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    : tree.rows;
   const pending = new Set(
     data.items.filter((i) => i.owner === user.id && ['pending', 'approved'].includes(i.status)).map((i) => i.menu),
   );
@@ -262,7 +292,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
   const newTitle = docs ? '新建文档' : requests ? '申请菜单' : feedback ? '反馈问题' : '新增任务';
   return (
     <div className="workspace-stack collab">
-      <div className="toolbar">
+      {!docs && <div className="toolbar">
         {requests && (
           <Button
             onClick={() => {
@@ -339,30 +369,12 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
             {newTitle}
           </Button>
         )}
-      </div>
+      </div>}
       {docs ? (
-        <WorkspaceTable<Item>
-          rowKey="id"
-          size="small"
-          dataSource={items}
-          loading={loading}
-          scroll={{ x: 810 }}
-          columns={[
-            { title: '文档分类', dataIndex: 'category', width: 160 },
-            {
-              title: '文档名',
-              dataIndex: 'title',
-              render: (value, i) => (
-                <Button type="link" size="small" onClick={() => void open('view', i)}>
-                  {value}
-                </Button>
-              ),
-            },
-            { title: '创建人', width: 130, render: (_, i) => person(i.owner) },
-            { title: '更新时间', width: 180, render: (_, i) => stamp(i.updatedAt) },
-            { title: '操作', width: 240, render: (_, i) => actions(i) },
-          ]}
-        />
+        <ResourceBrowser<Item> api={api} kind="knowledge" user={user} revision={revision} onParent={setFolderId}
+          create={<Button type="primary" icon={<PlusOutlined/>} onClick={()=>void open('create')}>{newTitle}</Button>}
+          searchLabel="搜索文档名称" nameTitle="文档名" actions={actions}
+          nameCell={item=><Button type="link" size="small" icon={<FileTextOutlined/>} onClick={()=>void open('view',item)}>{item.title}</Button>}/>
       ) : requests ? (
         history ? (
           <WorkspaceTable<Item>
@@ -383,34 +395,31 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
             ]}
           />
         ) : (
-          <WorkspaceTable<Entry>
-            rowKey="id"
-            size="small"
-            dataSource={menuList}
-            pagination={false}
-            loading={loading}
-            columns={[
-              { title: '菜单', dataIndex: 'name' },
-              {
-                title: '状态',
-                width: 150,
-                render: (_, m) =>
-                  m.disabled ? '停用' : m.granted ? '已有权限' : pending.has(m.id) ? '已申请' : '未授权',
-              },
-              {
-                title: '操作',
-                width: 120,
-                render: (_, m) =>
-                  !m.disabled &&
-                  !m.granted &&
-                  !pending.has(m.id) && (
-                    <Button type="link" onClick={() => void open('create', undefined, m)}>
-                      申请
-                    </Button>
-                  ),
-              },
-            ]}
-          />
+          <div className="rd-config-workspace rd-config-table collab-menu-table">
+            <WorkspaceTable<Entry>
+              rowKey="id"
+              size="small"
+              dataSource={menuList}
+              expandable={{ indentSize: 24, expandedRowKeys: expanded ?? tree.expanded, onExpandedRowsChange: keys => setExpanded([...keys]) }}
+              pagination={{ pageSize: 20, showSizeChanger: false, showTotal: total => '共 ' + total + ' 项' }}
+              scroll={{ x: 980 }}
+              loading={loading}
+              columns={[
+                { title: '名称', dataIndex: 'name', ellipsis: true, className: 'rd-menu-name-cell', render: (name, m) =>
+                  <span className="rd-config-name-button">{m.directory ? <FolderOutlined aria-hidden /> : <FileTextOutlined aria-hidden />}<strong>{name}</strong>{m.system && <small>内置</small>}</span> },
+                { title: '序号', dataIndex: 'order', width: 78 },
+                { title: '状态', width: 116, render: (_, m) => m.directory ? null :
+                  m.disabled ? <Tag>停用</Tag> : m.granted ? <Tag color="success">已有权限</Tag> :
+                  pending.has(m.id) ? <Tag color="processing">已申请</Tag> : <Tag>未授权</Tag> },
+                { title: '创建人', dataIndex: 'ownerId', width: 120, ellipsis: true, render: id => data.people?.[id] || id || '—' },
+                { title: '版本', dataIndex: 'version', width: 72, render: version => <span className="rd-config-version">{version ? 'V' + version : '—'}</span> },
+                { title: '更新时间', dataIndex: 'updatedAt', width: 172, render: time => time ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : '—' },
+                { title: '操作', width: 224, fixed: 'right', render: (_, m) =>
+                  !m.directory && !m.disabled && !m.granted && !pending.has(m.id) &&
+                    <Button type="link" size="small" onClick={() => void open('create', undefined, m)}>申请</Button> },
+              ]}
+            />
+          </div>
         )
       ) : (
         <div className="collab-list">
@@ -472,10 +481,11 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
       >
         <Form
           form={form}
-          layout="vertical"
-          preserve={false}
+          layout={editingDoc ? 'horizontal' : 'vertical'}
+          className={editingDoc ? 'collab-doc-form' : undefined}
+          colon={editingDoc ? false : undefined}
           clearOnDestroy
-          initialValues={{ title: dialog?.item?.title, category: dialog?.item?.category }}
+          initialValues={{ title: dialog?.item?.title }}
         >
           {editor ? (
             <div data-color-mode="light">
@@ -483,14 +493,13 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
                 <MDEditor.Markdown source={text} {...preview} />
               ) : (
                 <>
-                  <Form.Item label="文档分类" name="category" rules={[{ required: true, whitespace: true }]}>
-                    <Input maxLength={80} />
-                  </Form.Item>
-                  <Form.Item label="文档名" name="title" rules={[{ required: true, whitespace: true }]}>
-                    <Input maxLength={200} />
-                  </Form.Item>
+                  <div className="collab-doc-fields">
+                    <Form.Item label="文档名" name="title" rules={[{ required: true, whitespace: true }]}>
+                      <Input maxLength={200} />
+                    </Form.Item>
+                  </div>
                   <MDEditor
-                    height={Math.max(240, window.innerHeight * 0.47)}
+                    height="100%"
                     value={text}
                     onChange={(s) => setText(s ?? '')}
                     previewOptions={preview}
@@ -524,8 +533,8 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
               </Form.Item>
               {!requests && (
                 <>
-                  <Form.Item label="审核人" name="reviewer" rules={[{ required: true }]}>
-                    {selectPerson(user.id)}
+                  <Form.Item label="审核人" name="reviewer" initialValue={data.policy?.defaultReviewer!==user.id ? data.policy?.defaultReviewer||undefined : undefined} rules={[{ required: true }]}>
+                    {selectPerson(user.id,data.policy?.reviewers??[])}
                   </Form.Item>
                   <Form.Item label="预期完成" name="due">
                     <DatePicker />
@@ -538,8 +547,8 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
             <>
               <p>{dialog?.item?.title}</p>
               {action === 'approve' && !requests && (
-                <Form.Item label={feedback ? '开发者' : '负责人'} name="assignee" rules={[{ required: true }]}>
-                  {selectPerson()}
+                <Form.Item label={feedback ? '开发者' : '负责人'} name="assignee" initialValue={data.policy?.defaultAssignee||undefined} rules={[{ required: true }]}>
+                  {selectPerson(undefined,data.policy?.assignees??[])}
                 </Form.Item>
               )}
               {action === 'approve' && requests && (

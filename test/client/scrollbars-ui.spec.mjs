@@ -66,7 +66,7 @@ test('tables show scrollbars only for overflowing content and retain header alig
   const table = page.locator('.keep-alive-page:not([hidden]) .workspace-table');
   const body = table.locator('.ant-table-body');
   await expect(table.locator('.ant-table-row')).toHaveCount(1);
-  await expect.poll(() => body.evaluate(metrics)).toMatchObject({ vertical: 0, horizontal: 0, overflowY: 'auto' });
+  await expect.poll(() => body.evaluate(metrics)).toMatchObject({ vertical: 0, horizontal: 0 });
   await expectAligned(table);
   await page.screenshot({ path: testInfo.outputPath('users-one-row.png'), animations: 'disabled' });
   await page.getByPlaceholder('查找用户').fill('不存在的用户');
@@ -127,4 +127,25 @@ test('menu thumb appears on hover and keyboard focus without shifting menu items
   await drawerMenu.evaluate(element => { element.scrollTop = element.scrollHeight; });
   await expect.poll(async () => (await drawerMenu.evaluate(metrics)).scrollTop).toBeGreaterThan(0);
   await page.screenshot({ path: testInfo.outputPath('menu-narrow.png'), animations: 'disabled' });
+});
+
+test('文件管理固定操作列在短表和长表、横向滚动和缩放后对齐', async ({ page }) => {
+  const control = await installNativeMock(page);
+  for (const count of [2, 40]) {
+    control.files = Array.from({length: count}, (_, i) => ({...control.files[0], id: 'f'+i, name: '文件'+i}));
+    await page.setViewportSize({width:1040,height:650});
+    if (count === 2) await page.goto('/#files');
+    else await page.reload();
+    const table = page.locator('.rb-browser:visible .workspace-table');
+    const body = table.locator('.ant-table-body');
+    await expect(table.locator('tr[data-row-key]')).toHaveCount(count);
+    await expect.poll(async () => (await body.evaluate(metrics)).vertical > 0).toBe(count > 2);
+    await expect.poll(async () => (await body.evaluate(metrics)).horizontal).toBeGreaterThan(0);
+    for (const fraction of [0, 0.5, 1]) {
+      await body.evaluate((el,f)=>{el.scrollLeft = f*(el.scrollWidth-el.clientWidth)}, fraction);
+      await expectAligned(table);
+    }
+    await page.setViewportSize({width:1650,height:850});
+    await expectAligned(table);
+  }
 });

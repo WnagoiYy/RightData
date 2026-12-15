@@ -38,6 +38,7 @@ export type ScreenVersion = {
 }
 
 export type SharedConfig<TBody = Record<string, unknown>> = {
+  resourceCode?: string
   id: string
   kind: ServerConfigKind
   name: string
@@ -128,6 +129,12 @@ export type ReportBody = ResourcePolicy & {
   useSummary?: boolean
   canDrillDown?: boolean
   drillDownReportId?: string
+  dataPermission?: {
+    enabled: boolean
+    logic?: 'and' | 'or'
+    rules: { field: string; userField: string }[]
+    exemptions?: { userField: string; values: string[] }[]
+  }
   fixedFilters?: ResourceFilter[]
   sortRules?: string[]
   description?: string
@@ -236,7 +243,7 @@ export type RoleBody = {
 
 export type QueryField = { name: string; type?: string }
 export type QueryResult = {
-  summary?: Record<string, unknown>
+  boundValues?: Record<string, string>
   rowTokens?: string[]
   fields: QueryField[]
   rows: Array<Record<string, unknown>>

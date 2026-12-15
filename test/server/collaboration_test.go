@@ -28,6 +28,25 @@ func TestCollaboration(t *testing.T) {
 		}
 		return i
 	}
+	catalog, err := c.List(reader, &app.CollaborationListReq{Kind: "menu-requests"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]app.RequestableMenu{}
+	for _, m := range catalog.Menus {
+		byID[m.ID] = m
+	}
+	leaf := byID["page:files"]
+	if leaf.Directory || !leaf.System || leaf.Name != "文件管理" || leaf.Version < 1 || leaf.UpdatedAt.IsZero() || leaf.ConfigID != "page:files" || leaf.Order == 0 {
+		t.Fatalf("bad menu metadata: %#v", leaf)
+	}
+	parent := byID[leaf.ParentID]
+	if !parent.Directory || parent.ID != "group:resources" || parent.Name == "" {
+		t.Fatalf("missing directory: %#v", parent)
+	}
+	if _, err := c.Save(reader, &app.CollaborationSaveReq{Kind: "menu-requests", Action: "create", Menu: parent.ID}); err == nil {
+		t.Fatal("directory was requestable")
+	}
 	doc := save(reader, app.CollaborationSaveReq{Kind: "knowledge", Action: "create", Title: "文档", Content: "# 标题", Category: "开发"})
 	change := app.CollaborationSaveReq{Kind: "knowledge", ID: doc.ID, Version: 1, Action: "transfer", Assignee: adminID}
 	if _, err := c.Save(admin, &change); err == nil {
@@ -114,45 +133,4 @@ func TestCollaborationMenuApproval(t *testing.T) {
 	req["version"] = 2
 	httpJSON(t, client, http.MethodPost, endpoint, admin.AccessToken, req, 200)
 	canSee(false)
-}
-
-func TestCollaborationRoleUpgrade(t *testing.T) {
-	screenSetDuckDBExtension(t)
-	config := app.Config{DataDir: runtimeTempDir(t), AdminUsername: "admin", AdminPassword: testAdminPassword, TestPassword: "test-user-password-at-least-12"}
-	a, err := app.Open(testContext(t), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() {
-		if a != nil {
-			_ = a.Close()
-		}
-	}()
-	original := []string{"page:overview", "page:screens", "page:data", "menu:example-menu-sales-pulse", "menu:example-menu-fulfillment-board"}
-	for _, custom := range []bool{false, true} {
-		ids := original
-		if custom {
-			ids = []string{"page:overview"}
-		}
-		raw, _ := json.Marshal(ids)
-		if _, err = a.DB.Exec("DELETE FROM configs WHERE id IN ('group:collaboration','page:tasks','page:knowledge','page:feedback','page:menu-requests')"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err = a.DB.Exec("UPDATE configs SET version=1,body=CAST(json_merge_patch(body,json_object('menuIds',?::JSON)) AS VARCHAR) WHERE id='role:user'", string(raw)); err != nil {
-			t.Fatal(err)
-		}
-		if err = a.Close(); err != nil {
-			t.Fatal(err)
-		}
-		a, err = app.Open(testContext(t), config)
-		if err != nil {
-			t.Fatal(err)
-		}
-		var role bootstrapRolePolicy
-		bootstrapConfig(t, a, "role:user", &role)
-		if !custom {
-			ids = append(ids, "page:knowledge", "page:tasks", "page:feedback", "page:menu-requests")
-		}
-		requireStringSet(t, role.MenuIDs, ids)
-	}
 }

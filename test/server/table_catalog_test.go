@@ -53,6 +53,10 @@ func TestTableCatalogIndexesExistingFilesAndRefreshesSchemaChanges(t *testing.T)
 		}
 		return result.Fields
 	}
+	page, err := controller.TableInfoList(reader, &app.TableInfoListRequest{DatasetID: "catalog-a", Search: "现有业务表", Page: 1, Size: 1})
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || len(page.Databases) < 1 || page.Items[0].TableName != "sales" {
+		t.Fatalf("catalog search: %#v %v", page, err)
+	}
 	if existing := find("catalog-a", "sales"); existing == nil || existing.DatabaseFile != "catalog-a.duckdb" || existing.Comment != "现有业务表" || existing.CreatedAt != nil {
 		t.Fatalf("unexpected catalog entry for existing table: %#v", existing)
 	}

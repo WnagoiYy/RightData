@@ -254,8 +254,8 @@ func TestMenuPageScopesForFilesAndLogs(t *testing.T) {
 		{"018f47d2-bb75-7b64-8f12-7bb36b975b71", "relay", "connect", "relay-target"},
 	}
 	for index, row := range clientEventRows {
-		if _, err = a.DB.ExecContext(testContext(t), `INSERT INTO rdlog.main.client_events(actor_id,event_id,fingerprint,instance_id,category,action,target_id,outcome,occurred_at,received_at,applied,audit_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
-			exportLogUser.ID, row.eventID, "fingerprint-"+row.category, a.InstanceID, row.category, row.action, row.target, "success",
+		if _, err = a.DB.ExecContext(testContext(t), `INSERT INTO rdlog.main.client_events(actor_id,event_id,fingerprint,category,action,target_id,outcome,occurred_at,received_at,applied,audit_id) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+			exportLogUser.ID, row.eventID, "fingerprint-"+row.category, row.category, row.action, row.target, "success",
 			now.Add(time.Duration(index)*time.Second).Format(time.RFC3339Nano), now.Add(time.Duration(index)*time.Second), true, "audit-"+row.category,
 		); err != nil {
 			t.Fatal(err)

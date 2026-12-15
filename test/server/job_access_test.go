@@ -76,7 +76,7 @@ func TestBusinessExportOwnerCanTrackCancelDownloadAndReportWithoutJobPermissions
 		}
 	}
 	postClientEvent(t, client, base, owner.AccessToken, map[string]any{
-		"eventId": "018f47d2-bb75-7b64-8f12-7bb36b975ba1", "instanceId": a.InstanceID,
+		"eventId": "018f47d2-bb75-7b64-8f12-7bb36b975ba1",
 		"occurredAt": time.Now().UTC().Format(time.RFC3339Nano), "category": "client_export",
 		"action": "file_generation", "targetId": job.ID, "outcome": "success",
 	}, http.StatusOK)

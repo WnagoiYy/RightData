@@ -7,7 +7,7 @@ import (
 	"server/app"
 )
 
-func TestConfigAccessMigrationAndCreator(t *testing.T) {
+func TestConfigAccessAndCreator(t *testing.T) {
 	dir := runtimeTempDir(t)
 	a := openTestApp(t, dir)
 	creator := persistedUser(t, a, "config-creator", "*")
@@ -49,26 +49,5 @@ func TestConfigAccessMigrationAndCreator(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("list omitted creator name")
-	}
-	for _, kind := range []string{"report", "dashboard", "h5", "screen", "menu", "query", "role"} {
-		insertResourceConfig(t, a, "legacy-"+kind, kind, kind, map[string]any{"enabled": true, "permissions": []string{"docs.read"}, "marker": "preserved"})
-	}
-	if err = a.Close(); err != nil {
-		t.Fatal(err)
-	}
-	a = openTestApp(t, dir)
-	for _, kind := range []string{"report", "dashboard", "h5", "screen", "menu", "query", "role"} {
-		var raw string
-		if err = a.DB.QueryRowContext(testContext(t), `SELECT body FROM configs WHERE id=?`, "legacy-"+kind).Scan(&raw); err != nil {
-			t.Fatal(err)
-		}
-		body = nil
-		if err = json.Unmarshal([]byte(raw), &body); err != nil {
-			t.Fatal(err)
-		}
-		_, exists := body["permissions"]
-		if exists != (kind == "role") || body["marker"] != "preserved" {
-			t.Fatalf("bad %s migration: %s", kind, raw)
-		}
 	}
 }

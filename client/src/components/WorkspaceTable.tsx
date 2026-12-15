@@ -1,8 +1,9 @@
+import { actionColumns } from './TableActions';
 import { useLayoutEffect, useRef, useState, type CSSProperties } from 'react';
 import { Table, type TableProps } from 'antd';
 
 export function WorkspaceTable<T extends object>({ scroll, ...props }: TableProps<T>) {
-  const pagination = props.pagination === false ? false : { ...props.pagination, hideOnSinglePage: true };
+  const pagination = props.pagination === false ? false : { hideOnSinglePage: true, ...props.pagination };
   const region = useRef<HTMLDivElement>(null);
   const [height, setHeight] = useState(240);
   const [width, setWidth] = useState(0);
@@ -37,5 +38,5 @@ export function WorkspaceTable<T extends object>({ scroll, ...props }: TableProp
     measure();
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [pagination === false, pagination && pagination.total, pagination && pagination.pageSize, props.dataSource?.length, props.virtual]);
-  return <div className="workspace-table" ref={region} style={{ '--workspace-table-body-height': `${height}px` } as CSSProperties}><Table<T> {...props} pagination={pagination} scroll={{ ...scroll, x: props.virtual ? Math.max(Number(scroll?.x) || 0, width) : scroll?.x, y: height }} /></div>;
+  return <div className="workspace-table" ref={region} style={{ '--workspace-table-body-height': `${height}px` } as CSSProperties}><Table<T> {...props} columns={actionColumns(props.columns)} pagination={pagination} scroll={{ ...scroll, x: props.virtual ? Math.max(Number(scroll?.x) || 0, width) : scroll?.x, y: height }} /></div>;
 }

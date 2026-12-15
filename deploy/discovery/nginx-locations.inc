@@ -1,5 +1,5 @@
 # Included inside the existing HTTPS server for 39.106.128.14.
-location ^~ /v1/instances/ {
+location ^~ /v1/servers/ {
     client_max_body_size 16k;
     proxy_pass http://127.0.0.1:18090;
     proxy_http_version 1.1;

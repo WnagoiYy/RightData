@@ -45,59 +45,6 @@ type userProfilePatch struct {
 	Section     *string
 }
 
-// Rebuild the legacy table inside the caller's migration transaction.
-func migrateUserProfiles(ctx context.Context, tx *sql.Tx) error {
-	rows, err := tx.QueryContext(ctx, `SELECT column_name FROM information_schema.columns WHERE table_schema='main' AND table_name='users'`)
-	if err != nil {
-		return err
-	}
-	existing := map[string]bool{}
-	for rows.Next() {
-		var name string
-		if err = rows.Scan(&name); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		existing[strings.ToLower(name)] = true
-	}
-	if err = rows.Err(); err != nil {
-		_ = rows.Close()
-		return err
-	}
-	if err = rows.Close(); err != nil {
-		return err
-	}
-	if existing["position"] && !existing["work_group"] && !existing["avatar"] {
-		return nil
-	}
-	// Older installations may contain only the original six account columns.
-	optional := func(name, fallback string) string {
-		if existing[name] {
-			return name
-		}
-		return fallback
-	}
-	section := optional("section", "''")
-	if existing["work_group"] {
-		section = "concat_ws(' / ', nullif(" + section + ",''), nullif(nullif(work_group," + section + "),''))"
-	}
-	columns := []string{"id", "username", "password_hash", "permissions", "disabled", "created_at",
-		optional("nickname", "''"), optional("phone", "''"), optional("email", "''"), optional("company", "''"),
-		optional("department", "''"), section, optional("position", "'员工'"), optional("builtin", "false"),
-		"coalesce(" + optional("updated_at", "created_at") + ",created_at)"}
-	for _, query := range []string{
-		"CREATE TABLE users_profile_migration " + usersDefinition,
-		"INSERT INTO users_profile_migration SELECT " + strings.Join(columns, ",") + " FROM users",
-		"DROP TABLE users",
-		"ALTER TABLE users_profile_migration RENAME TO users",
-	} {
-		if _, err = tx.ExecContext(ctx, query); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func scanUser(scanner userScanner, extra ...any) (*User, error) {
 	var (
 		u           User

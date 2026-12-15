@@ -11,10 +11,7 @@ import (
 	"time"
 )
 
-const (
-	initialIdentityKey        = "initial_identity_v1"
-	initialDefaultsUpgradeKey = "initial_defaults_upgrade_v1"
-)
+const initialIdentityKey = "initial_identity_v1"
 
 type initialIdentity struct {
 	AdminID      string `json:"adminId"`
@@ -23,7 +20,7 @@ type initialIdentity struct {
 }
 
 // A receipt in the same transaction as the accounts and roles makes an
-// interrupted first startup or legacy-instance upgrade resumable.
+// interrupted first startup resumable.
 func (a *App) initializeIdentity(ctx context.Context) error {
 	var completed string
 	err := a.DB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key=?`, initialIdentityKey).Scan(&completed)
@@ -101,65 +98,6 @@ func (a *App) initializeIdentity(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
-}
-
-// Older releases marked the instance initialized before these defaults existed.
-// Only instances with no previous default receipts and no reserved config IDs
-// are upgraded. Existing receipts preserve intentional deletion, while a pending
-// upgrade receipt resumes its own interrupted work.
-func (a *App) upgradeInitialDefaults(ctx context.Context) error {
-	var status string
-	err := a.DB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key=?`, initialDefaultsUpgradeKey).Scan(&status)
-	if err == nil && status == "ready" {
-		return nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
-	if errors.Is(err, sql.ErrNoRows) {
-		var existing int
-		if err = a.DB.QueryRowContext(ctx, `SELECT count(*) FROM metadata WHERE key IN (?,?)`, initialIdentityKey, exampleScreensKey).Scan(&existing); err != nil {
-			return err
-		}
-		if existing != 0 {
-			return nil
-		}
-		if err = a.DB.QueryRowContext(ctx, `SELECT count(*) FROM configs WHERE id IN ('role:administrator','role:user','example-query-sales-orders','example-screen-sales-pulse','example-screen-fulfillment-board','example-menu-sales-pulse','example-menu-fulfillment-board','system:screen-default')`).Scan(&existing); err != nil {
-			return err
-		}
-		if existing != 0 {
-			return nil
-		}
-		var permissions string
-		if err = a.DB.QueryRowContext(ctx, `SELECT permissions FROM users WHERE username=? AND NOT disabled`, a.Config.AdminUsername).Scan(&permissions); errors.Is(err, sql.ErrNoRows) {
-			return nil
-		} else if err != nil {
-			return err
-		}
-		var admin User
-		if err = json.Unmarshal([]byte(permissions), &admin.Permissions); err != nil {
-			return err
-		}
-		if !HasPermission(&admin, "*") {
-			return nil
-		}
-		if _, err = a.DB.ExecContext(ctx, `INSERT INTO metadata(key,value) VALUES(?,'pending')`, initialDefaultsUpgradeKey); err != nil {
-			return err
-		}
-	} else if status != "pending" {
-		return errors.New("初始配置升级记录无效")
-	}
-	if err = a.initializeExample(ctx); err != nil {
-		return fmt.Errorf("示例数据库初始化失败: %w", err)
-	}
-	if err = a.initializeIdentity(ctx); err != nil {
-		return fmt.Errorf("初始角色和用户创建失败: %w", err)
-	}
-	if err = a.initializeExampleScreens(ctx); err != nil {
-		return fmt.Errorf("示例大屏初始化失败: %w", err)
-	}
-	_, err = a.DB.ExecContext(ctx, `UPDATE metadata SET value='ready' WHERE key=?`, initialDefaultsUpgradeKey)
-	return err
 }
 
 func (a *App) initialTestCredential() (string, error) {

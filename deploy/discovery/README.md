@@ -2,25 +2,33 @@
 
 This stateless Node.js service publishes short-lived Iroh endpoint records. It stores no business credentials, access tokens, or backend URLs. State is held in memory because healthy registered clients renew every 30 seconds and each effective lease lasts at most 60 seconds.
 
-## 当前部署
+## 部署配置
 
 正式发现地址为 `https://39.106.128.14`。v0.1.7 客户端默认使用该地址；首次升级会为旧版空发现地址填入默认值，已有自定义地址保留，之后仍可手动清空。
 
 服务部署在该主机的 `/opt/rightdata/discovery`，由 `rightdata-discovery.service` 管理单个只读、非 root Node 容器，监听 `127.0.0.1:18090`。运行镜像固定为 `node@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d`（Node 22.23.4），限额为每 IP 每分钟 600 次、每个 JSON 请求 16 KiB。
 
-现有 OpenResty 443 站点通过 `nginx-locations.inc` 只转发 `/v1/instances/` 和 `/rightdata-discovery/healthz`，覆盖 X-Forwarded-For 为真实来源 IP。使用既有 Let's Encrypt IP 证书、`snap.certbot.renew.timer` 和续期重载脚本，不新增公网监听端口。内部签名路径保持原样。
+升级时，OpenResty 443 站点需通过 `nginx-locations.inc` 只转发 `/v1/servers/` 和 `/rightdata-discovery/healthz`，覆盖 X-Forwarded-For 为真实来源 IP。使用既有 Let's Encrypt IP 证书、`snap.certbot.renew.timer` 和续期重载脚本，不新增公网监听端口。内部签名路径保持原样。
 
 部署时上传 `server.mjs`、`rightdata-discovery-container.service`、`nginx-locations.inc` 和 `install-container.sh` 到 `/opt/rightdata/discovery/`，确认固定镜像已拉取，再运行 `bash /opt/rightdata/discovery/install-container.sh`。脚本会保存部署前站点配置、验证 nginx 配置后重载，并校验公网健康响应确为 JSON。
 
-验证命令：`node test/client/discovery-live.mjs https://39.106.128.14`。它使用临时身份和随机实例空间检查可信 TLS、注册、查询、续租、重放拒绝、无效签名拒绝及注销，并把结果保存到 `test/results/discovery-live.json`。临时登记在结束时删除。
+验证命令：`node test/client/discovery-live.mjs https://39.106.128.14`。它使用临时身份和随机地址摘要检查可信 TLS、注册、查询、续租、重放拒绝、无效签名拒绝及注销，并把结果保存到 `test/results/discovery-live.json`。临时登记在结束时删除。
 
-发现服务不等同于业务中继。当前生产业务地址为 `http://192.168.3.123:8003`，支持内网直连；release 版本的 peer 转发要求业务后端使用受信任的 HTTPS，不能通过关闭证书验证来绕过。登记签名证明节点私钥所有权，不代表实例成员授权；公开实例下的注册污染与容量滥用仍依赖限流和容量上限控制。
+发现服务不等同于业务中继。release 版本的 peer 转发要求业务后端使用受信任的 HTTPS，不能通过关闭证书验证来绕过。登记签名证明节点私钥所有权，不代表业务访问授权；公开目录中的注册污染与容量滥用仍依赖限流和容量上限控制。
+
+## 升级顺序
+
+先部署目录服务和 OpenResty 路由，再更新内网中转节点与外网客户端的网络服务。新旧目录路径和隧道协议不兼容，切换时需要协调升级。升级业务服务前备份数据目录，升级后确认 /api/probe 返回 RightData、API 主版本 1 和就绪状态。
+
+内外网客户端应使用相同的服务地址。相同 IP 上的不同端口分开登记，同一服务的域名和 IP 也分开登记。多个内网使用相同私网地址时，应通过独立域名或不同发现目录区分。地址摘要仅用于查找节点，不能替代证书验证和业务登录。
 
 ## Protocol
 
 `endpointId` is the lowercase 64-character hex encoding of the raw 32-byte Ed25519 public key. `expiresAt` is an integer Unix timestamp in milliseconds. Requests must satisfy `now < expiresAt <= now + 90000`; the service caps the stored lease at `now + 60000`.
 
-Registration uses `PUT /v1/instances/{instanceId}/nodes/{endpointId}`:
+The address key is lowercase SHA-256 hex of the normalized URL origin, including scheme and non-default port. For example, https://EXAMPLE.org:443/ and https://example.org share a key. The directory never receives the raw origin.
+
+Registration uses `PUT /v1/servers/{addressKey}/nodes/{endpointId}`:
 
 ```json
 {
@@ -53,12 +61,12 @@ UPPERCASE_METHOD + "\n" + canonical_path + "\n" + decimal_expiresAt + "\n" + can
 
 Canonical JSON sorts object keys by Unicode code point, preserves array order, uses JSON scalar encoding, and contains no whitespace. The canonical path has no query string. Reusing a valid signature before its timestamp expires returns `409 replayed_signature`.
 
-`GET /v1/instances/{instanceId}/nodes` returns:
+`GET /v1/servers/{addressKey}/nodes` returns:
 
 ```json
 {
   "protocol": "rightdata/discovery/1",
-  "instanceId": "example",
+  "addressKey": "50d7a905e3046b88638362cc34a31a1ae534766ca55e3aa397951efe653b062b",
   "generatedAt": 1790000000000,
   "nodes": [
     {
@@ -102,7 +110,7 @@ DISCOVERY_HOST=127.0.0.1 DISCOVERY_PORT=8090 node /opt/rightdata/discovery/serve
 node --test test/client/discovery-service.test.mjs
 ```
 
-The service limits JSON bodies to 16 KiB, requests to 120 per source IP per minute, each instance to 256 nodes, and the process to 10,000 live nodes. Set `DISCOVERY_MAX_BODY_BYTES` or `DISCOVERY_RATE_LIMIT_PER_MINUTE` to lower those limits. Only set `DISCOVERY_TRUST_PROXY=1` when the listener is reachable solely through a trusted local reverse proxy.
+The service limits JSON bodies to 16 KiB, requests to 120 per source IP per minute, each address to 256 nodes, and the process to 10,000 live nodes. Set `DISCOVERY_MAX_BODY_BYTES` or `DISCOVERY_RATE_LIMIT_PER_MINUTE` to lower those limits. Only set `DISCOVERY_TRUST_PROXY=1` when the listener is reachable solely through a trusted local reverse proxy.
 
 ## systemd and TLS proxy
 

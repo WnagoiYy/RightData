@@ -205,7 +205,7 @@ func TestAccessAuditRefreshAndSensitiveReads(t *testing.T) {
 	if err := a.DB.QueryRow("SELECT count(*) FROM duckdb_tables() WHERE database_name='vault' AND table_name IN ('audit','query_logs','client_events','client_event_latest')").Scan(&local); err != nil || local != 0 {
 		t.Fatalf("system log tables=%d err=%v", local, err)
 	}
-	event := map[string]any{"eventId": "018f47d2-bb75-7b64-8f12-7bb36b975b77", "instanceId": a.InstanceID, "occurredAt": "2026-10-23T03:00:00Z", "category": "relay", "action": "connect", "outcome": "success", "actorId": "another-user"}
+	event := map[string]any{"eventId": "018f47d2-bb75-7b64-8f12-7bb36b975b77", "occurredAt": "2026-10-23T03:00:00Z", "category": "relay", "action": "connect", "outcome": "success", "actorId": "another-user"}
 	postClientEvent(t, client, base, admin.AccessToken, event, http.StatusForbidden)
 	event["actorId"] = admin.User.ID
 	postClientEvent(t, client, base, admin.AccessToken, event, http.StatusOK)

@@ -36,7 +36,7 @@ let state;
 try {
   if (phase === 'create') {
     const created = await api('/api/v1/data-files', 'POST', { name:`deploy-check-${randomUUID()}.duckdb`, password:randomUUID() });
-    state = { databaseId:created.id, instanceId:probe.instanceId, exactId:'9007199254740993', version:JSON.parse(await readFile(`${root}/current.json`)).version };
+    state = { databaseId:created.id, exactId:'9007199254740993', version:JSON.parse(await readFile(`${root}/current.json`)).version };
     await writeFile(`${root}/logs/acceptance-state.json`, JSON.stringify(state));
     await api(`/api/v1/datasets/${state.databaseId}/schema:mutate`, 'POST', {
       action:'create_table', table:'release_check', fields:[{name:'id',dataType:'BIGINT',primaryKey:true,nullable:false},{name:'amount',dataType:'DECIMAL(24,4)',nullable:false},{name:'label',dataType:'VARCHAR'}],
@@ -54,7 +54,7 @@ try {
     assert.deepEqual(await api(`/api/v1/datasets/${state.databaseId}/tables/release_check/records:mutate`,'POST',mutation,writeKey),first);
   } else {
     state = JSON.parse(await readFile(`${root}/logs/acceptance-state.json`));
-    assert.equal(probe.instanceId,state.instanceId);
+    assert.equal(probe.apiVersion,'1');
   }
   const queried = await api(`/api/v1/datasets/${state.databaseId}/tables/release_check/query`,'POST',{fields:['id','amount','label'],limit:10,offset:0});
   assert.equal(queried.total,2);
@@ -71,7 +71,7 @@ try {
     await api(`/api/v1/data-files/${state.databaseId}`,'DELETE');
     if (state.uploadId) await api(`/api/v1/files/${state.uploadId}`,'DELETE');
   }
-  const result = { phase, passed:true, version:state.version, instanceId:probe.instanceId, checks:phase==='create'?['probe','unauthorized_rejected','login','database','schema','csv_import','idempotent_insert','exact_numeric_query']:['same_instance_after_restart','persisted_data','exact_numeric_export','temporary_data_removed'], at:new Date().toISOString() };
+  const result = { phase, passed:true, version:state.version, checks:phase==='create'?['probe','unauthorized_rejected','login','database','schema','csv_import','idempotent_insert','exact_numeric_query']:['same_api_after_restart','persisted_data','exact_numeric_export','temporary_data_removed'], at:new Date().toISOString() };
   await writeFile(`${root}/logs/acceptance-${phase}.json`,JSON.stringify(result,null,2));
   console.log(JSON.stringify(result));
 } finally {

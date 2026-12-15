@@ -24,15 +24,17 @@ var managedDatabaseName = regexp.MustCompile(`^[\p{L}\p{N}_-][\p{L}\p{N}_.-]*\.d
 var safeUploadedDefault = regexp.MustCompile(`(?is)^(NULL|TRUE|FALSE|[+-]?[0-9]+(?:\.[0-9]+)?|'(?:[^']|'')*')$`)
 
 type DataFile struct {
-	ID          string           `json:"id"`
-	Name        string           `json:"name"`
-	Kind        string           `json:"kind"`
-	SourceID    string           `json:"sourceId,omitempty"`
-	OwnerID     string           `json:"ownerId"`
-	Size        int64            `json:"size"`
-	HasPassword bool             `json:"hasPassword"`
-	CreatedAt   time.Time        `json:"createdAt"`
-	Connections []FileConnection `json:"connections"`
+	DatabaseName string           `json:"databaseName"`
+	Remark       string           `json:"remark"`
+	ID           string           `json:"id"`
+	Name         string           `json:"name"`
+	Kind         string           `json:"kind"`
+	SourceID     string           `json:"sourceId,omitempty"`
+	OwnerID      string           `json:"ownerId"`
+	Size         int64            `json:"size"`
+	HasPassword  bool             `json:"hasPassword"`
+	CreatedAt    time.Time        `json:"createdAt"`
+	Connections  []FileConnection `json:"connections"`
 }
 
 type FileConnection struct {
@@ -107,7 +109,7 @@ func validateDatabaseName(name string) error {
 	return nil
 }
 
-func (a *App) createDataFile(ctx context.Context, ownerID, name, password string) (DataFile, error) {
+func (a *App) createDataFile(ctx context.Context, ownerID, name, password, databaseName, remark string) (DataFile, error) {
 	if err := validateDatabaseName(name); err != nil {
 		return DataFile{}, err
 	}
@@ -142,12 +144,12 @@ func (a *App) createDataFile(ctx context.Context, ownerID, name, password string
 		return DataFile{}, Error(422, "database_create_failed", "无法初始化加密数据库")
 	}
 	now := time.Now().UTC()
-	if _, err = a.DB.ExecContext(ctx, `INSERT INTO data_files(id,name,kind,source_id,path,password,owner_id,created_at) VALUES(?,?,?,?,?,?,?,?)`, id, name, "business", "", path, password, ownerID, now); err != nil {
+	if _, err = a.DB.ExecContext(ctx, `INSERT INTO data_files(id,name,kind,source_id,path,password,owner_id,created_at,database_name,remark) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, name, "business", "", path, password, ownerID, now, databaseName, remark); err != nil {
 		_ = os.Remove(path)
 		return DataFile{}, err
 	}
 	info, _ := os.Stat(path)
-	item := DataFile{ID: id, Name: name, Kind: "business", OwnerID: ownerID, HasPassword: true, CreatedAt: now, Connections: []FileConnection{}}
+	item := DataFile{ID: id, Name: name, DatabaseName: databaseName, Remark: remark, Kind: "business", OwnerID: ownerID, HasPassword: true, CreatedAt: now, Connections: []FileConnection{}}
 	if info != nil {
 		item.Size = info.Size()
 	}
@@ -203,7 +205,7 @@ func copyUploadToTemp(file *multipart.FileHeader, dir, suffix string, max int64)
 	return path, written, hex.EncodeToString(hash.Sum(nil)), nil
 }
 
-func (a *App) registerUploadedDatabase(ctx context.Context, ownerID, name, password string, file *multipart.FileHeader) (DataFile, error) {
+func (a *App) registerUploadedDatabase(ctx context.Context, ownerID, name, password, databaseName, remark string, file *multipart.FileHeader) (DataFile, error) {
 	if err := validateDatabaseName(name); err != nil {
 		return DataFile{}, err
 	}
@@ -243,13 +245,13 @@ func (a *App) registerUploadedDatabase(ctx context.Context, ownerID, name, passw
 		return DataFile{}, Error(500, "storage_unavailable", "无法保存数据库文件")
 	}
 	now := time.Now().UTC()
-	if _, err = a.DB.ExecContext(ctx, `INSERT INTO data_files(id,name,kind,source_id,path,password,owner_id,created_at) VALUES(?,?,?,?,?,?,?,?)`, id, name, "business", "", path, password, ownerID, now); err != nil {
+	if _, err = a.DB.ExecContext(ctx, `INSERT INTO data_files(id,name,kind,source_id,path,password,owner_id,created_at,database_name,remark) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, name, "business", "", path, password, ownerID, now, databaseName, remark); err != nil {
 		_ = os.Remove(path)
 		return DataFile{}, err
 	}
 	a.refreshRegisteredTableCatalog(context.WithoutCancel(ctx), id)
 	info, _ := os.Stat(path)
-	item := DataFile{ID: id, Name: name, Kind: "business", OwnerID: ownerID, HasPassword: true, CreatedAt: now, Connections: []FileConnection{}}
+	item := DataFile{ID: id, Name: name, DatabaseName: databaseName, Remark: remark, Kind: "business", OwnerID: ownerID, HasPassword: true, CreatedAt: now, Connections: []FileConnection{}}
 	if info != nil {
 		item.Size = info.Size()
 	}
@@ -284,8 +286,8 @@ func validateUploadedDatabase(ctx context.Context, db *sql.DB) error {
 func (a *App) dataFile(ctx context.Context, id string) (dataFileRecord, error) {
 	var item dataFileRecord
 	var source sql.NullString
-	err := a.DB.QueryRowContext(ctx, `SELECT id,name,kind,source_id,path,password,owner_id,created_at FROM data_files WHERE id=?`, id).
-		Scan(&item.ID, &item.Name, &item.Kind, &source, &item.Path, &item.Password, &item.OwnerID, &item.CreatedAt)
+	err := a.DB.QueryRowContext(ctx, `SELECT id,name,kind,source_id,path,password,owner_id,created_at,database_name,remark FROM data_files WHERE id=?`, id).
+		Scan(&item.ID, &item.Name, &item.Kind, &source, &item.Path, &item.Password, &item.OwnerID, &item.CreatedAt, &item.DatabaseName, &item.Remark)
 	if errors.Is(err, sql.ErrNoRows) {
 		return item, Error(404, "data_file_not_found", "数据库文件不存在")
 	}
@@ -466,6 +468,9 @@ func (a *App) deleteConnection(ctx context.Context, user *User, id string) error
 // is a transactionally consistent, independently openable encrypted database.
 // The caller serializes access to sourceDB when it is a business dataset.
 func copyEncryptedDatabase(ctx context.Context, sourceDB *sql.DB, destination, password, id string) error {
+	return copyEncryptedCatalog(ctx, sourceDB, destination, password, id, "vault")
+}
+func copyEncryptedCatalog(ctx context.Context, sourceDB *sql.DB, destination, password, id, catalog string) error {
 	alias := "_rd_backup_" + id
 	connection, err := sourceDB.Conn(ctx)
 	if err != nil {
@@ -486,7 +491,7 @@ func copyEncryptedDatabase(ctx context.Context, sourceDB *sql.DB, destination, p
 		return err
 	}
 	attached = true
-	if _, err = connection.ExecContext(ctx, `COPY FROM DATABASE vault TO `+jobQuote(alias)); err != nil {
+	if _, err = connection.ExecContext(ctx, `COPY FROM DATABASE `+jobQuote(catalog)+` TO `+jobQuote(alias)); err != nil {
 		return err
 	}
 	if _, err = connection.ExecContext(ctx, `CHECKPOINT `+jobQuote(alias)); err != nil {
@@ -655,7 +660,7 @@ func (a *App) deleteDataFileRegistration(ctx context.Context, id string) error {
 	return tx.Commit()
 }
 
-func (a *App) storeFile(ctx context.Context, ownerID, name, mediaType string, upload *multipart.FileHeader) (StoredFile, error) {
+func (a *App) storeFile(ctx context.Context, ownerID, name, mediaType string, upload *multipart.FileHeader, folderID string) (StoredFile, error) {
 	name = strings.TrimSpace(filepath.Base(name))
 	if name == "." || name == "" || len(name) > 255 {
 		return StoredFile{}, Error(400, "invalid_file_name", "文件名无效")
@@ -666,13 +671,18 @@ func (a *App) storeFile(ctx context.Context, ownerID, name, mediaType string, up
 		return StoredFile{}, err
 	}
 	defer os.Remove(temp)
+	a.folderMu.Lock()
+	defer a.folderMu.Unlock()
+	if _, err = folderPath(ctx, a.DB, "files", folderID); err != nil {
+		return StoredFile{}, err
+	}
 	path := filepath.Join(a.filesDir(), id+".bin")
 	if err = os.Rename(temp, path); err != nil {
 		return StoredFile{}, Error(500, "storage_unavailable", "无法保存上传文件")
 	}
 	now := time.Now().UTC()
 	item := StoredFile{ID: id, Name: name, OwnerID: ownerID, Size: size, SHA256: sum, MediaType: mediaType, CreatedAt: now, UpdatedAt: now}
-	if _, err = a.DB.ExecContext(ctx, `INSERT INTO files(id,name,path,owner_id,size,sha256,media_type,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, name, path, ownerID, size, sum, mediaType, now, now); err != nil {
+	if _, err = a.DB.ExecContext(ctx, `INSERT INTO files(id,name,path,owner_id,size,sha256,media_type,created_at,updated_at,folder_id) VALUES(?,?,?,?,?,?,?,?,?,?)`, id, name, path, ownerID, size, sum, mediaType, now, now, folderID); err != nil {
 		_ = os.Remove(path)
 		return StoredFile{}, err
 	}

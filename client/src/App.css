@@ -36,6 +36,10 @@ button:focus-visible, a:focus-visible { outline: 2px solid #0066ff; outline-offs
 .app-shell { height: 100%; min-height: 0; overflow: hidden; }
 .app-sider { border-right: 1px solid var(--rd-line); }
 .app-sider .ant-layout-sider-children { display: flex; flex-direction: column; }
+button.brand { width:100%; border:0; background:transparent; font-family:inherit; cursor:pointer; }
+button.brand:disabled { cursor:default; }
+.task-location.ant-segmented { background:#eef0f3; color:#586171; }
+.task-location.ant-segmented .ant-segmented-item-selected { color:#252b35; background:#fff; }
 .brand { display: flex; align-items: center; gap: 8px; height: 64px; flex-shrink: 0; padding: 14px; white-space: nowrap; color: var(--rd-heading); font-size: 15px; font-weight: 700; }
 .brand img { width: 32px; height: 32px; object-fit: contain; }
 .side-menu { flex: 1; min-height: 0; overflow: auto; border-inline-end: 0 !important; padding: 4px 0 18px; }
@@ -44,7 +48,10 @@ button:focus-visible, a:focus-visible { outline: 2px solid #0066ff; outline-offs
 :where(*) { scrollbar-width: thin; scrollbar-color: var(--rd-scrollbar-thumb) transparent; }
 .side-menu { --rd-scrollbar-thumb: transparent; scrollbar-gutter: stable; }
 .app-sider:hover .side-menu, .mobile-menu-drawer:hover .side-menu, .side-menu:focus-visible, .side-menu:has(:focus-visible) { --rd-scrollbar-thumb: #b8c1ce; }
-.ant-table-wrapper .ant-table-body { overflow-y: auto !important; scrollbar-gutter: stable; }
+/* Chromium excludes an empty stable gutter from sticky end offsets only with
+   overflow-y: scroll. Keep Ant's native scroll mode for right-fixed columns. */
+.ant-table-wrapper .ant-table-body { scrollbar-gutter: stable; }
+.ant-table-wrapper .ant-table:not(.ant-table-has-fix-end) > .ant-table-container > .ant-table-body { overflow-y: auto !important; }
 /* Explicit dimensions also keep overflowing table scrollbars visible in macOS WebKit. */
 @supports selector(::-webkit-scrollbar) {
   :where(*) { scrollbar-width: auto; scrollbar-color: auto; }
@@ -66,6 +73,17 @@ button:focus-visible, a:focus-visible { outline: 2px solid #0066ff; outline-offs
 .monaco-scrollable-element > .scrollbar.horizontal > .slider { height: var(--rd-scrollbar-size) !important; }
 .side-menu .ant-menu-item-group-title { font-size: 11px; letter-spacing: .06em; padding: 16px 20px 6px; color: #8795b0; }
 .side-menu .ant-menu-submenu-title, .side-menu .ant-menu-item { font-size: 13px; }
+.ant-menu .ant-menu-item-icon.side-menu-icon { font-size: 16px; min-width: 16px; color: #8492ad; }
+.ant-menu-sub .ant-menu-item-icon.side-menu-icon { font-size: 12px; min-width: 12px; }
+.ant-menu .side-menu-icon.ant-menu-item-icon + .ant-menu-title-content { margin-inline-start: 10px; }
+.ant-menu-sub .side-menu-icon.ant-menu-item-icon + .ant-menu-title-content { margin-inline-start: 6px; }
+.ant-menu .ant-menu-item-selected > .side-menu-icon,
+.ant-menu .ant-menu-submenu-selected > .ant-menu-submenu-title > .side-menu-icon { color: #2f6bff; }
+.side-menu-code { color: var(--rd-muted); font-variant-numeric: tabular-nums; margin-inline-end: 4px; }
+.resource-search-results { margin-top: 8px; max-height: 50dvh; overflow: auto; }
+.resource-search-results button { display: block; width: 100%; text-align: left; color: var(--rd-text); background: transparent; border: 0; padding: 8px; font: inherit; cursor: pointer; overflow-wrap: anywhere; }
+.resource-search-results button:hover, .resource-search-results button:focus-visible { background: #eaf1ff; color: #2563eb; }
+.side-menu-label { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .side-menu.ant-menu-inline-collapsed .ant-menu-item-group-title { padding-inline: 0; font-size: 0; height: 12px; }
 .header-menu-toggle { width: 34px; height: 34px; flex-shrink: 0; font-size: 16px; }
 .main-layout { min-width: 0; min-height: 0; height: 100%; }
@@ -120,6 +138,14 @@ button:focus-visible, a:focus-visible { outline: 2px solid #0066ff; outline-offs
 .ant-modal .ant-modal-container { display: flex; flex-direction: column; max-height: calc(100dvh - 48px); overflow: hidden; }
 .ant-modal .ant-modal-body { min-height: 0; overflow: auto; overscroll-behavior: contain; }
 .ant-modal .ant-modal-header, .ant-modal .ant-modal-footer { flex-shrink: 0; }
+.ant-modal.table-structure-modal .ant-modal-container { max-height: min(80dvh, 100dvh - 48px); }
+.table-structure-modal .ant-modal-body { overflow: hidden; }
+.table-structure-modal :is(.ant-modal-body, .ant-table-wrapper, .ant-table-wrapper > .ant-spin, .ant-spin-container, .ant-table, .ant-table-container) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+.table-structure-modal .ant-table-header { flex-shrink: 0; }
 .ant-modal .ant-modal-confirm-body-wrapper { display: flex; flex-direction: column; min-height: 0; }
 .ant-modal .ant-modal-confirm-content { overflow: auto; max-height: calc(100dvh - 220px); }
 .toolbar-spacer { flex: 1; }

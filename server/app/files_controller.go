@@ -19,16 +19,20 @@ type ListDataFilesRes struct {
 	Items []DataFile `json:"items"`
 }
 type CreateDataFileReq struct {
-	g.Meta   `path:"/api/v1/data-files" method:"post" tags:"Data files" summary:"Create encrypted database"`
-	Name     string `json:"name" v:"required"`
-	Password string `json:"password"`
+	DatabaseName string `json:"databaseName" p:"databaseName" v:"length:0,100"`
+	Remark       string `json:"remark" p:"remark" v:"length:0,500"`
+	g.Meta       `path:"/api/v1/data-files" method:"post" tags:"Data files" summary:"Create encrypted database"`
+	Name         string `json:"name" v:"required"`
+	Password     string `json:"password"`
 }
 type CreateDataFileRes struct{ DataFile }
 type UploadDataFileReq struct {
-	g.Meta   `path:"/api/v1/data-files/upload" method:"post" mime:"multipart/form-data" tags:"Data files" summary:"Upload encrypted database"`
-	Name     string            `p:"name" v:"required"`
-	Password string            `p:"password" v:"required"`
-	File     *ghttp.UploadFile `p:"file" type:"file" v:"required"`
+	DatabaseName string `json:"databaseName" p:"databaseName" v:"length:0,100"`
+	Remark       string `json:"remark" p:"remark" v:"length:0,500"`
+	g.Meta       `path:"/api/v1/data-files/upload" method:"post" mime:"multipart/form-data" tags:"Data files" summary:"Upload encrypted database"`
+	Name         string            `p:"name" v:"required"`
+	Password     string            `p:"password" v:"required"`
+	File         *ghttp.UploadFile `p:"file" type:"file" v:"required"`
 }
 type UploadDataFileRes struct{ DataFile }
 type DataFilePasswordReq struct {
@@ -86,6 +90,7 @@ type DeleteConnectionRes struct {
 }
 
 type UploadFileReq struct {
+	FolderID  string `p:"folderId"`
 	g.Meta    `path:"/api/v1/files" method:"post" mime:"multipart/form-data" tags:"Files" summary:"Upload file"`
 	Name      string            `p:"name"`
 	MediaType string            `p:"mediaType"`
@@ -154,7 +159,7 @@ func (c *FilesController) CreateDataFile(ctx context.Context, req *CreateDataFil
 		return nil, err
 	}
 	start := time.Now()
-	item, err := c.App.createDataFile(ctx, user.ID, req.Name, req.Password)
+	item, err := c.App.createDataFile(ctx, user.ID, req.Name, req.Password, strings.TrimSpace(req.DatabaseName), strings.TrimSpace(req.Remark))
 	outcome := "success"
 	if err != nil {
 		outcome = "failed"
@@ -175,7 +180,7 @@ func (c *FilesController) UploadDataFile(ctx context.Context, req *UploadDataFil
 		return nil, Error(400, "file_required", "请选择数据库文件")
 	}
 	start := time.Now()
-	item, err := c.App.registerUploadedDatabase(ctx, user.ID, req.Name, req.Password, req.File.FileHeader)
+	item, err := c.App.registerUploadedDatabase(ctx, user.ID, req.Name, req.Password, strings.TrimSpace(req.DatabaseName), strings.TrimSpace(req.Remark), req.File.FileHeader)
 	outcome := "success"
 	if err != nil {
 		outcome = "failed"
@@ -354,7 +359,12 @@ func (c *FilesController) UploadFile(ctx context.Context, req *UploadFileReq) (*
 	if mediaType == "" {
 		mediaType = "application/octet-stream"
 	}
-	item, err := c.App.storeFile(ctx, user.ID, name, mediaType, req.File.FileHeader)
+	if req.FolderID != "" {
+		if _, err = RequirePage(ctx, "files.read", "files"); err != nil {
+			return nil, err
+		}
+	}
+	item, err := c.App.storeFile(ctx, user.ID, name, mediaType, req.File.FileHeader, req.FolderID)
 	if err != nil {
 		return nil, safePublicError(err, "上传文件失败")
 	}
@@ -369,7 +379,7 @@ func (c *FilesController) UploadImport(ctx context.Context, req *UploadImportReq
 	if req.File == nil || req.File.FileHeader == nil || !strings.EqualFold(filepath.Ext(req.File.Filename), ".csv") {
 		return nil, Error(400, "csv_required", "导入上传仅支持 CSV 文件")
 	}
-	item, err := c.App.storeFile(ctx, user.ID, req.File.Filename, importCSVMediaType, req.File.FileHeader)
+	item, err := c.App.storeFile(ctx, user.ID, req.File.Filename, importCSVMediaType, req.File.FileHeader, "")
 	if err != nil {
 		return nil, safePublicError(err, "上传导入文件失败")
 	}
@@ -492,4 +502,27 @@ func (c *FilesController) DeleteFile(ctx context.Context, req *DeleteFileReq) (*
 		return nil, safePublicError(err, "删除文件失败")
 	}
 	return &DeleteFileRes{Deleted: true}, nil
+}
+
+type DatabaseDetailsReq struct {
+	g.Meta       `path:"/api/v1/data-files/{id}/details" method:"patch" tags:"Data files"`
+	ID           string `json:"id" in:"path" v:"required"`
+	DatabaseName string `json:"databaseName" v:"length:0,100"`
+	Remark       string `json:"remark" v:"length:0,500"`
+}
+
+func (c *FilesController) DatabaseDetails(ctx context.Context, r *DatabaseDetailsReq) (*Empty, error) {
+	u, e := RequirePage(ctx, "datasets.manage", "databases")
+	if e != nil {
+		return nil, e
+	}
+	item, e := c.App.dataFile(ctx, r.ID)
+	if e != nil {
+		return nil, e
+	}
+	if !canAccessDataFile(u, item) {
+		return nil, Error(403, "forbidden", "无权修改此数据库")
+	}
+	_, e = c.App.DB.ExecContext(ctx, "UPDATE data_files SET database_name=?,remark=? WHERE id=?", strings.TrimSpace(r.DatabaseName), strings.TrimSpace(r.Remark), r.ID)
+	return &Empty{}, e
 }

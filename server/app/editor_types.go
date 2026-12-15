@@ -40,6 +40,7 @@ type ReportField struct {
 }
 
 type ReportConfig struct {
+	DataPermission *ReportDataPermission `json:"dataPermission,omitempty"`
 	ResourcePolicy
 	Source            *EditorSource `json:"source,omitempty"`
 	Fields            []ReportField `json:"fields,omitempty"`
@@ -148,8 +149,9 @@ type H5Config struct {
 // Extra result members are additive; definitionId clients still receive the
 // same fields/rows/total wire shape they used before the editor migration.
 type ResourceDataResult struct {
+	BoundValues map[string]string `json:"boundValues,omitempty"`
 	QueryResult
-	Summary    map[string]any         `json:"summary,omitempty"`
+
 	RowTokens  []string               `json:"rowTokens,omitempty"`
 	Categories []string               `json:"categories,omitempty"`
 	Series     []DashboardSeries      `json:"series,omitempty"`

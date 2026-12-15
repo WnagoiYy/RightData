@@ -215,7 +215,7 @@ function WorkflowCanvasInner({
           </div>
           <div className="workflow-library-search">
             <SearchOutlined />
-            <Input aria-label="搜索节点" bordered={false} value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索节点、数据源、脚本" />
+            <Input aria-label="搜索节点" variant="borderless" value={query} onChange={event => setQuery(event.target.value)} placeholder="搜索节点、数据源、脚本" />
           </div>
           <div className="workflow-library-list">
             {Object.keys(groupedDefinitions).length ? Object.entries(groupedDefinitions).map(([category, items]) => (

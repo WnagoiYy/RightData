@@ -17,7 +17,6 @@ var clientEventUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9
 
 type ClientEventInput struct {
 	EventID    string
-	InstanceID string
 	OccurredAt string
 	Category   string
 	Action     string
@@ -40,7 +39,6 @@ type ClientReport struct {
 }
 
 type clientEventFingerprint struct {
-	InstanceID string `json:"instanceId"`
 	OccurredAt string `json:"occurredAt"`
 	Category   string `json:"category"`
 	Action     string `json:"action"`
@@ -48,13 +46,10 @@ type clientEventFingerprint struct {
 	Outcome    string `json:"outcome"`
 }
 
-func validateClientEventInput(instanceID string, input ClientEventInput) (ClientEventInput, time.Time, string, error) {
+func validateClientEventInput(input ClientEventInput) (ClientEventInput, time.Time, string, error) {
 	input.EventID = strings.ToLower(input.EventID)
 	if !clientEventUUID.MatchString(input.EventID) {
 		return input, time.Time{}, "", Error(400, "invalid_event_id", "eventId 必须是规范 UUID")
-	}
-	if input.InstanceID == "" || len(input.InstanceID) > 128 || input.InstanceID != instanceID {
-		return input, time.Time{}, "", Error(409, "instance_mismatch", "事件不属于当前服务实例")
 	}
 	if !utf8.ValidString(input.TargetID) || len(input.TargetID) > 100 {
 		return input, time.Time{}, "", Error(400, "invalid_event_target", "事件目标无效")
@@ -83,7 +78,6 @@ func validateClientEventInput(instanceID string, input ClientEventInput) (Client
 		return input, time.Time{}, "", Error(400, "invalid_client_event", "不支持的客户端事件结果")
 	}
 	fingerprintBody, _ := json.Marshal(clientEventFingerprint{
-		InstanceID: input.InstanceID,
 		OccurredAt: occurredAt.Format(time.RFC3339Nano),
 		Category:   input.Category,
 		Action:     input.Action,
@@ -98,7 +92,7 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 	if user == nil || user.Disabled {
 		return ClientEventReceipt{}, Error(401, "unauthenticated", "请先登录")
 	}
-	input, occurredAt, fingerprint, err := validateClientEventInput(a.InstanceID, input)
+	input, occurredAt, fingerprint, err := validateClientEventInput(input)
 	if err != nil {
 		return ClientEventReceipt{}, err
 	}
@@ -114,7 +108,14 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 		Scan(&existingFingerprint, &receipt.ReceivedAt, &receipt.Applied)
 	if err == nil {
 		if existingFingerprint != fingerprint {
-			return ClientEventReceipt{}, Error(409, "event_id_conflict", "eventId 已用于不同的事件内容")
+			// Older receipts hashed a retired routing field. Compare the canonical event before rejecting a retry.
+			var same bool
+			if err := tx.QueryRowContext(ctx, `SELECT occurred_at=? AND category=? AND action=? AND target_id=? AND outcome=? FROM rdlog.main.client_events WHERE actor_id=? AND event_id=?`, occurredAt.Format(time.RFC3339Nano), input.Category, input.Action, input.TargetID, input.Outcome, user.ID, input.EventID).Scan(&same); err != nil {
+				return ClientEventReceipt{}, err
+			}
+			if !same {
+				return ClientEventReceipt{}, Error(409, "event_id_conflict", "eventId 已用于不同的事件内容")
+			}
 		}
 		receipt.EventID = input.EventID
 		return receipt, nil
@@ -162,8 +163,8 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 		}
 	}
 	auditID := NewID()
-	_, err = tx.ExecContext(ctx, `INSERT INTO rdlog.main.client_events(actor_id,event_id,fingerprint,instance_id,category,action,target_id,outcome,occurred_at,received_at,applied,audit_id,actor_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		user.ID, input.EventID, fingerprint, input.InstanceID, input.Category, input.Action, input.TargetID, input.Outcome, occurredAt.Format(time.RFC3339Nano), receivedAt, applied, auditID, actorName)
+	_, err = tx.ExecContext(ctx, `INSERT INTO rdlog.main.client_events(actor_id,event_id,fingerprint,category,action,target_id,outcome,occurred_at,received_at,applied,audit_id,actor_name) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`,
+		user.ID, input.EventID, fingerprint, input.Category, input.Action, input.TargetID, input.Outcome, occurredAt.Format(time.RFC3339Nano), receivedAt, applied, auditID, actorName)
 	if err != nil {
 		return ClientEventReceipt{}, err
 	}

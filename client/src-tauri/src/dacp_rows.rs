@@ -244,6 +244,7 @@ fn request(template: &Value, market: &str, env: &str, sql: String) -> Value {
 async fn fetch_with<F, Fut, Check, Status>(
     body: Value,
     sql: String,
+    direct_preview: bool,
     mut send: F,
     mut check_session: Check,
 ) -> Result<Value>
@@ -263,6 +264,11 @@ where
         // Restart metadata and payload together. Never reuse the previous
         // schema after failover or merge partial results across environments.
         let attempt = async {
+            if direct_preview {
+                let mut page = request(&body, market, env, query.source.to_string());
+                page["limit"] = json!(limit.min(100));
+                return send(page).await;
+            }
             let meta_sql = format!(
                 "SELECT * FROM (\n{}\n) AS __dacp_metadata LIMIT 0",
                 query.source
@@ -313,9 +319,19 @@ where
 }
 
 pub(crate) async fn fetch(credential: &str, body: Value, sql: String) -> Result<Value> {
+    fetch_mode(credential, body, sql, false).await
+}
+
+pub(crate) async fn fetch_mode(
+    credential: &str,
+    body: Value,
+    sql: String,
+    direct_preview: bool,
+) -> Result<Value> {
     fetch_with(
         body,
         sql,
+        direct_preview,
         |body| fetch_dacp_page(credential, body),
         || check_dacp_session(credential),
     )
@@ -326,6 +342,24 @@ pub(crate) async fn fetch(credential: &str, body: Value, sql: String) -> Result<
 mod tests {
     use super::*;
     use std::future::ready;
+
+    #[tokio::test]
+    async fn ordinary_preview_sends_only_the_original_query() {
+        let result = fetch_with(
+            original(),
+            "SELECT 1 AS id".into(),
+            true,
+            |body| {
+                assert_eq!(body["runSql"], "SELECT 1 AS id");
+                assert!(body["limit"].as_u64().unwrap() <= 100);
+                ready(Ok(json!({"rows":[{"id":1}]})))
+            },
+            || ready(Ok(())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["rows"][0]["id"], 1);
+    }
 
     fn page(payload: &str, n: usize) -> Value {
         json!({"rows":[{"__dacp_payload":payload,"__dacp_rows":n,"__dacp_bytes":payload.len(),
@@ -414,6 +448,7 @@ mod tests {
         let result = fetch_with(
             original(),
             "SELECT 1 AS id".into(),
+            false,
             |body| {
                 let sql = body["runSql"].as_str().unwrap();
                 let pack = sql.contains("LISTAGG");
@@ -464,6 +499,7 @@ mod tests {
             let result = fetch_with(
                 original(),
                 "SELECT 1".into(),
+                false,
                 |_| {
                     calls += 1;
                     ready(Err(TransportError::validation(reason, "错误")))

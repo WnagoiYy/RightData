@@ -47,7 +47,7 @@ export async function withPhoneFixture(mode, run) {
   });
   let tunnel;
   try {
-    const [, port, instanceId] = await waitFor(/^(?:DESKTOP|NETWORK)_READY http:\/\/127\.0\.0\.1:(\d+) (\S+)$/);
+    const [, port] = await waitFor(/^(?:DESKTOP|NETWORK)_READY http:\/\/127\.0\.0\.1:(\d+)$/);
     const listener = createServer().listen(0, '127.0.0.1');
     await once(listener, 'listening');
     const local = listener.address().port;
@@ -57,7 +57,7 @@ export async function withPhoneFixture(mode, run) {
     const probe = async () => {
       const reply = await fetch(base + '/api/probe', { redirect: 'error', signal: AbortSignal.timeout(5000) });
       const { data } = await reply.json();
-      assert.equal(data.instanceId, instanceId);
+      assert.equal(data.ready, true);
       assert.equal(data.ready, true);
     };
     for (let i = 0; ; i++) {

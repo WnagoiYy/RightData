@@ -1,3 +1,4 @@
+import { StringPicker } from '../../components/StringPicker';
 import { Failure } from '../../components/Feedback'
 import { useEffect, useMemo, useState } from 'react'
 import { Alert, Button, Checkbox, Empty, Input, InputNumber, Select, Space, Switch } from 'antd'
@@ -52,7 +53,7 @@ function Parameters({ value, bindings, onChange }: {
   const defaultControl = (parameter: ResourceParameter, index: number) => {
     const setDefault = (defaultValue: unknown) => update(index, { defaultValue })
     if (parameter.type === 'number') return <InputNumber aria-label={`默认值 ${parameter.label || parameter.key}`} value={typeof parameter.defaultValue === 'number' ? parameter.defaultValue : undefined} placeholder="默认值" onChange={setDefault} />
-    if (parameter.type === 'date') return <Input aria-label={`默认值 ${parameter.label || parameter.key}`} type="date" value={typeof parameter.defaultValue === 'string' ? parameter.defaultValue : ''} onChange={(event) => setDefault(event.target.value)} />
+    if (parameter.type === 'date' || parameter.type === 'month') return <StringPicker aria-label={`默认值 ${parameter.label || parameter.key}`} type={parameter.type} value={typeof parameter.defaultValue === 'string' ? parameter.defaultValue : ''} onChange={setDefault} />
     if (parameter.type === 'select' || parameter.type === 'multiSelect') return <Select aria-label={`默认值 ${parameter.label || parameter.key}`} allowClear mode={parameter.type === 'multiSelect' ? 'multiple' : undefined} value={parameter.defaultValue as string | string[] | undefined} options={(parameter.options ?? []).map((option) => ({ value: option, label: option }))} placeholder="默认值" onChange={setDefault} />
     return <Input aria-label={`默认值 ${parameter.label || parameter.key}`} value={typeof parameter.defaultValue === 'string' ? parameter.defaultValue : ''} placeholder="默认值" onChange={(event) => setDefault(event.target.value)} />
   }

@@ -2,7 +2,8 @@ import { useRef } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { monaco } from '../../lib/monaco'
 
-export default function SqlEditor({ value, onChange, onExecute }: {
+export default function SqlEditor({ value, onChange, onExecute, label = 'SQL 查询编辑器' }: {
+  label?: string
   value: string
   onChange: (value: string) => void
   onExecute: () => void
@@ -26,7 +27,7 @@ export default function SqlEditor({ value, onChange, onExecute }: {
     onMount={mount}
     loading={<div className="rd-sql-loading">正在加载编辑器…</div>}
     options={{
-      ariaLabel: 'SQL 查询编辑器',
+      ariaLabel: label,
       automaticLayout: true,
       fontFamily: '"Cascadia Code", "SFMono-Regular", Consolas, monospace',
       fontSize: 13,

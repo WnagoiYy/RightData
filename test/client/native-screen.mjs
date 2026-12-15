@@ -96,7 +96,7 @@ try {
   serviceWasEnabled = (await invoke('network_service_get_state')).enabled;
   originalSettings = (await invoke('transport_get_state')).settings;
   if (!serviceWasEnabled) await invoke('network_service_set_enabled', { enabled: true });
-  await invoke('transport_configure', { serverUrl: backend.address, discoveryUrl: null, allowPublicRelay: false, rebindInstance: true });
+  await invoke('transport_configure', { serverUrl: backend.address, discoveryUrl: null, allowPublicRelay: false });
   await invoke('auth_login', { username: backend.username, password: backend.password, remember: false });
   const adminSession = await admin('POST', '/api/v1/auth/login', { username: backend.username, password: backend.password, remember: false });
   adminToken = adminSession.accessToken;
@@ -169,7 +169,7 @@ try {
 
   const state = await invoke('transport_get_state');
   const digest = value => createHash('sha256').update(value).digest('hex');
-  const cachedJson = path.join(nativeSession.runtime, 'state/screens', digest(state.settings.boundInstanceId), digest(ids.screen), '1.0.0', version1.sha256, 'content/fixture.json');
+  const cachedJson = path.join(nativeSession.runtime, 'state/screens', digest(state.settings.serverUrl.replace(/\/$/, '')), digest(ids.screen), '1.0.0', version1.sha256, 'content/fixture.json');
   assert.equal(JSON.parse(await readFile(cachedJson, 'utf8')).version, '1.0.0');
   await writeFile(cachedJson, '{"version":"tampered"}');
   assert.notEqual(await protocolStatus(`${ordinary.baseUrl}fixture.json`), 200);
@@ -247,7 +247,7 @@ try {
     await admin('POST', '/api/v1/auth/logout', {}).catch(() => {});
   }
   await invoke('auth_logout').catch(() => {});
-  if (originalSettings) await invoke('transport_configure', { ...originalSettings, rebindInstance: true }).catch(() => {});
+  if (originalSettings) await invoke('transport_configure', { ...originalSettings }).catch(() => {});
   if (serviceWasEnabled === false) await invoke('network_service_set_enabled', { enabled: false }).catch(() => {});
   await page.reload().catch(() => {});
   await browser.close();

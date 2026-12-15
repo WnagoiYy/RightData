@@ -130,22 +130,26 @@ func TestEditorReportScopeSummaryMaintenanceAndTokens(t *testing.T) {
 		return r
 	}
 	result := query()
-	if result.Total != 2 || len(result.Rows) != 1 || fmt.Sprint(result.Summary["amount"]) != "40.25" || len(result.RowTokens) != 1 {
+	wire, marshalErr := json.Marshal(result)
+	if marshalErr != nil || strings.Contains(string(wire), `"summary":`) {
+		t.Fatal("report response must not include server aggregates")
+	}
+	if result.Total != 2 || len(result.Rows) != 1 || len(result.RowTokens) != 1 {
 		t.Fatalf("unpaged summary or tokens incorrect: %#v", result)
 	}
 	if _, exists := result.Rows[0]["id"]; exists {
 		t.Fatal("hidden key leaked into report projection")
 	}
 	filtered, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "editor-report", Params: map[string]any{"amount": []any{"20", "40"}}})
-	if err != nil || filtered.Total != 1 || fmt.Sprint(filtered.Summary["amount"]) != "30" {
+	if err != nil || filtered.Total != 1 {
 		t.Fatalf("range filter failed: %#v %v", filtered, err)
 	}
 	pastEnd, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "editor-report", Offset: 99, Limit: 1})
-	if err != nil || pastEnd.Total != 2 || len(pastEnd.Rows) != 0 || fmt.Sprint(pastEnd.Summary["amount"]) != "40.25" {
+	if err != nil || pastEnd.Total != 2 || len(pastEnd.Rows) != 0 {
 		t.Fatalf("off-page totals: %#v %v", pastEnd, err)
 	}
 	empty, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "editor-report", Params: map[string]any{"amount": []any{"50", "70"}}})
-	if err != nil || empty.Total != 0 || len(empty.Rows) != 0 || len(empty.Summary) != 1 || empty.Summary["amount"] != nil {
+	if err != nil || empty.Total != 0 || len(empty.Rows) != 0 {
 		t.Fatalf("empty result must retain SQL NULL: %#v %v", empty, err)
 	}
 	mutate := func(key, token string, values map[string]any) (*app.MutationResult, error) {

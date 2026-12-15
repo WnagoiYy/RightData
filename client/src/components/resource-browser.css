@@ -1,0 +1,104 @@
+.rb-browser,
+.rb-main,
+.rb-main > aside {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+}
+.rb-browser {
+  flex: 1;
+  flex-direction: column;
+  gap: 14px;
+  height: 100%;
+}
+.rb-main {
+  flex: 1;
+  gap: 14px;
+}
+.rb-main > aside {
+  flex: none;
+  max-width: 36%;
+  position: relative;
+  flex-direction: column;
+  background: var(--rd-surface);
+  border: 1px solid var(--rd-line);
+  border-radius: 8px;
+  padding: 10px;
+  gap: 3px;
+}
+.rb-main > aside > .ant-btn {
+  justify-content: flex-start;
+}
+.rb-main > aside > .active,
+.rb-browser .is-drop,
+.rb-picker .is-drop {
+  color: var(--rd-primary);
+  background: #eaf2ff;
+}
+.rb-resize {
+  position: absolute;
+  right: -8px;
+  top: 0;
+  bottom: 0;
+  width: 12px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.rb-tree {
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--rd-line);
+  overflow: auto;
+  flex: 1;
+}
+.rb-tree .ant-tree-title, .rb-picker .ant-tree-title { display: block; }
+.rb-node {
+  position: relative;
+  pointer-events: auto;
+  display: flex;
+  gap: 7px;
+  align-items: center;
+  white-space: nowrap;
+  min-height: 28px;
+}
+.rb-node .anticon,
+.rb-folder .anticon {
+  color: #edac32;
+}
+.rb-picker {
+  height: min(45vh, 360px);
+  overflow: auto;
+}
+.rb-crumbs {
+  display: flex;
+  align-items: center;
+  overflow: auto;
+  max-width: 260px;
+  white-space: nowrap;
+}
+.rb-crumbs button {
+  background: none;
+  border: none;
+  color: var(--rd-primary);
+  font: inherit;
+  cursor: pointer;
+  padding: 4px;
+}
+.rb-crumbs > :not(:first-child)::before {
+  content: '/';
+  color: #99a6ba;
+  margin-right: 8px;
+}
+.rb-crumbs > :last-child {
+  color: inherit;
+}
+.rb-main .ant-table-cell-ellipsis .ant-btn {
+  max-width: 100%;
+}
+.rb-main .ant-table-cell-ellipsis .ant-btn > span:last-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.rb-main tr[draggable='true'] {
+  cursor: grab;
+}

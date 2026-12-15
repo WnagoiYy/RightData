@@ -284,6 +284,12 @@ func (c *AuthController) GetUser(ctx context.Context, r *GetUserReq) (*User, err
 	if err = c.App.resolveUserRoles(ctx, user); err != nil {
 		return nil, err
 	}
+	if current.ID == r.ID {
+		user.ProtectedProfileFields, err = c.App.protectedProfileFields(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return user, nil
 }
 
@@ -508,6 +514,18 @@ func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User,
 	profile, err = normalizedProfile(profile)
 	if err != nil {
 		return nil, err
+	}
+	if current.ID == r.ID {
+		locked, err := a.protectedProfileFields(ctx)
+		if err != nil {
+			return nil, err
+		}
+		before, after := reportProfile(existing.Username, profileValuesFromUser(existing)), reportProfile(existing.Username, profile)
+		for _, key := range locked {
+			if before[key] != after[key] {
+				return nil, Error(403, "protected_profile_field", "该字段用于报表数据权限，请联系用户管理员修改")
+			}
+		}
 	}
 	if err = a.ensureUniqueUserContact(ctx, r.ID, profile.Phone, profile.Email); err != nil {
 		return nil, err

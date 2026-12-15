@@ -334,6 +334,7 @@ impl Business {
             if let Some(object) = data.as_object_mut() {
                 object.remove("people");
                 object.remove("eligible");
+                object.remove("policy");
             }
         }
         if !search.is_empty()
@@ -413,7 +414,7 @@ mod tests {
         let state = AppState::new(root.clone()).unwrap();
         let server_url = std::env::var("RIGHTDATA_TEST_SERVER").unwrap();
         assert!(server_url.starts_with("http://127.0.0.1:"));
-        state.configure(ConfigureInput {server_url, discovery_url: None, rebind_instance: false}).await.unwrap();
+        state.configure(ConfigureInput {server_url, discovery_url: None}).await.unwrap();
         state.login(LoginInput {
             username: std::env::var("RIGHTDATA_TEST_USERNAME").unwrap(),
             password: std::env::var("RIGHTDATA_TEST_PASSWORD").unwrap(),

@@ -229,8 +229,8 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 		}
 	}
 	for _, item := range adminMenus.SystemItems {
-		if item.ID == "page:system-settings" && (!item.Hidden || item.Name != "系统设置") {
-			t.Fatalf("expected settings to be available outside the sidebar: %#v", item)
+		if item.ID == "page:system-settings" && (item.Hidden || item.Name != "系统设置") {
+			t.Fatalf("expected settings to be visible in the sidebar: %#v", item)
 		}
 		if (item.ID == "page:overview" || item.ID == "page:screens") && item.ParentID != "" {
 			t.Fatalf("expected a top-level menu: %#v", item)
@@ -474,182 +474,36 @@ func TestSystemMenuEditingAndDefaultScreenCAS(t *testing.T) {
 	screenAssertExecuteDenied(t, client, base, testSession.AccessToken, last.ID, "example-query-sales-orders")
 }
 
-func TestExistingInstanceOnlyBackfillsMissingSystemMenus(t *testing.T) {
-	screenSetDuckDBExtension(t)
-	dir := runtimeTempDir(t)
-	config := app.Config{DataDir: dir, AdminUsername: "admin", AdminPassword: testAdminPassword, TestPassword: "test-user-password-at-least-12", CookieSecure: false}
-	a, err := app.Open(testContext(t), config)
+func TestRestartPreservesEditedMenuAndRejectsOldSchema(t *testing.T) {
+	cfg := app.Config{DataDir: runtimeTempDir(t), AdminUsername: "admin", AdminPassword: testAdminPassword}
+	ctx := testContext(t)
+	a, err := app.Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	renames := map[string][2]string{
-		"group:admin":          {"系统管理", "权限管理"},
-		"group:config":         {"配置管理", "应用配置"},
-		"group:resources":      {"资源管理", "资源中心"},
-		"page:system-settings": {"系统配置", "系统设置"},
-	}
-	for id, names := range renames {
-		if got := bootstrapConfig(t, a, id, nil).Name; got != names[1] {
-			t.Fatalf("new instance %s = %q, want %q", id, got, names[1])
-		}
-		if _, err = a.DB.ExecContext(testContext(t), `UPDATE configs SET name=?,version=7 WHERE id=?`, names[0], id); err != nil {
-			t.Fatal(err)
-		}
-	}
-	var menu bootstrapMenuPolicy
-	bootstrapConfig(t, a, "page:screens", &menu)
-	menu.Enabled = false
-	menu.ParentID = "group:resources"
-	menu.Order = 777
-	body, _ := json.Marshal(menu)
-	if _, err = a.DB.ExecContext(testContext(t), `UPDATE configs SET name='保留的大屏入口',body=?,version=9 WHERE id='page:screens'`, string(body)); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = a.DB.ExecContext(testContext(t), `INSERT INTO configs(id,kind,name,body,owner_id,version,updated_at)
-		SELECT 'group:home','menu','数据工作台','{"system":true,"enabled":true}',owner_id,1,updated_at
-		FROM configs WHERE id='page:overview'`); err != nil {
-		t.Fatal(err)
-	}
-	if _, err = a.DB.ExecContext(testContext(t), `UPDATE configs SET
-		body=CAST(json_merge_patch(body, '{"parentId":"group:home"}') AS VARCHAR)
-		WHERE id IN ('page:overview','page:data','example-menu-sales-pulse')`); err != nil {
-		t.Fatal(err)
-	}
-	var initialTestID string
-	if err = a.DB.QueryRowContext(testContext(t), `SELECT id FROM users WHERE username='test'`).Scan(&initialTestID); err != nil {
+	if _, err = a.DB.Exec("UPDATE configs SET name='系统管理',version=7 WHERE id='group:admin'"); err != nil {
 		t.Fatal(err)
 	}
 	if err = a.Close(); err != nil {
 		t.Fatal(err)
 	}
-
-	restarted, err := app.Open(testContext(t), config)
+	a, err = app.Open(ctx, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for id, names := range renames {
-		got := bootstrapConfig(t, restarted, id, nil)
-		if got.Name != names[1] || got.Version != 7 {
-			t.Fatalf("migrated %s = %q v%d, want %q v7", id, got.Name, got.Version, names[1])
-		}
+	item := bootstrapConfig(t, a, "group:admin", nil)
+	if item.Name != "系统管理" || item.Version != 7 {
+		t.Error("重启改写了用户菜单")
 	}
-	if _, err = restarted.DB.ExecContext(testContext(t), `UPDATE configs SET name='业务配置' WHERE id='group:config'`); err != nil {
+	if _, err = a.DB.Exec("UPDATE metadata SET value='1' WHERE key='schema_version'"); err != nil {
 		t.Fatal(err)
 	}
-	var count int
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM users`).Scan(&count); err != nil || count != 2 {
-		t.Fatalf("fresh restart changed bootstrap user count: count=%d err=%v", count, err)
-	}
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM configs WHERE id='group:home'`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("retired menu group still exists: count=%d err=%v", count, err)
-	}
-	for id, parent := range map[string]string{"page:overview": "", "page:data": "group:data-management", "example-menu-sales-pulse": ""} {
-		var migrated bootstrapMenuPolicy
-		bootstrapConfig(t, restarted, id, &migrated)
-		if migrated.ParentID != parent {
-			t.Fatalf("incorrect parent after retiring group: %s = %q, want %q", id, migrated.ParentID, parent)
-		}
-	}
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM configs WHERE kind='role' AND id IN ('role:administrator','role:user')`).Scan(&count); err != nil || count != 2 {
-		t.Fatalf("fresh restart changed bootstrap roles: count=%d err=%v", count, err)
-	}
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM user_roles WHERE role_id IN ('role:administrator','role:user')`).Scan(&count); err != nil || count != 2 {
-		t.Fatalf("fresh restart changed bootstrap assignments: count=%d err=%v", count, err)
-	}
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM configs WHERE id IN ('example-query-sales-orders','example-screen-sales-pulse','example-screen-fulfillment-board','example-menu-sales-pulse','example-menu-fulfillment-board','system:screen-default')`).Scan(&count); err != nil || count != 6 {
-		t.Fatalf("fresh restart changed example configs: count=%d err=%v", count, err)
-	}
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM screen_publications WHERE screen_id IN ('example-screen-sales-pulse','example-screen-fulfillment-board')`).Scan(&count); err != nil || count != 2 {
-		t.Fatalf("fresh restart changed example publications: count=%d err=%v", count, err)
-	}
-	var defaultSetting struct {
-		ScreenID string `json:"screenId"`
-	}
-	defaultConfig := bootstrapConfig(t, restarted, "system:screen-default", &defaultSetting)
-	if defaultConfig.Kind != "settings" || defaultConfig.Version != 1 || defaultSetting.ScreenID != exampleSalesScreenID {
-		t.Fatalf("fresh restart changed default screen: %#v %#v", defaultConfig, defaultSetting)
-	}
-	var preserved bootstrapMenuPolicy
-	preservedConfig := bootstrapConfig(t, restarted, "page:screens", &preserved)
-	if preservedConfig.Name != "保留的大屏入口" || preservedConfig.Version != 10 || preserved.Enabled || preserved.ParentID != "" || preserved.Order != 777 {
-		t.Fatalf("system menu customization was overwritten on fresh restart: %#v %#v", preservedConfig, preserved)
-	}
-
-	var testID, exampleRaw string
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT id FROM users WHERE username='test'`).Scan(&testID); err != nil {
+	if err = a.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if testID != initialTestID {
-		t.Fatalf("test user identity changed across restart: %s != %s", testID, initialTestID)
-	}
-	if err = restarted.DB.QueryRowContext(testContext(t), `SELECT value FROM metadata WHERE key='example_dataset_v1'`).Scan(&exampleRaw); err != nil {
-		t.Fatal(err)
-	}
-	var example struct {
-		FileID       string `json:"fileId"`
-		ConnectionID string `json:"connectionId"`
-	}
-	if err = json.Unmarshal([]byte(exampleRaw), &example); err != nil {
-		t.Fatal(err)
-	}
-	statements := []struct {
-		query string
-		args  []any
-	}{
-		{`DELETE FROM user_roles WHERE user_id=?`, []any{testID}},
-		{`DELETE FROM grants WHERE user_id=?`, []any{testID}},
-		{`DELETE FROM users WHERE id=?`, []any{testID}},
-		{`DELETE FROM configs WHERE kind='role' OR id IN ('example-query-sales-orders','example-screen-sales-pulse','example-screen-fulfillment-board','example-menu-sales-pulse','example-menu-fulfillment-board','system:screen-default')`, nil},
-		{`DELETE FROM screen_publications`, nil},
-		{`DELETE FROM screen_versions`, nil},
-		{`DELETE FROM connections WHERE id=?`, []any{example.ConnectionID}},
-		{`DELETE FROM connections WHERE file_id='system'`, nil},
-		{`DELETE FROM data_files WHERE id=?`, []any{example.FileID}},
-		{`DELETE FROM configs WHERE id='page:data'`, nil},
-	}
-	for _, statement := range statements {
-		if _, err = restarted.DB.ExecContext(testContext(t), statement.query, statement.args...); err != nil {
-			t.Fatalf("prepare existing instance with %q: %v", statement.query, err)
-		}
-	}
-	if err = restarted.Close(); err != nil {
-		t.Fatal(err)
-	}
-
-	reopened, err := app.Open(testContext(t), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer reopened.Close()
-	if got := bootstrapConfig(t, reopened, "group:config", nil).Name; got != "业务配置" {
-		t.Fatalf("customized group name was overwritten: %q", got)
-	}
-	if err = reopened.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM connections WHERE file_id='system'`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("removed system connection was recreated: count=%d err=%v", count, err)
-	}
-	if err = reopened.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM users WHERE username='test'`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("existing instance received test user: count=%d err=%v", count, err)
-	}
-	if err = reopened.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM configs WHERE kind='role'`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("existing instance received bootstrap roles: count=%d err=%v", count, err)
-	}
-	if err = reopened.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM data_files WHERE id=?`, example.FileID).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("existing instance received example dataset again: count=%d err=%v", count, err)
-	}
-	if err = reopened.DB.QueryRowContext(testContext(t), `SELECT count(*) FROM configs WHERE id IN ('example-query-sales-orders','example-screen-sales-pulse','example-screen-fulfillment-board','example-menu-sales-pulse','example-menu-fulfillment-board','system:screen-default')`).Scan(&count); err != nil || count != 0 {
-		t.Fatalf("existing instance received example configs again: count=%d err=%v", count, err)
-	}
-
-	preserved = bootstrapMenuPolicy{}
-	preservedConfig = bootstrapConfig(t, reopened, "page:screens", &preserved)
-	if preservedConfig.Name != "保留的大屏入口" || preservedConfig.Version != 10 || preserved.Enabled || preserved.ParentID != "" || preserved.Order != 777 {
-		t.Fatalf("system menu customization was overwritten on restart: %#v %#v", preservedConfig, preserved)
-	}
-	var restored bootstrapMenuPolicy
-	restoredConfig := bootstrapConfig(t, reopened, "page:data", &restored)
-	if restoredConfig.Version != 1 || !restored.System || restored.Page != "data" || !restored.Enabled {
-		t.Fatalf("missing system menu was not restored: %#v %#v", restoredConfig, restored)
+	if a, err = app.Open(ctx, cfg); err == nil {
+		a.Close()
+		t.Fatal("不应打开旧版系统库")
 	}
 }
 
@@ -729,5 +583,35 @@ func TestBootstrapAvoidsConfiguredAdminUsernameCollision(t *testing.T) {
 	}
 	if len(profiles) != 2 || profiles["test"] != "管理员" || profiles["test-user"] != "测试用户" {
 		t.Fatalf("unexpected collision-safe bootstrap users: %#v", profiles)
+	}
+}
+
+func TestDataMenuOrder(t *testing.T) {
+	screenSetDuckDBExtension(t)
+	config := app.Config{DataDir: runtimeTempDir(t), AdminUsername: "admin", AdminPassword: testAdminPassword, TestPassword: "test-user-password-at-least-12"}
+	for i := 0; i < 3; i++ {
+		a, err := app.Open(testContext(t), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for n, key := range []string{"development", "import", "data", "collector", "dacp", "databases", "table-info"} {
+			var p bootstrapMenuPolicy
+			bootstrapConfig(t, a, "page:"+key, &p)
+			want := n + 1
+			if i > 0 && key == "data" {
+				want = 99
+			}
+			if p.Order != want || p.ParentID != "group:data-management" {
+				t.Errorf("pass %d: %s order=%d want %d", i, key, p.Order, want)
+			}
+		}
+		if i < 2 {
+			if _, err = a.DB.Exec("UPDATE configs SET body=CAST(json_merge_patch(body,json_object('order',99)) AS VARCHAR) WHERE id='page:data'"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = a.Close(); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

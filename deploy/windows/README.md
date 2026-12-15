@@ -74,13 +74,12 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
 {
   "serverUrl": "https://rightdata.example.internal",
   "discoveryUrl": "https://39.106.128.14",
-  "boundInstanceId": null,
   "allowPublicRelay": false,
   "enabled": true
 }
 ```
 
-业务地址和发现地址只能包含协议、主机及端口，不能包含账号、密码、业务路径、查询参数或片段。公网发现地址必须使用 HTTPS；只有本机回环发现地址允许 HTTP。首次探测成功后应用会保存服务实例标识，因此预置文件中的 `boundInstanceId` 应保持为 `null`。
+业务地址和发现地址只能包含协议、主机及端口，不能包含账号、密码、业务路径、查询参数或片段。公网发现地址必须使用 HTTPS；只有本机回环发现地址允许 HTTP。直连端和外网端使用相同的服务地址即可发现节点。
 
 服务已经安装时，优先通过客户端连接设置修改地址。部署工具直接更新 `network.json` 时必须以管理员身份先停止 `RightDataNetwork`，原子替换完整 JSON，再启动服务；不要在服务运行时分段写入文件。
 
@@ -94,7 +93,7 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass `
 `%ProgramData%\RightData\network` 不在程序安装目录内，升级和卸载均不会删除。这里包含：
 
 - `device.key`：iroh 设备身份；
-- `network.json`：业务地址、发现地址、已绑定的服务实例及网络开关；
+- `network.json`：业务地址、发现地址及网络开关；
 - `network.jsonl`：本机网络日志。
 
 因此覆盖升级会保留设备身份和连接设置。升级流程会先停止服务，再替换程序并启动服务，避免在运行中覆盖可执行文件。服务注册、控制 SID、数据目录 ACL 和固定名称的防火墙规则会在安装后重新校正。

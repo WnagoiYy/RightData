@@ -8,7 +8,6 @@ pub struct ConnectionSettings {
     pub server_url: String,
     pub discovery_url: Option<String>,
     pub allow_public_relay: bool,
-    pub bound_instance_id: Option<String>,
 }
 
 impl Default for ConnectionSettings {
@@ -17,7 +16,6 @@ impl Default for ConnectionSettings {
             server_url: crate::build_defaults::SERVER_URL.to_string(),
             discovery_url: Some(crate::build_defaults::DISCOVERY_URL.to_string()),
             allow_public_relay: false,
-            bound_instance_id: None,
         }
     }
 }
@@ -28,15 +26,12 @@ pub struct ConfigureInput {
     pub server_url: String,
     #[serde(default)]
     pub discovery_url: Option<String>,
-    #[serde(default)]
-    pub rebind_instance: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectionStatus {
     pub mode: ConnectionMode,
-    pub instance_id: Option<String>,
     pub api_version: Option<String>,
     pub ready: bool,
     pub peer_available: bool,
@@ -75,7 +70,6 @@ pub struct TransportStateView {
 #[serde(rename_all = "camelCase")]
 pub struct ProbeData {
     pub service: String,
-    pub instance_id: String,
     pub api_version: String,
     pub ready: bool,
 }

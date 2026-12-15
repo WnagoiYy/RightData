@@ -140,6 +140,9 @@ func (a *App) middleware() ghttp.HandlerFunc {
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
 			limit = 2 << 20
 		}
+		if path == packageRestore && r.Method == http.MethodPost {
+			limit = packageLimit + (1 << 20)
+		}
 		if r.ContentLength > limit {
 			writeError(r, Error(413, "payload_too_large", "请求内容超过大小限制"))
 			return
@@ -202,9 +205,13 @@ func (a *App) middleware() ghttp.HandlerFunc {
 			}
 			r.SetCtx(ctx)
 		}
-		if r.ContentLength > a.Config.MaxUploadBytes+(1<<20) {
+		if path != packageRestore && r.ContentLength > a.Config.MaxUploadBytes+(1<<20) {
 			writeError(r, Error(413, "payload_too_large", "上传内容超过大小限制"))
 			return
+		}
+		if path != packageDownload && path != packageRestore && path != "/api/probe" {
+			a.snapshotMu.RLock()
+			defer a.snapshotMu.RUnlock()
 		}
 		r.Middleware.Next()
 
@@ -217,7 +224,7 @@ func NewServer(a *App) *ghttp.Server {
 	s.SetDumpRouterMap(false)
 	s.SetAccessLogEnabled(false)
 	s.SetErrorLogEnabled(false)
-	s.SetClientMaxBodySize(a.Config.MaxUploadBytes + (1 << 20))
+	s.SetClientMaxBodySize(max(a.Config.MaxUploadBytes, int64(packageLimit)) + (1 << 20))
 	s.SetReadTimeout(60 * time.Second)
 	s.SetWriteTimeout(a.Config.TaskTimeout)
 	s.SetIdleTimeout(60 * time.Second)
@@ -229,6 +236,8 @@ func NewServer(a *App) *ghttp.Server {
 	s.GetOpenApi().Components.SecuritySchemes = goai.SecuritySchemes{"BearerAuth": {Value: &goai.SecurityScheme{Type: "http", Scheme: "bearer"}}}
 	s.GetOpenApi().Security = &goai.SecurityRequirements{{"BearerAuth": {}}}
 	s.BindMiddleware("/*", a.middleware())
+	s.BindHandler("GET:"+packageDownload, a.transferPackage)
+	s.BindHandler("POST:"+packageRestore, a.transferPackage)
 	s.BindHandler("GET:/api/swagger/assets/{name}", func(r *ghttp.Request) {
 		name := r.Get("name").String()
 		if name != "swagger-ui-bundle.js" && name != "swagger-ui.css" {
@@ -249,7 +258,7 @@ func NewServer(a *App) *ghttp.Server {
 	})
 	s.Group("/", func(group *ghttp.RouterGroup) {
 		group.Middleware(responseMiddleware)
-		group.Bind(&CollaborationController{App: a}, &SystemController{App: a}, &AuthController{App: a}, &ConfigController{App: a}, &OnlineLinkController{App: a}, &DataController{App: a}, &FilesController{App: a}, &JobsController{App: a}, &ResourceController{App: a}, &ScreensController{App: a}, &UpdatesController{App: a}, &CollectorController{App: a})
+		group.Bind(&FolderController{App: a}, &CollaborationController{App: a}, &SystemController{App: a}, &AuthController{App: a}, &ConfigController{App: a}, &OnlineLinkController{App: a}, &DataController{App: a}, &FilesController{App: a}, &JobsController{App: a}, &ResourceController{App: a}, &ScreensController{App: a}, &UpdatesController{App: a}, &CollectorController{App: a})
 	})
 	return s
 }
@@ -260,7 +269,6 @@ type ProbeReq struct {
 }
 type ProbeRes struct {
 	Service    string `json:"service"`
-	InstanceID string `json:"instanceId"`
 	APIVersion string `json:"apiVersion"`
 	Version    string `json:"version,omitempty"`
 	Ready      bool   `json:"ready"`
@@ -273,7 +281,7 @@ func (c *SystemController) Probe(ctx context.Context, r *ProbeReq) (*ProbeRes, e
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	err := c.App.DB.PingContext(ctx)
-	return &ProbeRes{Service: "RightData", InstanceID: c.App.InstanceID, APIVersion: "1", Version: ReleaseVersion, Ready: err == nil}, nil
+	return &ProbeRes{Service: "RightData", APIVersion: "1", Version: ReleaseVersion, Ready: err == nil}, nil
 }
 
 type HealthReq struct {

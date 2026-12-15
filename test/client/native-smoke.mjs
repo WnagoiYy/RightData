@@ -19,7 +19,7 @@ let resourceId;
 let menuId;
 try {
   await page.waitForFunction(() => !!window.__TAURI_INTERNALS__, { timeout: 20000 });
-  await invoke('transport_configure', { serverUrl: session.address, allowPublicRelay: false, rebindInstance: true });
+  await invoke('transport_configure', { serverUrl: session.address, allowPublicRelay: false });
   await invoke('auth_logout');
   await page.reload();
   await expect(page.getByRole('heading', { name: '用户登录' })).toBeVisible({ timeout: 30000 });

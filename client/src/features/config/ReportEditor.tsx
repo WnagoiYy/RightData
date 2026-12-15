@@ -1,3 +1,4 @@
+import { ReportDataPermissionEditor } from './ReportDataPermissionEditor'
 import { Failure } from '../../components/Feedback'
 import { useEffect, useRef, useState } from 'react'
 import { Checkbox, Empty, Input, InputNumber, Modal, Radio, Select, Space, Switch, Table, Tabs, Tag, Tooltip, type TableColumnsType } from 'antd'
@@ -38,7 +39,7 @@ export function ReportEditor(props: ReportEditorProps) {
       setSourceLoading(true)
       try {
         const result = await api.request<{ fields: SourceField[] }>(`/api/v1/datasets/${encodeURIComponent(source.datasetId)}/tables/${encodeURIComponent(source.table)}/schema`)
-        if (current === sequence.current) onChange({ ...currentValue.current, source, fields: result.fields.map(fieldFromColumn), primaryDefinitionId: '', definitionIds: [], maintenance: undefined, fixedFilters: [], sortRules: [] })
+        if (current === sequence.current) onChange({ ...currentValue.current, source, fields: result.fields.map(fieldFromColumn), primaryDefinitionId: '', definitionIds: [], maintenance: undefined, fixedFilters: [], sortRules: [], dataPermission: currentValue.current.dataPermission && { ...currentValue.current.dataPermission, rules: [] } })
       } catch (cause) { if (current === sequence.current) setSourceError(formatError(cause, '读取字段失败')) }
       finally { if (current === sequence.current) setSourceLoading(false) }
     }
@@ -78,7 +79,7 @@ export function ReportEditor(props: ReportEditorProps) {
       { key: 'basic', label: '基础信息' },
       { key: 'display', label: '字段显示' },
       { key: 'query', label: '查询与编辑' },
-      { key: 'sort-filter', label: '排序与过滤' },
+      { key: 'other', label: '其他设置' },
     ]} />
     <Failure error={sourceError} />
     <div hidden={activeTab !== 'basic'} className="rd-report-basic">
@@ -93,12 +94,16 @@ export function ReportEditor(props: ReportEditorProps) {
       {canDrillDown && <label className="rd-config-field rd-report-drill-target"><span>下钻报表</span><Select aria-label="下钻报表" allowClear showSearch optionFilterProp="label" value={drillDownReportId || undefined} options={resources.filter(item => item.kind === 'report' && item.body.enabled && (item.body as ReportBody).canSearch !== false && ((item.body as ReportBody).fields ?? []).some(field => field.searchType !== '无')).map(item => ({ value: item.id, label: item.name }))} onChange={id => onChange({ ...value, drillDownReportId: id, fields: fields.map(field => ({ ...field, drillDownField: '' })) })} /></label>}
       <Table className="rd-report-fields" rowKey="fieldName" size="small" dataSource={fields} columns={queryColumns} pagination={false} scroll={{ x: canDrillDown ? 1280 : 1050 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请在基础信息中选择数据表" /> }} />
     </div>
-    <div className="rd-report-sort-filter" hidden={activeTab !== 'sort-filter'}>
-      {legacy ? <LegacyReportSortEditor value={value} onChange={onChange} /> : <>
-        <section><strong>固定过滤</strong><ResourceFilterEditor fields={fieldOptions} value={value.fixedFilters ?? []} onChange={fixedFilters => onChange({ ...value, fixedFilters })} /></section>
-        <label className="rd-config-field"><span>默认排序</span><Select aria-label="默认排序" mode="multiple" value={value.sortRules ?? []} options={fieldOptions.flatMap(field => [{ value: `${field.value} asc`, label: `${field.label} ↑` }, { value: `${field.value} desc`, label: `${field.label} ↓` }])} onChange={sortRules => onChange({ ...value, sortRules })} /></label>
-      </>}
-    </div>
+    {activeTab === 'other' && (legacy
+      ? <LegacyReportSortEditor value={value} onChange={onChange} />
+      : !value.source?.table || !fields.length
+        ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="请在基础信息中选择数据表" />
+        : <div className="rd-report-other">
+          <div>
+            <label className="rd-report-sort"><span>默认排序</span><Select aria-label="默认排序" mode="multiple" allowClear showSearch optionFilterProp="label" placeholder="选择排序字段" value={value.sortRules ?? []} options={fieldOptions.flatMap(field => [{ value: `${field.value} asc`, label: `${field.label} ↑` }, { value: `${field.value} desc`, label: `${field.label} ↓` }])} onChange={sortRules => onChange({ ...value, sortRules })} /></label>
+            <section><strong>固定过滤</strong><ResourceFilterEditor fields={fieldOptions} value={value.fixedFilters ?? []} onChange={fixedFilters => onChange({ ...value, fixedFilters })} /></section>
+          </div>
+          <ReportDataPermissionEditor value={value} onChange={onChange} />
+        </div>)}
   </div>
 }
-

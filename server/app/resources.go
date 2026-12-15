@@ -98,7 +98,7 @@ func (a *App) resource(ctx context.Context, id string) (*SharedConfig, ResourceP
 	var body string
 	var policy ResourcePolicy
 	err := a.resourceByID.QueryRowContext(ctx, id).
-		Scan(&cfg.ID, &cfg.Kind, &cfg.Name, &body, &cfg.OwnerID, &cfg.Version, &cfg.UpdatedAt)
+		Scan(&cfg.ID, &cfg.Kind, &cfg.Name, &body, &cfg.OwnerID, &cfg.Version, &cfg.UpdatedAt, &cfg.ResourceCode)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, policy, Error(404, "resource_not_found", "资源不存在")
 	}
@@ -225,6 +225,7 @@ type MenuListReq struct {
 	ResourceID         string `json:"resourceId,omitempty" in:"query" v:"length:0,100"`
 }
 type MenuItem struct {
+	ResourceCode string `json:"resourceCode,omitempty"`
 	ID           string `json:"id"`
 	Name         string `json:"name"`
 	ParentID     string `json:"parentId"`
@@ -316,6 +317,7 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 			if !ok {
 				item = menuItem(menu)
 			}
+			item.ResourceCode = resources[menu.ResourceID].code
 			res.Items = append(res.Items, item)
 		}
 	}
@@ -338,6 +340,7 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 }
 
 type menuResource struct {
+	code                               string
 	kind                               string
 	hasSource, download, drill, mutate bool
 }
@@ -352,14 +355,14 @@ func (a *App) menuResources(ctx context.Context, candidates map[string][]menuRec
 	}
 	for len(ids) > 0 {
 		n := min(128, len(ids))
-		query := "SELECT id,kind,body FROM configs WHERE id IN (?" + strings.Repeat(",?", n-1) + ")"
+		query := "SELECT id,kind,body,COALESCE(n.code,'') FROM configs LEFT JOIN resource_numbers n ON n.resource_id=id WHERE id IN (?" + strings.Repeat(",?", n-1) + ")"
 		rows, err := a.DB.QueryContext(ctx, query, ids[:n]...)
 		if err != nil {
 			return nil, err
 		}
 		for rows.Next() {
-			var id, kind, body string
-			if err := rows.Scan(&id, &kind, &body); err != nil {
+			var id, kind, body, code string
+			if err := rows.Scan(&id, &kind, &body, &code); err != nil {
 				rows.Close()
 				return nil, err
 			}
@@ -371,7 +374,7 @@ func (a *App) menuResources(ctx context.Context, candidates map[string][]menuRec
 			if json.Unmarshal(raw, &policy) != nil || !policy.Enabled || validateDefinitionIDs(policy.DefinitionIDs) != nil {
 				continue
 			}
-			item := menuResource{kind: kind}
+			item := menuResource{kind: kind, code: code}
 			if permissions && kind == "report" {
 				var report ReportConfig
 				if json.Unmarshal(raw, &report) == nil && report.Source != nil {
@@ -392,7 +395,7 @@ func (a *App) menuResources(ctx context.Context, candidates map[string][]menuRec
 }
 
 func menuItem(menu menuRecord) MenuItem {
-	return MenuItem{ID: menu.ID, Name: menu.Name, ParentID: menu.ParentID, Order: menu.Order, ResourceID: menu.ResourceID, ResourceKind: menu.ResourceKind, System: menu.System, Page: menu.Page, Hidden: menu.Hidden || menu.Page == "agent" || menu.Page == "system-settings"}
+	return MenuItem{ID: menu.ID, Name: menu.Name, ParentID: menu.ParentID, Order: menu.Order, ResourceID: menu.ResourceID, ResourceKind: menu.ResourceKind, System: menu.System, Page: menu.Page, Hidden: menu.Hidden || menu.Page == "agent"}
 }
 
 type ResourceViewReq struct {
@@ -411,6 +414,32 @@ func (c *ResourceController) View(ctx context.Context, req *ResourceViewReq) (*R
 		return nil, err
 	}
 	res := &ResourceViewRes{SharedConfig: *cfg}
+	// The runtime only needs the switch. Exemptions may contain private profile values.
+	if cfg.Kind == "report" {
+		var body map[string]json.RawMessage
+		if err := json.Unmarshal(cfg.Body, &body); err != nil {
+			return nil, err
+		}
+		for key, raw := range body {
+			if !strings.EqualFold(key, "dataPermission") {
+				continue
+			}
+			var state struct {
+				Enabled bool `json:"enabled"`
+			}
+			if err := json.Unmarshal(raw, &state); err != nil {
+				return nil, err
+			}
+			body[key], err = json.Marshal(state)
+			if err != nil {
+				return nil, err
+			}
+			res.Body, err = json.Marshal(body)
+			if err != nil {
+				return nil, err
+			}
+		}
+	}
 	if cfg.Kind == "dashboard" {
 		res.MetricBatchSize = maxDashboardMetrics
 	}

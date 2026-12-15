@@ -1,3 +1,4 @@
+import { resourceLabel } from '../../lib/navigation';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Dropdown, Empty, Spin } from 'antd';
 import { SwapOutlined } from '@ant-design/icons';
@@ -8,7 +9,7 @@ import { ResourceView } from './ResourceView';
 import { ResourceFullscreen } from './ResourcePresentation';
 import './config.css';
 
-export type ScreenCatalog = { items: { id: string; name: string }[]; defaultScreenId: string | null; version: number };
+export type ScreenCatalog = { items: { id: string; name: string; resourceCode?: string }[]; defaultScreenId: string | null; version: number };
 export function ScreenGallery({ api, permissions, requestedScreen }: { api: Api; permissions: string[]; requestedScreen?: { current: string | undefined } }) {
   const [catalog, setCatalog] = useState<ScreenCatalog>();
   const [selected, setSelected] = useState<string>();
@@ -27,7 +28,7 @@ export function ScreenGallery({ api, permissions, requestedScreen }: { api: Api;
       if (controller.signal.aborted || request !== sequence.current) return;
       setCatalog(current => current && current.version === result.version && current.defaultScreenId === result.defaultScreenId &&
         current.items.length === result.items.length && current.items.every((item, index) =>
-          item.id === result.items[index].id && item.name === result.items[index].name) ? current : result);
+          item.id === result.items[index].id && item.name === result.items[index].name && item.resourceCode === result.items[index].resourceCode) ? current : result);
       setError(undefined);
       const requested = requestedScreen?.current;
       if (requestedScreen) requestedScreen.current = undefined;
@@ -58,11 +59,13 @@ export function ScreenGallery({ api, permissions, requestedScreen }: { api: Api;
     };
     refreshVisible();
     window.addEventListener('focus', refreshVisible);
+    window.addEventListener('rightdata:select-screen', refreshVisible);
     document.addEventListener('visibilitychange', refreshVisible);
     const timer = window.setInterval(() => { if (!pending.current) refreshVisible(); }, 15_000);
     return () => {
       window.clearInterval(timer);
       window.removeEventListener('focus', refreshVisible);
+      window.removeEventListener('rightdata:select-screen', refreshVisible);
       document.removeEventListener('visibilitychange', refreshVisible);
       active = false;
       sequence.current++; pending.current?.abort(); pending.current = undefined;
@@ -70,7 +73,7 @@ export function ScreenGallery({ api, permissions, requestedScreen }: { api: Api;
   }, [load, permissionKey, visible]);
   return <div className="workspace-stack rd-screen-gallery">
     <Failure error={error} retry={() => void load()} />
-    {!catalog && !error ? <Spin /> : catalog && !catalog.items.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无可访问的大屏" /> : catalog && <ResourceFullscreen screen actions={catalog.items.length > 1 ? <Dropdown trigger={['click']} getPopupContainer={trigger => trigger.closest('.rd-screen-presentation') as HTMLElement} menu={{ selectable: true, selectedKeys: selected ? [selected] : [], items: catalog.items.map(item => ({ key: item.id, label: item.name })), onClick: ({ key }) => setSelected(key) }}><Button size="small" icon={<SwapOutlined />} aria-label="切换大屏" title="切换大屏" /></Dropdown> : undefined}>
+    {!catalog && !error ? <Spin /> : catalog && !catalog.items.length ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无可访问的大屏" /> : catalog && <ResourceFullscreen screen actions={catalog.items.length > 1 ? <Dropdown trigger={['click']} getPopupContainer={trigger => trigger.closest('.rd-screen-presentation') as HTMLElement} menu={{ selectable: true, selectedKeys: selected ? [selected] : [], items: catalog.items.map(item => ({ key: item.id, label: resourceLabel(item) })), onClick: ({ key }) => setSelected(key) }}><Button size="small" icon={<SwapOutlined />} aria-label="切换大屏" title="切换大屏" /></Dropdown> : undefined}>
       {selected && <ResourceView key={selected} api={api} resourceId={selected} permissions={permissions} />}
     </ResourceFullscreen>}
   </div>;

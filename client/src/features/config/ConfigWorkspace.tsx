@@ -1,4 +1,5 @@
-import { groupByParent, isPrimaryPage } from '../../lib/navigation';
+import { ReportSeriesSelect } from './ResourceSeries'
+import { groupByParent, isPrimaryPage, menuTableTree } from '../../lib/navigation';
 import type { ExecuteOptions } from './types'
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { FilterField } from '../../components/FilterField';
@@ -8,6 +9,7 @@ import { useIdlePreload } from '../../lib/use-idle-preload'
 import { onDemand } from '../../components/onDemand'
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Cascader,
   Alert,
   App,
   Button,
@@ -70,7 +72,7 @@ const ScreenPackageEditor = onDemand(async () => (await import('./ScreenPackageE
 const BulletinEditor = onDemand(async () => (await import('./BulletinEditor')).BulletinEditor, editorLoading)
 const ResourceRenderer = onDemand(async () => (await import('./ResourceRenderer')).ResourceRenderer, editorLoading)
 
-type Draft = SharedConfig<Record<string, unknown>>
+type Draft = SharedConfig<Record<string, unknown>> & { seriesPrefix?: string }
 
 type LocalDraftSnapshot = {
   capturedAt: string
@@ -203,7 +205,16 @@ function MenuEditor({ id, value, menus, resources, roles, onChange }: { id: stri
   return <div className="rd-config-form-grid">
     <Field label="上级菜单"><Select disabled={value.system && (!value.page || fixedRoot)} allowClear={!value.system} showSearch optionFilterProp="label" placeholder={fixedRoot ? '一级菜单' : undefined} value={fixedRoot ? undefined : value.parentId || undefined} options={parents.map((item) => ({ value: item.id, label: item.name }))} onChange={(parentId) => onChange({ ...value, parentId: parentId ?? '' })} /></Field>
     <Field label="排序"><InputNumber min={-9999} max={9999} value={value.order} onChange={(order) => onChange({ ...value, order: order ?? 0 })} /></Field>
-    {!value.system && <Field label="绑定资源" wide><Select disabled={hasChildren} placeholder="不绑定资源时作为目录" allowClear showSearch optionFilterProp="label" value={value.resourceId || undefined} options={resources.map((item) => ({ value: item.id, label: `${item.name} · ${KIND_LABELS[toWorkspaceKind(item.kind)]}${item.body.enabled === true ? '' : '（已停用）'}` }))} onChange={(resourceId) => {
+    {!value.system && <Field label="绑定资源" wide><Cascader
+      aria-label="绑定资源" disabled={hasChildren} placeholder="不绑定资源时作为目录" allowClear
+      showSearch={{filter:(input,path)=>path.some(option=>String(option.label).toLowerCase().includes(input.toLowerCase()))}}
+      value={resource ? [resource.kind,resource.id] : undefined}
+      options={[...new Set(resources.map(item=>item.kind))].map(kind=>({
+        value:String(kind),label:KIND_LABELS[toWorkspaceKind(kind)],
+        children:resources.filter(item=>item.kind===kind).map(item=>({value:item.id,label:item.name+(item.body.enabled===true?'':'（已停用）')}))
+      }))}
+      onChange={(path) => {
+      const resourceId = path?.[1]
       const next = resources.find((item) => item.id === resourceId)
       onChange({ ...value, resourceId: resourceId ?? '', resourceKind: (next?.kind ?? '') as MenuBody['resourceKind'] })
     }} /></Field>}
@@ -313,7 +324,10 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     if (!['report', 'dashboard', 'screen', 'menu', 'h5', 'query', 'role'].includes(item.kind)) return false
     if (activeKind !== 'all' && toWorkspaceKind(item.kind) !== activeKind) return false
     if (item.kind === 'menu' && item.body.hidden === true) return false
-    return !keyword.trim() || `${item.name} ${item.id}`.toLowerCase().includes(keyword.trim().toLowerCase())
+    const query = keyword.trim().toUpperCase()
+    const code = query.replace(/^\[|\]$/g, '')
+    if (item.resourceCode && /^[A-Z]\d*$/.test(code)) return item.resourceCode.startsWith(code)
+    return !query || `${item.name} ${item.id}`.toUpperCase().includes(query)
   }), [activeKind, items, keyword])
 
   const open = (item: SharedConfig) => {
@@ -332,7 +346,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
   const duplicate = (item: SharedConfig) => {
     setBulletinPanel(undefined); setPreviewOpen(false); setScreenVersion(undefined)
     const body = clone(item.body); delete body.permissions
-    setDraft({ id: createId(item.kind), kind: item.kind, name: item.name.slice(0, 196) + ' 副本', body: { ...body, enabled: false }, ownerId: '', version: 0, updatedAt: '' })
+    setDraft({ id: createId(item.kind), kind: item.kind, seriesPrefix: item.resourceCode?.[0], name: item.name.slice(0, 196) + ' 副本', body: { ...body, enabled: false }, ownerId: '', version: 0, updatedAt: '' })
     setDirty(true); setConflict(false); setPreviewParams({}); setLocalHistory([])
   }
   const close = () => {
@@ -389,7 +403,8 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
       const saved = await api.request<SharedConfig>(configPath(draft.id), {
         method: 'PUT',
         idempotencyKey: idempotencyKey('save', draft.id),
-        body: { kind: draft.kind, name: draft.name.trim(), body: cleanConfig(draft).body, version },
+        body: { kind: draft.kind, name: draft.name.trim(), body: cleanConfig(draft).body, version,
+          seriesPrefix: draft.kind === 'report' && version === 0 ? draft.seriesPrefix || 'R' : undefined },
       })
       setItems((current) => [saved, ...current.filter((item) => item.id !== saved.id)])
       setDraft(clone(saved) as Draft); setLocalHistory(recordLocalDraft(historyScope, saved as Draft)); setDirty(false); setConflict(false); message.success('配置已保存'); onChanged?.(saved)
@@ -438,7 +453,9 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     setDirty(true); setConflict(false); message.success(`已载入本机 V${snapshot.config.version} 内容，保存时仍校验当前服务器版本`)
   }
 
+  const numbered = ['report', 'dashboard', 'bulletin', 'screen', 'all'].includes(activeKind)
   const columns: ColumnsType<SharedConfig> = [
+    ...(numbered ? [{ title: '编号', dataIndex: 'resourceCode', width: 88, align: 'center' as const, render: (code?: string) => code || '—' }] : []),
     { title: '名称', dataIndex: 'name', ellipsis: true, className: activeKind === 'menu' ? 'rd-menu-name-cell' : undefined, render: (value, record) => <button className="rd-config-name-button" type="button" onClick={() => open(record)}>{record.kind === 'menu' && (record.body.resourceId || record.body.page ? <FileTextOutlined aria-hidden /> : <FolderOutlined aria-hidden />)}<strong>{value}</strong>{record.kind === 'menu' && asObject(record.body).system === true && <small>内置</small>}</button> },
     ...(activeKind === 'menu' ? [{ title: '序号', width: 78, render: (_: unknown, record: SharedConfig) => Number(record.body.order ?? 0) }] : []),
     ...(activeKind === 'all' ? [{ title: '类型', dataIndex: 'kind', width: 100, render: (value: ServerConfigKind) => kindTag(value) }] : []),
@@ -458,25 +475,9 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     { title: '操作', width: 224, fixed: 'right', render: (_, record) => <Space size={0}>{record.kind === 'menu' && !record.body.page && !record.body.resourceId && <Button type="link" size="small" onClick={() => create(record.id)}>添加子菜单</Button>}<Button type="link" size="small" onClick={() => open(record)}>编辑</Button>{['report', 'dashboard', 'h5'].includes(record.kind) && <Button type="link" size="small" onClick={() => duplicate(record)}>复制</Button>}{['report', 'dashboard', 'h5'].includes(record.kind) && onOpenResource ? <Button type="link" size="small" onClick={() => onOpenResource(record, {})}>打开</Button> : null}{!(record.kind === 'menu' && asObject(record.body).system === true) && <Popconfirm title="确认删除此配置？" onConfirm={() => void remove(record)}><Button danger type="link" size="small">删除</Button></Popconfirm>}</Space> },
   ]
 
-  type MenuRow = SharedConfig & { children?: MenuRow[] }
-  const menuTree = useMemo(() => {
-    if (activeKind !== 'menu') return
-    const menus = items.filter(item => item.kind === 'menu')
-    const byParent = groupByParent(menus, item =>
-      item.body.system && isPrimaryPage(String(item.body.page)) ? '' : String(item.body.parentId || ''))
-    const expanded = menus.filter(item => byParent.has(item.id)).map(item => item.id)
-    const rows = (parentId: string): MenuRow[] => {
-      const siblings = byParent.get(parentId)
-      if (!siblings) return []
-      byParent.delete(parentId)
-      return siblings.sort((a, b) => Number(a.body.order || 0) - Number(b.body.order || 0) || a.id.localeCompare(b.id))
-        .flatMap(item => {
-          const children = rows(item.id)
-          return item.body.hidden === true ? children : [{ ...item, ...(children.length ? { children } : {}) }]
-        })
-    }
-    return { rows: rows(''), expanded }
-  }, [activeKind, items])
+  const menuTree = useMemo(() => activeKind === 'menu'
+    ? menuTableTree(items.filter(item => item.kind === 'menu'), item => item.body)
+    : undefined, [activeKind, items])
   const tableItems = menuTree && !keyword.trim() ? menuTree.rows : visibleItems
   const isResource = draft && ['report', 'dashboard', 'h5', 'screen'].includes(draft.kind)
   const previewDraft = draft?.kind === 'screen' ? { ...draft, previewVersion: screenVersion } : draft
@@ -502,6 +503,9 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     <header className="rd-editor-toolbar">
       <Button aria-label="返回列表" icon={<ArrowLeftOutlined />} onClick={close}>返回列表</Button>
       <label className="rd-editor-name"><span>{KIND_LABELS[toWorkspaceKind(draft.kind)]}名称</span><Input aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} value={draft.name} maxLength={200} onChange={(event) => changeName(event.target.value)} /></label>
+      {draft.resourceCode && <span className="mono" aria-label="资源编号">[{draft.resourceCode}]</span>}
+      {draft.kind === 'report' && !draft.version && <ReportSeriesSelect key={draft.id} api={api} value={draft.seriesPrefix || 'R'}
+        onChange={seriesPrefix => { setDraft({ ...draft, seriesPrefix }); setDirty(true) }} />}
       <label className="rd-editor-enabled"><span>启用</span><Switch aria-label="启用" checked={draft.body.enabled === true} onChange={enabled => changeBody({ ...draft.body, enabled })} /></label>
       {draft.kind === 'screen' && <label className="rd-editor-bindings"><span>绑定查询</span><Select aria-label="绑定查询" mode="multiple" maxTagCount="responsive" allowClear showSearch optionFilterProp="label" value={(draft.body.definitionIds as string[]) ?? []} options={definitions.map(item => ({ value: item.id, label: item.name }))} onChange={definitionIds => changeBody({ ...draft.body, definitionIds })} /></label>}
       {draft.kind === 'h5' && <Space size={8}><Button onClick={() => setBulletinPanel('sources')}>数据源</Button><Button onClick={() => setBulletinPanel('parameters')}>参数</Button><Button onClick={() => setBulletinPanel('settings')}>设置</Button></Space>}
@@ -517,7 +521,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
   return <section className={`rd-config-workspace${className ? ` ${className}` : ''}`}>
     <div className="toolbar rd-config-toolbar">
       {kind === 'all' ? <Segmented value={activeKind} options={[{ value: 'all', label: '全部' }, ...CONFIG_KINDS.map((value) => ({ value, label: KIND_LABELS[value] }))]} onChange={(value) => setActiveKind(value as WorkspaceKind)} /> : null}
-      <FilterField label="名称"><Input.Search className="rd-config-search" aria-label="搜索名称或标识" allowClear value={keyword} placeholder="搜索名称或标识" onChange={(event) => setKeyword(event.target.value)} /></FilterField><div className="toolbar-spacer" />
+      <FilterField label={numbered ? '编号或名称' : '名称'}><Input.Search className="rd-config-search" aria-label="搜索名称或标识" allowClear value={keyword} placeholder={numbered ? '搜索编号、名称或标识' : '搜索名称或标识'} onChange={(event) => setKeyword(event.target.value)} /></FilterField><div className="toolbar-spacer" />
       <Space size={8}><Button onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={() => create()}>{activeKind === 'menu' ? '新增一级菜单' : '新增'}{activeKind === 'menu' ? '' : activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
     </div>
     <div className="rd-config-table"><WorkspaceTable rowKey="id" size="small" loading={loading} columns={columns} dataSource={tableItems} expandable={activeKind === 'menu' ? { indentSize: 24, expandedRowKeys: expandedMenuKeys ?? menuTree?.expanded, onExpandedRowsChange: keys => setExpandedMenuKeys([...keys]) } : undefined} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (total) => `共 ${total} 项` }} scroll={{ x: 980 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无配置">{emptyExtra}</Empty> }} /></div>

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -157,7 +157,6 @@ try {
     serverUrl: backend.address,
     discoveryUrl: null,
     allowPublicRelay: false,
-    rebindInstance: true,
   });
   const login = await invoke('auth_login', {
     username: backend.username,
@@ -168,8 +167,7 @@ try {
   const actorId = String(login.user?.id || '');
   assert.ok(actorId, 'native login did not return a user id');
   const transport = await invoke('transport_get_state');
-  const instanceId = transport.connection?.instanceId || transport.settings?.boundInstanceId;
-  assert.ok(instanceId, 'native transport did not bind a service instance');
+  const addressKey = createHash('sha256').update(new URL(transport.settings.serverUrl).origin).digest('hex');
   checks.push('native session authenticated through the Tauri transport');
   await until(async () => (await invoke('export_event_status')).pending === 0, 70_000, 500);
 
@@ -228,14 +226,14 @@ try {
   const queuedEvents = queueFile.entries.filter(entry => entry.targetId === submitted.jobId);
   assert.equal(queuedEvents.length, 1);
   const queuedEvent = queuedEvents[0];
-  assert.equal(queuedEvent.instanceId, instanceId);
+  assert.equal(queuedEvent.addressKey, addressKey);
   assert.equal(String(queuedEvent.userId), actorId);
   assert.equal(queuedEvent.category, 'client_export');
   assert.equal(queuedEvent.action, 'file_generation');
   assert.equal(queuedEvent.outcome, 'success');
   assert.equal(queuedEvent.rejection ?? null, null);
   assert.match(queuedEvent.eventId, /^[0-9a-f-]{36}$/i);
-  checks.push('offline event persisted with native instance and user ownership');
+  checks.push('offline event persisted with native address and user ownership');
 
   cdp.close();
   try {
@@ -273,7 +271,7 @@ try {
   const matching = events.items.filter(event => event.eventId === queuedEvent.eventId);
   assert.equal(matching.length, 1);
   assert.equal(matching[0].actorId, actorId);
-  assert.equal(matching[0].instanceId, instanceId);
+  assert.equal(matching[0].eventId, queuedEvent.eventId);
   assert.equal(matching[0].targetId, submitted.jobId);
   assert.equal(matching[0].outcome, 'success');
   checks.push('service recovery flushed one owned event and acknowledged the queue entry');
@@ -288,7 +286,6 @@ try {
     '/api/v1/client-events',
     {
       eventId: queuedEvent.eventId,
-      instanceId: queuedEvent.instanceId,
       occurredAt: queuedEvent.occurredAt,
       category: queuedEvent.category,
       action: queuedEvent.action,

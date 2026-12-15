@@ -63,7 +63,7 @@ try {
   const initialService = await invoke('network_service_get_state');
   serviceWasEnabled = initialService.enabled;
   if (!initialService.enabled) await invoke('network_service_set_enabled', { enabled: true });
-  await invoke('transport_configure', { serverUrl: backend.address, discoveryUrl: null, allowPublicRelay: false, rebindInstance: true });
+  await invoke('transport_configure', { serverUrl: backend.address, discoveryUrl: null, allowPublicRelay: false });
   await invoke('auth_login', { username: backend.username, password: backend.password, remember: false });
   loggedIn = true;
 

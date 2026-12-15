@@ -22,7 +22,7 @@ test -d "$root/data"
 test -f "$root/launch.sh"
 test -f "$HOME/.termux/boot/rightdata-services"
 
-probe_instance() {
+probe_ready() {
     probe_host=$1
     shift
     curl --cacert "$root/tls/issuer.crt" --noproxy '*' -fsS --max-time 4 "https://$probe_host:8003/api/probe" 2>/dev/null |
@@ -30,11 +30,11 @@ probe_instance() {
 try:
     doc=json.load(sys.stdin)
     data=doc["data"]
-    if doc["code"]!="ok" or data["service"]!="RightData" or data["ready"] is not True or not data["instanceId"]:
+    if doc["code"]!="ok" or data["service"]!="RightData" or data["ready"] is not True or data.get("apiVersion")!="1":
         sys.exit(1)
     if len(sys.argv) > 1 and data.get("version") != sys.argv[1]:
         sys.exit(1)
-    print(data["instanceId"])
+    print("ready")
 except (ValueError, KeyError, TypeError):
     sys.exit(1)' "$@"
 }
@@ -74,7 +74,7 @@ start() {
 
 wait_ready() {
     for wait in $(seq 1 40); do
-        if [ -n "$(live_pid)" ] && [ "$(probe_instance 127.0.0.1 "$@")" = "$instance" ]; then return 0; fi
+        if [ -n "$(live_pid)" ] && [ "$(probe_ready 127.0.0.1 "$@")" = "ready" ]; then return 0; fi
         sleep 1
     done
     return 1
@@ -84,7 +84,7 @@ old_pid=$(live_pid)
 case "$old_pid" in
     ''|*[!0-9]*) echo 'Expected one existing RightData process in PRoot.' >&2; exit 1 ;;
 esac
-instance=$(probe_instance 127.0.0.1)
+probe_ready 127.0.0.1 >/dev/null
 data_dir_id=$(stat -c '%d:%i' "$root/data")
 cd "$incoming"
 printf '%s  package.tar.gz\n' "$digest" | sha256sum -c --status -
@@ -165,8 +165,8 @@ printf 'Binary SHA256: '
 sha256sum "$release/rightdata" | cut -d ' ' -f 1
 printf 'Build manifest: '
 cat "$release/build.json"
-echo 'Original database instance, data directory and startup configuration verified.'
-if [ "$(probe_instance 192.168.3.30)" = "$instance" ]; then
+echo 'Service readiness, data directory and startup configuration verified.'
+if [ "$(probe_ready 192.168.3.30)" = "ready" ]; then
     echo 'Phone self-check at 192.168.3.30:8003: ready'
 else
     echo 'Phone self-check at 192.168.3.30:8003: failed'

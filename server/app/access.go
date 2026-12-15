@@ -45,6 +45,7 @@ var permissionPages = []PermissionMenu{
 	{ID: "page:table-info", Name: "数据表信息", ParentID: "group:data-management", Permissions: []string{"data.read"}},
 	{ID: "page:dacp", Name: "DACP查询", ParentID: "group:data-management", Permissions: []string{}},
 	{ID: "page:import", Name: "数据导入", ParentID: "group:data-management", Permissions: []string{"data.write"}},
+	{ID: "page:development", Name: "数据开发", ParentID: "group:data-management", Permissions: []string{"data.write", "data.read"}},
 	{ID: "page:databases", Name: "数据库运维", ParentID: "group:data-management", Permissions: []string{"datasets.manage"}},
 	{ID: "page:collector", Name: "流程开发", ParentID: "group:data-management", Permissions: []string{"data.write"}},
 	{ID: "page:system-settings", Name: "系统设置", ParentID: "group:config", Permissions: []string{"config.write"}},
@@ -53,6 +54,7 @@ var permissionPages = []PermissionMenu{
 	{ID: "page:query-log", Name: "查询日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:import-log", Name: "导入日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:export-log", Name: "导出日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
+	{ID: "page:collection-log", Name: "采集日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:collector-log", Name: "流程日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:knowledge", Name: "系统文档", ParentID: "group:collaboration", Permissions: []string{}},
 	{ID: "page:tasks", Name: "任务系统", ParentID: "group:collaboration", Permissions: []string{}},
@@ -91,7 +93,7 @@ func menuProvidesDataRead(id string) bool {
 		return true
 	}
 	switch id {
-	case "page:screens", "page:connections", "page:queries", "page:reports", "page:dashboards", "page:bulletins", "page:screen-resources", "page:data", "page:table-info", "page:import", "page:databases":
+	case "page:screens", "page:connections", "page:queries", "page:reports", "page:dashboards", "page:bulletins", "page:screen-resources", "page:data", "page:table-info", "page:import", "page:development", "page:databases":
 		return true
 	}
 	return false

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { once } from 'node:events';
 import test from 'node:test';
 
@@ -53,7 +53,10 @@ test('registers, lists, and removes a signed endpoint without exposing its signa
   let now = 1_800_000_000_000;
   await withServer({ now: () => now }, async baseUrl => {
     const identity = createIdentity();
-    const path = `/v1/instances/demo/nodes/${identity.endpointId}`;
+    const keyFor = url => createHash("sha256").update(new URL(url).origin).digest("hex");
+    const key = keyFor("https://EXAMPLE.org:443/");
+    const collection = `/v1/servers/${key}/nodes`;
+    const path = `${collection}/${identity.endpointId}`;
     const expiresAt = now + 90_000;
     const registration = signedBody(identity, 'PUT', path, expiresAt, {
       directAddresses: ['127.0.0.1:4433', '[2001:db8::20]:4433'],
@@ -67,10 +70,12 @@ test('registers, lists, and removes a signed endpoint without exposing its signa
       expiresAt: now + 60_000,
     });
 
-    const list = await requestJson(baseUrl, '/v1/instances/demo/nodes');
+    const list = await requestJson(baseUrl, collection);
     assert.equal(list.status, 200);
     assert.equal(list.body.protocol, DISCOVERY_PROTOCOL);
-    assert.equal(list.body.instanceId, 'demo');
+    assert.equal(list.body.addressKey, keyFor("https://example.org"));
+    const other = await requestJson(baseUrl, `/v1/servers/${keyFor("https://example.org:8443")}/nodes`);
+    assert.deepEqual(other.body.nodes, []);
     assert.equal(list.body.generatedAt, now);
     assert.deepEqual(list.body.nodes, [{
       protocol: NODE_PROTOCOL,
@@ -87,7 +92,7 @@ test('registers, lists, and removes a signed endpoint without exposing its signa
       status: 200,
       body: { protocol: DISCOVERY_PROTOCOL, removed: true },
     });
-    const empty = await requestJson(baseUrl, '/v1/instances/demo/nodes');
+    const empty = await requestJson(baseUrl, collection);
     assert.deepEqual(empty.body.nodes, []);
   });
 });
@@ -96,16 +101,16 @@ test('caps leases at 60 seconds and prunes expired endpoint records', async () =
   let now = 1_800_000_000_000;
   await withServer({ now: () => now }, async baseUrl => {
     const identity = createIdentity();
-    const path = `/v1/instances/lease/nodes/${identity.endpointId}`;
+    const path = `/v1/servers/db30abb304383254c37097f43471b21b2f5e70f691326572223627b16f9b1d52/nodes/${identity.endpointId}`;
     const registration = signedBody(identity, 'PUT', path, now + 90_000, {
       directAddresses: ['10.0.0.5:4433'],
     });
     assert.equal((await requestJson(baseUrl, path, { method: 'PUT', body: registration })).status, 200);
 
     now += 59_999;
-    assert.equal((await requestJson(baseUrl, '/v1/instances/lease/nodes')).body.nodes.length, 1);
+    assert.equal((await requestJson(baseUrl, '/v1/servers/db30abb304383254c37097f43471b21b2f5e70f691326572223627b16f9b1d52/nodes')).body.nodes.length, 1);
     now += 1;
-    assert.deepEqual((await requestJson(baseUrl, '/v1/instances/lease/nodes')).body.nodes, []);
+    assert.deepEqual((await requestJson(baseUrl, '/v1/servers/db30abb304383254c37097f43471b21b2f5e70f691326572223627b16f9b1d52/nodes')).body.nodes, []);
   });
 });
 
@@ -113,7 +118,7 @@ test('rejects replayed, malformed, invalid, expired, and overlong signatures', a
   const now = 1_800_000_000_000;
   await withServer({ now: () => now }, async baseUrl => {
     const identity = createIdentity();
-    const path = `/v1/instances/security/nodes/${identity.endpointId}`;
+    const path = `/v1/servers/b34c20c2ee9340ad398491fa62be0d97035af5894a8340168773b37147b66f13/nodes/${identity.endpointId}`;
     const valid = signedBody(identity, 'PUT', path, now + 30_000, { directAddresses: [] });
     assert.equal((await requestJson(baseUrl, path, { method: 'PUT', body: valid })).status, 200);
 
@@ -122,7 +127,7 @@ test('rejects replayed, malformed, invalid, expired, and overlong signatures', a
     assert.equal(replay.body.code, 'replayed_signature');
 
     const otherIdentity = createIdentity();
-    const wrongSigner = signedBody(otherIdentity, 'PUT', `/v1/instances/security/nodes/${otherIdentity.endpointId}`, now + 30_001, { directAddresses: [] });
+    const wrongSigner = signedBody(otherIdentity, 'PUT', `/v1/servers/b34c20c2ee9340ad398491fa62be0d97035af5894a8340168773b37147b66f13/nodes/${otherIdentity.endpointId}`, now + 30_001, { directAddresses: [] });
     wrongSigner.endpointId = identity.endpointId;
     const invalid = await requestJson(baseUrl, path, { method: 'PUT', body: wrongSigner });
     assert.equal(invalid.status, 401);
@@ -151,7 +156,7 @@ test('rejects identity mismatches, unsafe endpoint data, and unknown secret-bear
   await withServer({ now: () => now }, async baseUrl => {
     const identity = createIdentity();
     const otherIdentity = createIdentity();
-    const path = `/v1/instances/validation/nodes/${identity.endpointId}`;
+    const path = `/v1/servers/e0c21698bcf4d7cd61d8efb7c183e1147beab0d57230d3ed597ba8a447bd0e67/nodes/${identity.endpointId}`;
 
     const mismatch = signedBody(otherIdentity, 'PUT', path, now + 30_000, { directAddresses: [] });
     const mismatchResult = await requestJson(baseUrl, path, { method: 'PUT', body: mismatch });
@@ -193,7 +198,7 @@ test('rejects identity mismatches, unsafe endpoint data, and unknown secret-bear
 test('enforces request body and per-IP rate limits', async () => {
   await withServer({ maxBodyBytes: 32 }, async baseUrl => {
     const identity = createIdentity();
-    const path = `/v1/instances/limits/nodes/${identity.endpointId}`;
+    const path = `/v1/servers/0db63a3e48ecf13cde1b62f7ef519ac2ecdc8bdf771a1905b32c2ad46641ad41/nodes/${identity.endpointId}`;
     const oversized = await requestJson(baseUrl, path, {
       method: 'PUT',
       body: JSON.stringify({ padding: 'x'.repeat(64) }),

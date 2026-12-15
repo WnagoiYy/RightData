@@ -7,7 +7,7 @@ const types = ['文本精确匹配', '文本模糊匹配', '数字', '数字范�
 test('报表全部搜索控件遵守尺寸规范，范围分隔和精确数值筛选正常', async ({ page }, testInfo) => {
   const control = await installNativeMock(page);
   Object.assign(control.configs.get('daily-report').body, {
-    source: { datasetId: 'rights-db', table: '权益明细' }, canSearch: true, canDownload: false,
+    source: { datasetId: 'rights-db', table: '权益明细' }, canSearch: true, canDownload: false, canDelete: true,
     fields: types.map((searchType, index) => ({ fieldName: `field${index}`, labelName: searchType, dataType: 'VARCHAR', isShow: true, width: 160, searchType, defaultData: searchType === '下拉选项' ? Array.from({ length: 30 }, (_, i) => `选项 ${i}`) : undefined })),
   });
   await page.goto('/#resource:daily-menu');
@@ -24,6 +24,12 @@ test('报表全部搜索控件遵守尺寸规范，范围分隔和精确数值�
   await more.press('Enter');
   await expect(panel).toBeVisible();
   await expect(panel).toBeFocused();
+  const actionHeader=results.getByRole('columnheader',{name:'操作'});
+  await expect(actionHeader).toBeVisible();
+  expect(await actionHeader.evaluate(th=>{
+    const r=th.getBoundingClientRect()
+    return !!document.elementFromPoint(r.left+r.width/2,r.top+5)?.closest('.rd-report-querybar')
+  })).toBe(true);
   await expect(more).toHaveAttribute('aria-expanded', 'true');
   expect(await results.boundingBox()).toEqual(before);
   expect(await query.boundingBox()).toEqual(queryBefore);

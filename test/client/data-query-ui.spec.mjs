@@ -174,3 +174,16 @@ test('首次目录随附表结构，换表后忽略旧查询并重新读取字�
   await expect.poll(() => control.requests.filter(r => r.path === path + '/first/schema').length).toBe(1);
   await expect(page.getByText('上张表的旧结果', { exact: true })).toHaveCount(0);
 });
+
+test('数据查询工具栏优先收窄选择框，窄窗口允许折行', async ({ page }) => {
+  await setup(page, 1);
+  const bar = page.locator('.rd-data-workspace > .rd-toolbar');
+  for (const width of [1440, 1366, 1280, 900]) {
+    await page.setViewportSize({ width, height: 800 });
+    await expect.poll(() => bar.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+    if (width >= 1280) {
+      await expect.poll(() => bar.evaluate(el => el.offsetHeight)).toBeLessThanOrEqual(58);
+    }
+    if (width === 1366) await bar.screenshot({ path: 'test/results/data-query-toolbar.png' });
+  }
+});

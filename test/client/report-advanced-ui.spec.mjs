@@ -37,7 +37,7 @@ test('报表应用参数映射、可见列、精确汇总、多列默认排序�
   const table = page.locator('.rd-config-data-surface');
   await expect(table.getByRole('columnheader', { name: '编号' })).toHaveCount(0);
   await expect(table.getByText('123,456,789,012,345,678.90元')).toBeVisible();
-  await expect(page.getByText('全量平均：41,152,263,004,115,226.40元')).toBeVisible();
+  await expect(page.getByText('当前页平均：41,152,263,004,115,226.40元')).toBeVisible();
   await expect(table.locator('tbody tr:not(.ant-table-measure-row)').first()).toContainText('贵阳');
 
   await expect.poll(() => control.requests.filter((item) => item.path === '/api/v1/resources/daily-report/execute').at(-1)?.body?.params).toEqual({ region: '贵阳' });
@@ -71,7 +71,15 @@ test('报表参数标识逐字编辑保持焦点并迁移查询参数绑定', as
   await expect(page.getByLabel('默认值 地市筛选')).toHaveValue('贵阳');
   await expect(page.getByLabel('查询参数 地市筛选')).toHaveValue('region');
   await expect(page.getByRole('button', { name: '添加排序', exact: true })).toBeHidden();
-  await page.getByRole('tab', { name: '排序与过滤', exact: true }).click();
+  await page.getByRole('tab', { name: '其他设置', exact: true }).click();
   await expect(page.getByRole('button', { name: '添加排序', exact: true })).toBeVisible();
   await expect(page.getByText('降序', { exact: true })).toBeVisible();
+});
+
+test('旧版报表按当前页计算平均值，忽略空值', async ({ page }) => {
+  control.configs.get('daily-report').body.pageSize = 2;
+  await page.goto('/#resource:daily-menu');
+  await expect(page.getByText('当前页平均：61,728,394,506,172,839.55元')).toBeVisible();
+  await page.locator('.ant-pagination-item-2').click();
+  await expect(page.getByText('当前页平均：0.10元')).toBeVisible();
 });

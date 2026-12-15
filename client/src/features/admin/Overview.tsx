@@ -1,3 +1,4 @@
+import { resourceLabel } from '../../lib/navigation';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Button, Empty, Spin } from 'antd';
 import { AppstoreOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, LockOutlined, NotificationOutlined, ReloadOutlined, TeamOutlined } from '@ant-design/icons';
@@ -17,7 +18,7 @@ const types = {
   h5: ['通报', NotificationOutlined], screen: ['大屏', DesktopOutlined],
 } as const;
 type Day = { date: string; users: number; reports: number };
-type Release = { kind: keyof typeof types; name: string; publishedAt: string; menuId?: string; screenId?: string };
+type Release = { resourceCode?: string; kind: keyof typeof types; name: string; publishedAt: string; menuId?: string; screenId?: string };
 type Snapshot = { counts: Record<typeof metrics[number][0], number>; days: Day[]; items: Release[] };
 type Props = { api: Api; menus: DynamicMenu[]; preparePage: (route: string) => void; reserveAssistantSpace?: boolean; refreshContext: () => Promise<void>; navigate: (route: string) => void; openScreen: (id: string) => void };
 
@@ -128,7 +129,8 @@ export function Overview({ api, menus, navigate, preparePage, openScreen, reserv
             <thead><tr><th>类型</th><th>名称</th><th>上线时间</th></tr></thead>
             <tbody>{data.items.map((item, i) => {
               const [type, Icon] = types[item.kind];
-              const { menuId, screenId, name } = item;
+              const { menuId, screenId } = item;
+              const name = resourceLabel(item);
               const prepare = () => preparePage(screenId ? 'screens' : 'resource:' + menuId);
               return <tr key={i}>
                 <td><Icon />{type}</td>

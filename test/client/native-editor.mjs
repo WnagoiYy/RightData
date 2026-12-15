@@ -23,7 +23,7 @@ const api = async (method, path, body) => {
 try {
   serviceWasEnabled = (await invoke('network_service_get_state')).enabled;
   if (!serviceWasEnabled) await invoke('network_service_set_enabled', { enabled: true });
-  await invoke('transport_configure', { serverUrl: session.address, allowPublicRelay: false, rebindInstance: true });
+  await invoke('transport_configure', { serverUrl: session.address, allowPublicRelay: false });
   await invoke('auth_login', { username: session.username, password: session.password, remember: false });
   resourceId = `native-editor-${randomUUID()}`;
   const name = `原生编辑验证 ${resourceId.slice(-8)}`;

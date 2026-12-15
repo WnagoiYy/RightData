@@ -234,12 +234,24 @@ func (a *App) indexTableCatalog(ctx context.Context) error {
 	return nil
 }
 
+type TableInfoDatabase struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	File  string `json:"file"`
+	Count int    `json:"count"`
+}
 type TableInfoListRequest struct {
-	g.Meta `path:"/api/v1/table-info" method:"get" tags:"Data" summary:"List indexed business tables"`
+	DatasetID string `json:"datasetId" in:"query"`
+	Search    string `json:"search" in:"query"`
+	Page      int    `json:"page" in:"query"`
+	Size      int    `json:"size" in:"query"`
+	g.Meta    `path:"/api/v1/table-info" method:"get" tags:"Data" summary:"List indexed business tables"`
 }
 
 type TableInfoListResponse struct {
-	Items []TableInfo `json:"items"`
+	Databases []TableInfoDatabase `json:"databases"`
+	Total     int                 `json:"total"`
+	Items     []TableInfo         `json:"items"`
 }
 
 type TableInfoFieldsRequest struct {
@@ -253,7 +265,7 @@ type TableInfoFieldsResponse struct {
 	Fields []TableInfoField `json:"fields"`
 }
 
-func (c *DataController) TableInfoList(ctx context.Context, _ *TableInfoListRequest) (*TableInfoListResponse, error) {
+func (c *DataController) TableInfoList(ctx context.Context, req *TableInfoListRequest) (*TableInfoListResponse, error) {
 	if _, err := RequirePage(ctx, "data.read", "table-info"); err != nil {
 		return nil, err
 	}
@@ -261,14 +273,49 @@ func (c *DataController) TableInfoList(ctx context.Context, _ *TableInfoListRequ
 		c.App.refreshRegisteredTableCatalog(ctx, key.(string))
 		return ctx.Err() == nil
 	})
-	rows, err := c.App.DB.QueryContext(ctx, `SELECT f.id, f.name, t.schema_name, t.table_name, t.comment, t.created_at
-		FROM _rd_table_catalog t JOIN data_files f ON f.id=t.dataset_id AND f.kind='business'
-		ORDER BY f.name, t.schema_name, t.table_name, f.id`)
+	tx, err := c.App.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	response := &TableInfoListResponse{Items: []TableInfo{}, Databases: []TableInfoDatabase{}}
+	const source = " FROM _rd_table_catalog t JOIN data_files f ON f.id=t.dataset_id AND f.kind='business'"
+	dbs, err := tx.QueryContext(ctx, "SELECT f.id,coalesce(nullif(f.database_name,''),f.name),f.name,count(*)"+source+" GROUP BY f.id,f.database_name,f.name ORDER BY 2,3")
+	if err != nil {
+		return nil, err
+	}
+	for dbs.Next() {
+		var d TableInfoDatabase
+		if err = dbs.Scan(&d.ID, &d.Name, &d.File, &d.Count); err != nil {
+			dbs.Close()
+			return nil, err
+		}
+		response.Databases = append(response.Databases, d)
+	}
+	if err = dbs.Err(); err != nil {
+		return nil, err
+	}
+	clause := source + " WHERE (?='' OR f.id=?) AND contains(lower(t.schema_name||'.'||t.table_name||' '||t.comment),lower(?))"
+	args := []any{req.DatasetID, req.DatasetID, strings.TrimSpace(req.Search)}
+	if err = tx.QueryRowContext(ctx, "SELECT count(*)"+clause, args...).Scan(&response.Total); err != nil {
+		return nil, err
+	}
+	query := "SELECT f.id,f.name,t.schema_name,t.table_name,t.comment,t.created_at" + clause + " ORDER BY f.name,t.schema_name,t.table_name,f.id"
+	if req.Size > 0 {
+		if req.Size > 200 {
+			req.Size = 200
+		}
+		if req.Page < 1 || req.Page > 10000000 {
+			req.Page = 1
+		}
+		query += " LIMIT ? OFFSET ?"
+		args = append(args, req.Size, (req.Page-1)*req.Size)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	response := &TableInfoListResponse{Items: []TableInfo{}}
 	for rows.Next() {
 		var item TableInfo
 		if err := rows.Scan(&item.DatasetID, &item.DatabaseFile, &item.SchemaName, &item.TableName, &item.Comment, &item.CreatedAt); err != nil {

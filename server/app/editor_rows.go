@@ -19,7 +19,6 @@ import (
 type editorRowClaim struct {
 	Purpose    string         `json:"purpose"`
 	UserID     string         `json:"userId"`
-	InstanceID string         `json:"instanceId"`
 	ResourceID string         `json:"resourceId"`
 	Version    int64          `json:"version"`
 	DatasetID  string         `json:"datasetId"`
@@ -44,7 +43,7 @@ func (a *App) signEditorRow(ctx context.Context, cfg *SharedConfig, source Edito
 	if err != nil {
 		return "", err
 	}
-	claim := editorRowClaim{Purpose: "resource-row-v1", UserID: CurrentUser(ctx).ID, InstanceID: a.InstanceID, ResourceID: cfg.ID, Version: cfg.Version, DatasetID: source.DatasetID, Table: source.Table, RowID: rowID, Hash: digest, Expires: time.Now().Add(2 * time.Hour).Unix()}
+	claim := editorRowClaim{Purpose: "resource-row-v1", UserID: CurrentUser(ctx).ID, ResourceID: cfg.ID, Version: cfg.Version, DatasetID: source.DatasetID, Table: source.Table, RowID: rowID, Hash: digest, Expires: time.Now().Add(2 * time.Hour).Unix()}
 	if len(identity.Keys) > 0 {
 		claim.Keys = map[string]any{}
 		for _, name := range identity.Keys {
@@ -77,7 +76,7 @@ func (a *App) verifyEditorRow(ctx context.Context, cfg *SharedConfig, source Edi
 		return claim, Error(403, "invalid_row_token", "记录令牌无效")
 	}
 	encoded, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil || json.Unmarshal(encoded, &claim) != nil || claim.Purpose != "resource-row-v1" || claim.UserID != CurrentUser(ctx).ID || claim.InstanceID != a.InstanceID || claim.ResourceID != cfg.ID || claim.DatasetID != source.DatasetID || claim.Table != source.Table {
+	if err != nil || json.Unmarshal(encoded, &claim) != nil || claim.Purpose != "resource-row-v1" || claim.UserID != CurrentUser(ctx).ID || claim.ResourceID != cfg.ID || claim.DatasetID != source.DatasetID || claim.Table != source.Table {
 		return claim, Error(403, "invalid_row_token", "记录令牌不属于当前用户和报表")
 	}
 	if claim.Version != cfg.Version || claim.Expires < time.Now().Unix() {
@@ -180,6 +179,10 @@ func (c *ResourceController) MutateRecords(ctx context.Context, req *ResourceMut
 	if err != nil || report.Source == nil {
 		return nil, Error(400, "report_source_required", "请先为报表配置直接数据来源")
 	}
+	bindings, err := applyReportPermission(ctx, &report)
+	if err != nil {
+		return nil, err
+	}
 	if req.Version != cfg.Version {
 		return nil, Error(409, "version_conflict", "报表配置已变化，请刷新后重试")
 	}
@@ -248,7 +251,7 @@ func (c *ResourceController) MutateRecords(ctx context.Context, req *ResourceMut
 				result.Deleted++
 				continue
 			}
-			columns, values, err := editorWriteValues(report, schema, operation)
+			columns, values, err := editorWriteValues(report, schema, operation, bindings)
 			if err != nil {
 				return MutationResult{}, err
 			}
@@ -304,11 +307,17 @@ func (c *ResourceController) MutateRecords(ctx context.Context, req *ResourceMut
 	return &result, err
 }
 
-func editorWriteValues(report ReportConfig, schema []Field, operation ResourceRecordOperation) ([]string, []any, error) {
+func editorWriteValues(report ReportConfig, schema []Field, operation ResourceRecordOperation, bindings map[string]string) ([]string, []any, error) {
 	configured, actual := reportFieldMap(report.Fields), fieldMap(schema)
 	values := map[string]any{}
 	for name, value := range operation.Values {
 		key := strings.ToLower(name)
+		if val, bound := bindings[configured[key].FieldName]; bound {
+			if operation.Action != "insert" || value != val {
+				return nil, nil, Error(403, "report_binding_forbidden", "数据权限关联字段不能修改")
+			}
+			continue
+		}
 		field, exists := configured[key]
 		if !exists || (operation.Action == "insert" && !field.CanAdd) || (operation.Action == "update" && !field.CanEdit) {
 			return nil, nil, Error(403, "report_field_forbidden", "字段未开放该操作："+name)
@@ -319,6 +328,12 @@ func editorWriteValues(report ReportConfig, schema []Field, operation ResourceRe
 		values[actual[key].Name] = value
 	}
 	if operation.Action == "insert" {
+		for name, val := range bindings {
+			if val == "" {
+				return nil, nil, Error(403, "report_profile_missing", "用户资料缺少新增记录所需的字段，请联系管理员")
+			}
+			values[actual[strings.ToLower(name)].Name] = val
+		}
 		for key, field := range configured {
 			name := actual[key].Name
 			_, options := parameterArray(field.DefaultData)

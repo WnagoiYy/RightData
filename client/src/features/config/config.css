@@ -1134,8 +1134,33 @@
 .rd-report-fields .report-align-control { display: flex; }
 .rd-report-fields .report-align-control .ant-radio-button-wrapper { padding: 0 9px; }
 .rd-report-drill-target { max-width: 500px; margin-bottom: 16px; }
-.rd-report-sort-filter:not([hidden]) { display: grid; gap: 20px; }
-.rd-report-sort-filter > section > strong { display: block; margin-bottom: 12px; }
+.rd-report-other {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 500px), 1fr));
+  gap: 16px;
+  align-items: start;
+}
+.rd-report-other > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+  padding: 16px;
+  border: 1px solid var(--rd-config-border);
+  border-radius: 8px;
+}
+.rd-report-sort, .rd-report-other .rd-data-permission > .ant-space {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 34px;
+}
+.rd-report-sort > span { font-weight: 600; flex: none; }
+.rd-report-sort .ant-select { flex: 1; min-width: 0; max-width: 380px; }
+.rd-report-other section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; padding-top: 14px; border-top: 1px solid var(--rd-config-border); }
+.rd-report-other .rd-filter-row { flex-wrap: wrap; }
+.rd-report-other .rd-filter-row > .ant-select { min-width: 0; flex: 1 1 110px; }
+.rd-report-other .rd-filter-row > .ant-input { flex: 2 1 130px; }
+.rd-report-other .rd-filter-group { min-width: 0; }
 .rd-filter-editor { display: grid; gap: 8px; }
 .rd-filter-row { display: flex; gap: 8px; align-items: start; }
 .rd-filter-row > .ant-select { min-width: 140px; }
@@ -1176,7 +1201,9 @@
   overflow-x: auto;
   padding-block: var(--rd-report-filter-padding);
 }
-.rd-report-querybar[data-expanded="true"] { z-index: 4; }
+.rd-report-runtime > .rd-config-data-surface { isolation: isolate; }
+.rd-report-querybar-slot { z-index: 1; }
+.rd-report-querybar[data-expanded="true"] { z-index: 1; }
 .rd-report-filter-row {
   display: flex;
   align-items: center;
@@ -1254,3 +1281,6 @@
 .rd-config-field > .ant-switch { justify-self: start; width: auto; }
 .rd-config-param { display: flex; align-items: center; gap: 8px; }
 .rd-config-param > span { white-space: nowrap; }
+
+.rd-binding-row { display: grid; grid-template-columns: minmax(0, 2fr) auto minmax(0, 3fr) auto; align-items: center; gap: 10px; }
+.rd-binding-row .ant-select { min-width: 0; }

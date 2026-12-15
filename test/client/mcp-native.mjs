@@ -21,12 +21,13 @@ const frontendPort = Number(process.env.RIGHTDATA_MCP_TEST_FRONTEND_PORT || 1420
 const page = browser.contexts()[0].pages().find(p=>[`http://localhost:${frontendPort}`,`http://127.0.0.1:${frontendPort}`].includes(new URL(p.url()).origin));
 assert.ok(page,'isolated native test window');
 const invoke = (command, args={}) => page.evaluate(({command,args})=>window.__TAURI_INTERNALS__.invoke(command,args),{command,args});
-const config = async ()=>(await invoke('mcp_pair')).mcpServers.rightdata;
+const config = async () => (await invoke('mcp_status')).url;
 const uid=()=>randomUUID();
-let connection;
+const port=Number(process.env.RIGHTDATA_TEST_MCP_PORT || 39281);
+const connection={type:'streamableHttp',url:'http://127.0.0.1:'+port+'/mcp'};
 const checks=[];
 const passed=name=>{checks.push(name);console.log('PASS '+name);};
-async function rpc(method,params={},headers=connection.headers){
+async function rpc(method,params={},headers={}){
   const res=await fetch(connection.url,{method:'POST',headers:{'Content-Type':'application/json',Accept:'application/json, text/event-stream',...headers},body:JSON.stringify({jsonrpc:'2.0',id:uid(),method,params})});
   return {status:res.status,reply:await res.json().catch(()=>null)};
 }
@@ -47,7 +48,6 @@ async function verifyDeliveredWorkbook(reply, expected) {
   const book=XLSX.read(await readFile(new URL(delivery.fileUri)),{type:'buffer'});
   const rows=XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]],{header:1,raw:false});
   assert.deepEqual(rows,expected);
-  await expect.poll(async ()=>(await call('get_job',{id:reply.jobId})).clientReport?.outcome,{timeout:30000}).toBe('success');
 }
 async function login(username,password){
   await invoke('auth_logout').catch(()=>{});
@@ -58,17 +58,24 @@ async function login(username,password){
   await expect(page.getByPlaceholder('请输入密码')).toHaveCount(0,{timeout:18000});
 }
 try {
-  await invoke('transport_configure',{request:{serverUrl:session.address,discoveryUrl:null,allowPublicRelay:false,rebindInstance:true}});
+  await invoke('transport_configure',{request:{serverUrl:session.address,discoveryUrl:null,allowPublicRelay:false}});
   await login(session.username,session.password);
+  assert.ok((await tools()).includes('assign_user_roles'),'登录后自动提供当前账号的工具');
   await page.evaluate(()=>{window.location.hash='mcp';});
-  await page.getByRole('button',{name:/^(配对 WorkBuddy|查看连接配置)$/}).click();
-  const initial=await page.getByRole('textbox',{name:'WorkBuddy 配对配置'}).inputValue();
-  connection=JSON.parse(initial).mcpServers.rightdata;
+  await page.getByRole('button',{name:'MCP 连接信息'}).click();
+  const initial=await page.getByRole('textbox',{name:'MCP 连接配置'}).inputValue();
+  assert.deepEqual(JSON.parse(initial),{mcpServers:{rightdata:connection}});
+  await expect(page.getByRole('button',{name:'复制地址'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'复制配置'})).toBeVisible();
+  await expect(page.getByText(/配对|WorkBuddy/)).toHaveCount(0);
   await page.keyboard.press('Escape');
   assert.equal((await rpc('initialize',{protocolVersion:'2025-11-25',capabilities:{},clientInfo:{name:'integration',version:'1'}})).reply.result.serverInfo.name,'rightdata');
-  assert.equal((await rpc('tools/list',{},{})).status,401);
+  assert.equal((await rpc('tools/list',{},{Origin:'https://example.invalid'})).status,403);
+  assert.equal((await rpc('tools/list',{},{'Content-Type':'text/plain'})).status,415);
   const adminTools=await tools();
   assert.ok(adminTools.includes('assign_user_roles'));
+  const legacyHeaders={Authorization:'Bearer obsolete-connector'};
+  assert.deepEqual((await rpc('tools/list',{},legacyHeaders)).reply.result.tools.map(t=>t.name),adminTools);
   const upload=(await rpc('tools/list')).reply.result.tools.find(t=>t.name==='upload_file');
   const inbox=upload.inputSchema.properties.attachment.description.match(/复制到 (.+)，再/u)[1];
   const {join}=await import('node:path');
@@ -105,7 +112,7 @@ try {
   assert.ok((await call('list_flows')).items.some(row=>row.id===flow.id));
   await call('delete_flow',{id:flow.id});
   passed('工具清单对齐服务端路由、查阅资料、管理在线链接与流程草稿');
-  passed('原生管理页生成配置、HTTP 握手及配对凭证校验');
+  passed('通用 MCP 配置仅含地址与类型，本机握手与来源校验通过');
   const db=await call('create_database',{name:'MCP-'+uid()+'.duckdb',password:uid()});
   const daily=await verifyDailyFlow({call,invoke,db,runtime,page,login,session});
   passed('本地编排按指定账期入库，重试无重复，手动云同步与复制独立');
@@ -152,7 +159,7 @@ try {
   await verifyDeliveredWorkbook(exported,[['id','region'],['1','贵阳'],['2','遵义']]);
   const summary=await call('export_table',{datasetId:db.id,table,fields:[],aggregates:[{function:'count',alias:'row_count'}],operationId:uid()});
   await verifyDeliveredWorkbook(summary,[['row_count'],['2']]);
-  passed('按业务名导出报表与汇总，直接回读 MCP 文件并核验保存记录');
+  passed('按业务名导出报表与汇总，直接回读 MCP 文件');
   passed('保存报表、绑定动态菜单、资源查询、全量导出任务');
   const importLogs = await call('import_logs',{limit:1});
   assert.equal(importLogs.items.length,1);
@@ -166,10 +173,11 @@ try {
   await call('assign_user_roles',{id:user.id,expectedRoleIds:[],roleIds:[role]});
   await invoke('auth_logout');
   assert.deepEqual(await tools(),[]);
+  assert.deepEqual((await rpc('tools/list',{},legacyHeaders)).reply.result.tools,[]);
   assert.ok((await rpc('tools/call',{name:'query_resource',arguments:{resourceName:reportName}})).reply.error);
   passed('直接创建角色和用户、分配角色，登出后工具列表为空并拒绝业务调用');
   await login(username,password);
-  assert.deepEqual(await config(),connection);
+  assert.equal(await config(),connection.url);
   assert.equal((await call('query_resource',{resourceName:reportName})).total,2);
   const readerTools=await tools();
   assert.ok(readerTools.includes('query_resource'));
@@ -195,11 +203,19 @@ try {
   await changeMenus(['menu:'+menu],3);
   assert.deepEqual(await tools(),[]);
   assert.ok((await rpc('tools/call',{name:'query_resource',arguments:{id}})).reply.error);
-  await assert.rejects(()=>invoke('mcp_pair'));
+  await assert.rejects(()=>invoke('mcp_status'));
   await changeMenus(['page:mcp','menu:'+menu],4);
   assert.deepEqual((await tools()).sort(),readerTools.slice().sort());
-  passed('在线撤销与恢复角色菜单无需重新配对');
+  passed('在线撤销与恢复角色菜单沿用同一连接');
+  await login(session.username,session.password);
+  assert.ok((await tools()).includes('assign_user_roles'));
+  // The desktop client batches file-generation events every five minutes.
+  await expect.poll(async () => Promise.all([exported,summary].map(async ({jobId}) =>
+    (await call('get_job',{id:jobId})).clientReport?.outcome
+  )), {timeout:330000,intervals:[1000,5000,10000]}).toEqual(['success','success']);
+  passed('切回管理员后核验两项导出的保存记录');
   if (process.env.RIGHTDATA_MCP_TEST_WORKBUDDY==='1') {
+    await login(username,password);
     const cfg=await fetch(session.address+'/api/v1/configs?kind=role',{headers:adminHeaders}).then(r=>r.json());
     const selected=cfg.data.items.find(t=>t.id===role);
     const scoped=await fetch(session.address+'/api/v1/configs/'+role,{method:'PUT',headers:{...adminHeaders,'Idempotency-Key':uid()},body:JSON.stringify({kind:'role',name:username,version:selected.version,body:{...selected.body,menuIds:['page:mcp','menu:'+menu,'page:files'],permissions:['data.export','files.write','files.read']}})}).then(r=>r.json());
@@ -208,7 +224,6 @@ try {
 
     await writeFile(new URL('reader-connection.json',runtime),JSON.stringify({mcpServers:{rightdata:connection}}));
   } else {
-    await invoke('mcp_revoke');
     await invoke('auth_logout');
   }
   await writeFile(new URL('result.json',runtime),JSON.stringify({checks,adminTools:adminTools.length,readerTools,report:id,reportName,role,menu,exportJob:exported.jobId},null,2));

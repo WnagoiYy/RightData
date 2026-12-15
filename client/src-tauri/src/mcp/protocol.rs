@@ -1,4 +1,4 @@
-use super::{Business, Mcp, PORT, TOOLS};
+use super::{Business, Mcp, TOOLS};
 use crate::transport::AppState;
 use axum::{
     Json, Router,
@@ -9,7 +9,6 @@ use axum::{
     routing::any,
 };
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager};
 
 const VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
@@ -23,7 +22,7 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
     let mcp = app.state::<Mcp>();
     let state = app.state::<AppState>();
     let headers = request.headers();
-    let host = format!("127.0.0.1:{PORT}");
+    let host = format!("127.0.0.1:{}", mcp.port);
     if headers.get("host").and_then(|h| h.to_str().ok()) != Some(host.as_str())
         || headers
             .get("origin")
@@ -31,30 +30,8 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
     {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let unauthorized = || {
-        (
-            StatusCode::UNAUTHORIZED,
-            [("WWW-Authenticate", "Bearer realm=\"RightData\"")],
-        )
-            .into_response()
-    };
-    let Some(token) = headers
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-    else {
-        return unauthorized();
-    };
-    let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
-    if !mcp
-        .pair
-        .lock()
-        .await
-        .as_ref()
-        .is_some_and(|p| p.digest == digest)
-    {
-        return unauthorized();
-    }
+    // External headers never supply the business identity. Bind each request to
+    // the desktop session that was active before reading its body.
     let session = state.mcp_generation().await.ok();
     if headers
         .get("mcp-protocol-version")
@@ -69,16 +46,6 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
             move |(app, previous)| async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                    if !app
-                        .state::<Mcp>()
-                        .pair
-                        .lock()
-                        .await
-                        .as_ref()
-                        .is_some_and(|p| p.digest == digest)
-                    {
-                        return None;
-                    }
                     let current = app.state::<AppState>().mcp_generation().await.ok();
                     if current != previous {
                         let event = Event::default().event("message").data(
@@ -130,12 +97,15 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
         }
         "ping" => json!({}),
         "tools/list" | "tools/call" => {
-            let Some(generation) = session else {
-                return if method == "tools/list" {
+            let session_unavailable = || {
+                if method == "tools/list" {
                     Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}})).into_response()
                 } else {
                     rpc_error(id, -32602, "请先登录 RightData，然后重试")
-                };
+                }
+            };
+            let Some(generation) = session else {
+                return session_unavailable();
             };
             let tool = if method == "tools/call" {
                 let name = msg.pointer("/params/name").and_then(Value::as_str);
@@ -149,7 +119,7 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
             let business = match Business::connect(&state, generation).await {
                 Ok(b) => b,
                 Err(e) if e.status == Some(401) || e.code == "unauthenticated" => {
-                    return unauthorized();
+                    return session_unavailable();
                 }
                 Err(e) => return rpc_error(id, -32603, &e.message),
             };
@@ -165,7 +135,7 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
                 .await
             {
                 Ok(a) => a,
-                Err(e) if e.status == Some(401) => return unauthorized(),
+                Err(e) if e.status == Some(401) => return session_unavailable(),
                 Err(e) if e.status == Some(403) => {
                     return if method == "tools/list" {
                         Json(json!({"jsonrpc":"2.0","id":id,"result":{"tools":[]}})).into_response()
@@ -175,15 +145,8 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
                 }
                 Err(e) => return rpc_error(id, -32603, &e.message),
             };
-            if state.mcp_generation().await.ok() != Some(generation)
-                || !mcp
-                    .pair
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|p| p.digest == digest)
-            {
-                return unauthorized();
+            if state.mcp_generation().await.ok() != Some(generation) {
+                return session_unavailable();
             }
             if let Some(tool) = tool {
                 if !access.grants(tool) {
@@ -227,15 +190,8 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
                 };
                 match result {
                     Ok(mut data) => {
-                        if state.mcp_generation().await.ok() != Some(generation)
-                            || !mcp
-                                .pair
-                                .lock()
-                                .await
-                                .as_ref()
-                                .is_some_and(|p| p.digest == digest)
-                        {
-                            return unauthorized();
+                        if state.mcp_generation().await.ok() != Some(generation) {
+                            return session_unavailable();
                         }
                         if tool.export
                             && let Some(job) = data["jobId"].as_str()
@@ -267,15 +223,8 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
                                 }
                                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                             }
-                            if state.mcp_generation().await.ok() != Some(generation)
-                                || !mcp
-                                    .pair
-                                    .lock()
-                                    .await
-                                    .as_ref()
-                                    .is_some_and(|p| p.digest == digest)
-                            {
-                                return unauthorized();
+                            if state.mcp_generation().await.ok() != Some(generation) {
+                                return session_unavailable();
                             }
                         }
                         if tool.name == "read_feedback_attachment" {
@@ -288,8 +237,12 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
                                 None
                             };
                             match mime {
-                                Some(kind) => json!({"content":[{"type":"image","data":encoded,"mimeType":kind}],"isError":false}),
-                                None => json!({"content":[{"type":"text","text":data.to_string()}],"isError":false}),
+                                Some(kind) => {
+                                    json!({"content":[{"type":"image","data":encoded,"mimeType":kind}],"isError":false})
+                                }
+                                None => {
+                                    json!({"content":[{"type":"text","text":data.to_string()}],"isError":false})
+                                }
                             }
                         } else if let Some(mut link) = file {
                             data["filePath"] = link
@@ -326,6 +279,9 @@ async fn handle(State(app): State<AppHandle>, request: Request) -> Response {
                         );
                     }
                     tools.push(definition);
+                }
+                if state.mcp_generation().await.ok() != Some(generation) {
+                    return session_unavailable();
                 }
                 json!({"tools":tools})
             }

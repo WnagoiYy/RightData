@@ -93,15 +93,16 @@ export async function installNativeMock(page, options = {}) {
   ];
   control.onlineLinks = linkFixture.map(([name, url], index) => ({ id: `online-link-${index + 1}`, name, url, passwordConfigured: false, tags: [], rating: index % 5 + 1, ownerId: user.id, ownerName: user.username, createdAt: '2026-10-23T01:00:00Z', updatedAt: '2026-10-23T01:00:00Z', version: 1 }));
   control.settings = { serverUrl: 'http://127.0.0.1:8003', discoveryUrl: 'https://39.106.128.14', allowPublicRelay: false };
-  const state = () => ({ settings: control.settings, connection: { mode: 'direct', instanceId: 'test-instance', apiVersion: '1', ready: true }, session: { authenticated: control.authenticated, user: control.authenticated ? user : undefined, remember: true } });
+  const state = () => ({ settings: control.settings, connection: { mode: 'direct', apiVersion: '1', ready: true }, session: { authenticated: control.authenticated, user: control.authenticated ? user : undefined, remember: true } });
   const result = data => ({ status: 200, headers: {}, data: { code: 'ok', message: '', data, requestId: 'test-request' } });
-  const query = () => ({ fields, rows: control.rows, total: control.queryTotal ?? control.rows.length, truncated: control.queryTruncated === true, ...(control.querySummary ? { summary: control.querySummary } : {}), ...(control.rowTokens ? { rowTokens: control.rowTokens } : {}) });
+  const query = () => ({ fields, rows: control.rows, total: control.queryTotal ?? control.rows.length, truncated: control.queryTruncated === true, ...(control.querySummary ? { summary: control.querySummary } : {}), ...(control.boundValues ? { boundValues: control.boundValues } : {}), ...(control.rowTokens ? { rowTokens: control.rowTokens } : {}) });
   control.query = query;
   await page.exposeFunction('__rightdataTestNative', async (command, args) => {
     const input = args?.request || args?.input || {};
     control.requests.push({ command, ...input });
     try {
       if (control.failNext) { const error = control.failNext; control.failNext = undefined; throw error; }
+      if (command === 'development_command') return { ok: true, value: await control.development?.(input) ?? (['list','logs'].includes(input.action)?[]:{}) };
       if (command === 'transport_get_state') return { ok: true, value: state() };
       if (command === 'dacp_status') return { ok: true, value: { saved: Boolean(control.dacpCredential) } };
       if (command === 'dacp_open') {
@@ -167,7 +168,7 @@ export async function installNativeMock(page, options = {}) {
       if (command === 'transport_probe') {
         if (control.probeGate) await control.probeGate;
         if (control.probeError) throw control.probeError;
-        return { ok: true, value: { service: 'RightData', instanceId: 'test-instance', apiVersion: '1', ready: true, mode: 'direct', latencyMs: 4 } };
+        return { ok: true, value: { service: 'RightData', apiVersion: '1', ready: true, mode: 'direct', latencyMs: 4 } };
       }
       if (command === 'transport_configure') { control.settings = input; return { ok: true, value: state() }; }
       if (command === 'auth_restore') {
@@ -213,6 +214,11 @@ export async function installNativeMock(page, options = {}) {
       if (command === 'python_settings_save') {
         control.pythonPath = input.defaultPath || '';
         return { ok: true, value: { saved: true, defaultPath: control.pythonPath } };
+      }
+      if (command === 'pick_database_package') return { ok: true, value: control.packagePath || null };
+      if (command === 'api_upload' && input.path === '/api/v1/data-files/package/restore') {
+        (control.packageUploads ??= []).push(input.filePath);
+        return { ok: true, value: { status: 200, data: { code: 'ok', data: { restartRequired: true } } } };
       }
       if (command === 'api_download_read') {
         if (control.exportReadError) throw control.exportReadError;
@@ -265,7 +271,7 @@ export async function installNativeMock(page, options = {}) {
       const url = new URL(input.path, 'http://test');
       const path = decodeURIComponent(url.pathname);
       if (control.pathErrors?.has(path)) throw control.pathErrors.get(path);
-      if (control.backendRequest && (path.startsWith('/api/v1/collaboration') || path === '/api/v1/overview' || path.startsWith('/api/v1/resources/') || path === '/api/v1/auth/me' || path === '/api/v1/menus')) {
+      if (control.backendRequest && (path === '/api/v1/folders' || path.startsWith('/api/v1/collaboration') || path === '/api/v1/overview' || path.startsWith('/api/v1/resources/') || path === '/api/v1/auth/me' || path === '/api/v1/menus')) {
         return { ok: true, value: await control.backendRequest(input) };
       }
       let data;
@@ -292,7 +298,12 @@ export async function installNativeMock(page, options = {}) {
       }
       else if (path === '/api/v1/data-connections') data = {items:[{id:'rights-connection',name:'权益业务库',datasetId:'rights-db'}]};
       else if (path === '/api/v1/datasets') data = { datasets: Object.hasOwn(control, 'datasets') ? control.datasets : [{ id: 'rights-db', name: '权益业务库' }] };
-      else if (path === '/api/v1/table-info') data = { items: control.tableInfo || [] };
+      else if(path==='/api/v1/table-info'){
+ const all=control.tableInfo||[],{datasetId,search='',page=1,size=50}=input.query||{};
+ const rows=all.filter(r=>(!datasetId||r.datasetId===datasetId)&&[r.schemaName,r.tableName,r.comment].join(' ').includes(search));
+ const databases=[...new Set(all.map(t=>t.datasetId))].map(id=>{const list=all.filter(t=>t.datasetId===id);return {id,file:list[0].databaseFile,name:list[0].databaseFile,count:list.length}});
+ data={items:rows.slice((page-1)*size,page*size),total:rows.length,databases};
+}
       else if (path === '/api/v1/table-info/fields') {
         const identity = ['datasetId', 'schemaName', 'tableName'].map(key => url.searchParams.get(key));
         data = { fields: control.tableInfoFields?.get(JSON.stringify(identity)) || [] };
@@ -302,7 +313,29 @@ export async function installNativeMock(page, options = {}) {
       else if (path.endsWith('/query') || path.endsWith('/sql:query')) data = query();
       else if (path.endsWith('/records:mutate')) data = { inserted: 0, updated: 1, deleted: 0 };
       else if (path.endsWith('/schema:mutate')) data = { success: true };
+      else if (path === '/api/v1/report-series') data = { items: [{ prefix: 'R', name: '通用报表', kind: 'report', assigned: 0, next: 'R01' }] };
       else if (path === '/api/v1/configs') data = { items: [...control.configs.values()].filter(config => !url.searchParams.get('kind') || config.kind === url.searchParams.get('kind')) };
+      else if (path === '/api/v1/folders') {
+        const {kind,parent='',scope,search='',rating,tag,size=50,page=1}=input.body || input.query;
+        const folders=(control.folders??=[]).filter(f=>f.kind===kind);
+        const records=kind==='files'?control.files:kind==='online-links'?control.onlineLinks:control.documents||[];
+        if(input.method==='POST'){
+          const {action,id,ids,name}=input.body;
+          data={};
+          if(action==='create')control.folders.push({kind,name,id:'dir-'+Date.now(),parent,ownerId:user.id});
+          if(action==='move')for(const row of records)if(ids.includes(row.id))row.folderId=parent;
+          if(action==='recent')records.find(row=>row.id===id).recent=true;
+          if(action==='rename')folders.find(row=>row.id===id).name=name;
+          if(action==='delete')control.folders=control.folders.filter(row=>row.id!==id);
+        }else{
+          const children=folders.filter(f=>f.parent===parent);
+          const path=[];let cursor=parent;
+          while(cursor){const f=folders.find(f=>f.id===cursor);if(!f)break;path.unshift(f);cursor=f.parent}
+          const rows=records.filter(r=>(scope||search||(r.folderId||'')===parent)&&(!tag||r.tags.includes(tag))&&(!Number(rating)||r.rating===Number(rating))&&(scope!=='recent'||r.recent)&&[r.name,r.title,r.url,...(r.tags||[])].join(' ').includes(search));
+          const items=[...(!scope&&!search?children.map(f=>({...f,directory:true,folderId:parent})):[]),...rows].map(r=>({...r,ownerName:user.username,location:folders.find(f=>f.id===r.folderId)?.name||'根目录'}));
+          data={children,path,items:items.slice((page-1)*size,page*size),total:items.length,tags:[...new Set(records.flatMap(r=>r.tags||[]))]};
+        }
+      }
       else if (path === '/api/v1/online-links') {
         if (input.method === 'POST') {
           const item = { ...input.body, id: `online-link-${Date.now()}`, passwordConfigured: Boolean(input.body.password), ownerId: user.id, ownerName: user.username, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(), version: 1 };

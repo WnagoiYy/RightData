@@ -38,7 +38,7 @@ test('collaboration with live service, markdown preview, tasks and menu list', a
   const button = (name) => page.getByRole('button', { name });
   await button('新建文档').click();
   const name = '使用记录' + Date.now();
-  await dialog.getByLabel('文档分类').fill('开发');
+  await expect(dialog.getByLabel('文档分类')).toHaveCount(0);
   await dialog.getByLabel('文档名').fill(name);
   await dialog.locator('textarea').first().fill('# 实时预览');
   await expect(dialog.locator('.wmde-markdown h1')).toHaveText('实时预览');
@@ -69,7 +69,7 @@ test('collaboration with live service, markdown preview, tasks and menu list', a
   }
   await page.getByRole('menuitem', { name: '菜单申请', exact: true }).click();
   await expect(button('申请审核')).toBeVisible();
-  await expect(page.getByText('协作事务 / 系统文档', { exact: true })).toBeVisible();
+  await expect(page.locator('.collab-menu-table').getByText('系统文档', { exact: true })).toBeVisible();
   await page.goto('/#menus');
   await expect(page.getByRole('columnheader', { name: '序号' })).toBeVisible();
 });

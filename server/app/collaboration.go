@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -16,7 +17,7 @@ import (
 const collaborationSchema = `CREATE TABLE IF NOT EXISTS collaboration (
  id VARCHAR PRIMARY KEY,kind VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,
  menu_id VARCHAR NOT NULL,status VARCHAR NOT NULL,body VARCHAR NOT NULL,
- version BIGINT NOT NULL,updated_at TIMESTAMP NOT NULL)`
+ version BIGINT NOT NULL,updated_at TIMESTAMP NOT NULL,folder_id VARCHAR DEFAULT '')`
 const collaborationAttachments = `CREATE TABLE IF NOT EXISTS collaboration_files (
  item_id VARCHAR,stage VARCHAR,content BLOB NOT NULL,PRIMARY KEY(item_id,stage))`
 const readApprovedMenus = `SELECT owner_id,menu_id FROM collaboration
@@ -24,9 +25,10 @@ const readApprovedMenus = `SELECT owner_id,menu_id FROM collaboration
 
 type CollaborationController struct{ App *App }
 type CollaborationListReq struct {
-	g.Meta `path:"/api/v1/collaboration" method:"get" tags:"协作事务" summary:"读取协作记录"`
-	Kind   string `json:"kind" in:"query"`
-	ID     string `json:"id" in:"query"`
+	PeopleOnly bool `json:"peopleOnly" in:"query"`
+	g.Meta     `path:"/api/v1/collaboration" method:"get" tags:"协作事务" summary:"读取协作记录"`
+	Kind       string `json:"kind" in:"query"`
+	ID         string `json:"id" in:"query"`
 }
 type CollaborationItem struct {
 	ID         string    `json:"id"`
@@ -51,17 +53,26 @@ type CollaborationItem struct {
 	Version    int       `json:"version"`
 }
 type RequestableMenu struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Granted  bool   `json:"granted"`
-	Disabled bool   `json:"disabled"`
+	ConfigID  string    `json:"configId"`
+	ParentID  string    `json:"parentId"`
+	Directory bool      `json:"directory"`
+	System    bool      `json:"system"`
+	Order     int       `json:"order"`
+	OwnerID   string    `json:"ownerId"`
+	Version   int64     `json:"version"`
+	UpdatedAt time.Time `json:"updatedAt"`
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Granted   bool      `json:"granted"`
+	Disabled  bool      `json:"disabled"`
 }
 type CollaborationListRes struct {
-	Items    []CollaborationItem `json:"items"`
-	Eligible []string            `json:"eligible,omitempty"`
-	People   map[string]string   `json:"people,omitempty"`
-	Menus    []RequestableMenu   `json:"menus,omitempty"`
-	Admin    bool                `json:"admin"`
+	Policy   *CollaborationPolicy `json:"policy,omitempty"`
+	Items    []CollaborationItem  `json:"items"`
+	Eligible []string             `json:"eligible,omitempty"`
+	People   map[string]string    `json:"people,omitempty"`
+	Menus    []RequestableMenu    `json:"menus,omitempty"`
+	Admin    bool                 `json:"admin"`
 }
 
 func collaborationUser(ctx context.Context, kind string) (*User, error) {
@@ -83,7 +94,7 @@ func requestableMenus(u *User, records map[string]menuRecord) []RequestableMenu 
 		if m.Page == "" && m.ResourceID == "" || !menuNavigationVisible(id, records) || m.Page == "agent" {
 			continue
 		}
-		entry := RequestableMenu{ID: id, Name: m.Name, Disabled: !enabledMenuPath(id, records)}
+		entry := RequestableMenu{ConfigID: id, ID: id, Name: m.Name, Disabled: !enabledMenuPath(id, records)}
 		if m.System {
 			entry.Granted = systemMenuAccessible(u, id, records)
 		} else {
@@ -102,6 +113,48 @@ func requestableMenus(u *User, records map[string]menuRecord) []RequestableMenu 
 	return list
 }
 
+// Keep the grant ID and the original application title independent of the display tree.
+func (a *App) applicationMenuTree(ctx context.Context, u *User) ([]RequestableMenu, error) {
+	rows, err := a.DB.QueryContext(ctx, "SELECT id,name,body,owner_id,version,updated_at FROM configs WHERE kind='menu'")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	records := map[string]menuRecord{}
+	metadata := map[string]RequestableMenu{}
+	for rows.Next() {
+		var entry RequestableMenu
+		var raw string
+		if err = rows.Scan(&entry.ConfigID, &entry.Name, &raw, &entry.OwnerID, &entry.Version, &entry.UpdatedAt); err != nil {
+			return nil, err
+		}
+		policy, parseErr := parseMenuPolicy(json.RawMessage(raw))
+		if parseErr != nil {
+			continue
+		}
+		records[entry.ConfigID] = menuRecord{ID: entry.ConfigID, Name: entry.Name, MenuPolicy: policy}
+		entry.ParentID, entry.System, entry.Order = policy.ParentID, policy.System, policy.Order
+		entry.Directory = policy.Page == "" && policy.ResourceID == ""
+		metadata[entry.ConfigID] = entry
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	list := make([]RequestableMenu, 0, len(records))
+	for id, entry := range metadata {
+		if entry.Directory && menuNavigationVisible(id, records) {
+			entry.ID = id
+			list = append(list, entry)
+		}
+	}
+	for _, grant := range requestableMenus(u, records) {
+		entry := metadata[grant.ConfigID]
+		entry.ID, entry.Disabled, entry.Granted = grant.ID, grant.Disabled, grant.Granted
+		list = append(list, entry)
+	}
+	return list, nil
+}
+
 func (c *CollaborationController) List(ctx context.Context, r *CollaborationListReq) (*CollaborationListRes, error) {
 	u, err := collaborationUser(ctx, r.Kind)
 	if err != nil {
@@ -109,11 +162,10 @@ func (c *CollaborationController) List(ctx context.Context, r *CollaborationList
 	}
 	out := &CollaborationListRes{Items: []CollaborationItem{}, Admin: HasPermission(u, "*")}
 	if r.Kind == "menu-requests" {
-		records, err := c.App.menuRecords(ctx)
+		out.Menus, err = c.App.applicationMenuTree(ctx, u)
 		if err != nil {
 			return nil, err
 		}
-		out.Menus = requestableMenus(u, records)
 	}
 	if r.ID == "" {
 		out.People = map[string]string{}
@@ -153,6 +205,17 @@ func (c *CollaborationController) List(ctx context.Context, r *CollaborationList
 			}
 		}
 	}
+	if r.ID == "" && (r.Kind == "tasks" || r.Kind == "feedback") {
+		p, e := readPolicy(ctx, c.App.DB, r.Kind)
+		if e != nil {
+			return nil, e
+		}
+		p.filter(out.Eligible)
+		out.Policy = &p
+	}
+	if r.PeopleOnly {
+		return out, nil
+	}
 	projection := "body"
 	if r.Kind == "knowledge" && r.ID == "" {
 		projection = "CAST(json_merge_patch(body,'{\"content\":null}') AS VARCHAR)"
@@ -179,6 +242,7 @@ func (c *CollaborationController) List(ctx context.Context, r *CollaborationList
 }
 
 type CollaborationSaveReq struct {
+	FolderID string `json:"folderId"`
 	g.Meta   `path:"/api/v1/collaboration" method:"post" tags:"协作事务" summary:"提交协作操作"`
 	Kind     string `json:"kind"`
 	Action   string `json:"action"`
@@ -207,7 +271,11 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 	if len(r.Content) > 1024*1024 || len(r.Data) > 8*1024*1024 {
 		return nil, Error(413, "too_large", "正文或附件过大")
 	}
-	if r.Kind == "menu-requests" {
+	if r.Kind == "knowledge" {
+		c.App.folderMu.Lock()
+		defer c.App.folderMu.Unlock()
+	}
+	if r.Kind == "menu-requests" || r.Kind == "tasks" || r.Kind == "feedback" {
 		c.App.authMu.Lock()
 		defer c.App.authMu.Unlock()
 	}
@@ -260,10 +328,24 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 		switch r.Action {
 		case "create", "edit":
 			item.Status = "published"
-			item.Category = strings.TrimSpace(r.Category)
+			if create {
+				if _, err = folderPath(ctx, tx, r.Kind, r.FolderID); err != nil {
+					return nil, err
+				}
+				// Older clients still create documents by category.
+				if category := strings.TrimSpace(r.Category); category != "" && r.FolderID == "" {
+					if _, err = tx.ExecContext(ctx, "INSERT INTO resource_folders(id,kind,parent_id,name,owner_id) VALUES(?, 'knowledge','',?,?) ON CONFLICT DO NOTHING", NewID(), category, u.ID); err != nil {
+						return nil, err
+					}
+					if err = tx.QueryRowContext(ctx, "SELECT id FROM resource_folders WHERE kind='knowledge' AND parent_id='' AND name=?", category).Scan(&r.FolderID); err != nil {
+						return nil, err
+					}
+					item.Category = category
+				}
+			}
 			item.Title = strings.TrimSpace(r.Title)
 			item.Content = r.Content
-			if item.Category == "" || item.Title == "" || strings.TrimSpace(item.Content) == "" {
+			if item.Title == "" || strings.TrimSpace(item.Content) == "" {
 				return nil, invalid
 			}
 		case "transfer":
@@ -335,9 +417,19 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 			}
 		}
 	case "tasks", "feedback":
+		p, e := readPolicy(ctx, tx, r.Kind)
+		if e != nil {
+			return nil, e
+		}
 		switch r.Action {
 		case "create":
-			if item.Title == "" || strings.TrimSpace(item.Content) == "" || u.ID == r.Reviewer || !person(r.Reviewer) {
+			if r.Reviewer == "" {
+				r.Reviewer = p.DefaultReviewer
+			}
+			if r.Reviewer == u.ID || !slices.Contains(p.Reviewers, r.Reviewer) || !person(r.Reviewer) {
+				return nil, Error(400, "invalid_reviewer", "请指定本人以外的有效审核人")
+			}
+			if item.Title == "" || strings.TrimSpace(item.Content) == "" {
 				return nil, invalid
 			}
 			if r.Due != "" {
@@ -348,12 +440,15 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 			item.Reviewer = r.Reviewer
 			item.Due = r.Due
 		case "approve", "reject":
-			if item.Status != "pending" || u.ID == item.Owner || (!admin && item.Reviewer != u.ID) {
+			if item.Status != "pending" || u.ID == item.Owner || (!admin && (item.Reviewer != u.ID || !slices.Contains(p.Reviewers, u.ID) || !person(u.ID))) {
 				return nil, denied
 			}
 			if r.Action == "approve" {
-				if !person(r.Assignee) {
-					return nil, invalid
+				if r.Assignee == "" {
+					r.Assignee = p.DefaultAssignee
+				}
+				if !slices.Contains(p.Assignees, r.Assignee) || !person(r.Assignee) {
+					return nil, Error(400, "invalid_assignee", "请选择有效处理人")
 				}
 				item.Assignee = r.Assignee
 				item.Status = "assigned"
@@ -367,13 +462,15 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 			item.Review = note
 			item.ReviewedAt = now.Format(time.RFC3339)
 		case "start", "complete", "confirm", "resolve":
-			if item.Assignee != u.ID {
+			if !admin && (item.Assignee != u.ID || !slices.Contains(p.Assignees, u.ID) || !person(u.ID)) {
 				return nil, denied
 			}
 			switch {
 			case r.Action == "start" && item.Status == "assigned":
+				item.Assignee = u.ID
 				item.Status = "working"
 			case r.Action == "complete" && (item.Status == "assigned" || item.Status == "working") && note != "":
+				item.Assignee = u.ID
 				item.Result = note
 				item.Status = "done"
 				item.FinishedAt = now.Format(time.RFC3339)
@@ -418,7 +515,7 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 		return nil, err
 	}
 	if create {
-		_, err = tx.ExecContext(ctx, "INSERT INTO collaboration VALUES (?,?,?,?,?,?,?,?)", item.ID, r.Kind, item.Owner, item.Menu, item.Status, string(raw), item.Version, now)
+		_, err = tx.ExecContext(ctx, "INSERT INTO collaboration(id,kind,owner_id,menu_id,status,body,version,updated_at,folder_id) VALUES (?,?,?,?,?,?,?,?,?)", item.ID, r.Kind, item.Owner, item.Menu, item.Status, string(raw), item.Version, now, r.FolderID)
 	} else {
 		var result sql.Result
 		result, err = tx.ExecContext(ctx, "UPDATE collaboration SET owner_id=?,status=?,body=?,version=?,updated_at=? WHERE id=? AND version=?", item.Owner, item.Status, string(raw), item.Version, now, item.ID, r.Version)

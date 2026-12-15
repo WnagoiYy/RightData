@@ -1,3 +1,4 @@
+import { actionColumns } from '../../components/TableActions'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, Button, Empty, message, Popconfirm, Space, Table, Tag, Upload } from 'antd'
 import { ReloadOutlined, UploadOutlined } from '@ant-design/icons'
@@ -137,7 +138,7 @@ export function ScreenPackageEditor({ api, resource, selectedVersion, configDirt
     </Space></div>
     <Failure error={error} />
     {configDirty ? <Alert type="warning" message="保存配置更改后可发布资源版本" /> : null}
-    <Table<ScreenVersion> size="small" rowKey="version" loading={loading} dataSource={versions.items} pagination={false} scroll={{ x: 470, y: 280 }} locale={{ emptyText: '暂无资源版本' }} columns={[
+    <Table<ScreenVersion> size="small" rowKey="version" loading={loading} dataSource={versions.items} pagination={false} scroll={{ x: 470, y: 280 }} locale={{ emptyText: '暂无资源版本' }} columns={actionColumns<ScreenVersion>([
       { title: '版本', dataIndex: 'version', width: 110, render: version => <Space size={4}>{version}{selectedVersion === version ? <Tag>预览</Tag> : null}</Space> },
       { title: '大小', dataIndex: 'sizeBytes', width: 86, render: fileSize },
       { title: '上传时间', dataIndex: 'createdAt', width: 165, render: dateTime },
@@ -147,7 +148,7 @@ export function ScreenPackageEditor({ api, resource, selectedVersion, configDirt
           <Button size="small" type="link" loading={publishing === version.version} disabled={configDirty || !!publishing || uploading || versions.publishedVersion?.version === version.version}>发布</Button>
         </Popconfirm>
       </Space> },
-    ]} />
+    ])} />
     {hasMore ? <Button size="small" loading={loading} disabled={!!publishing} onClick={() => void loadMore()}>加载更多版本</Button> : null}
   </div>
 }

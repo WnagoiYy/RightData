@@ -108,7 +108,6 @@ type ClientEventReq struct {
 	ActorID    string `json:"actorId" v:"length:0,128"`
 	g.Meta     `path:"/api/v1/client-events" method:"post" tags:"运行状态" summary:"幂等补报客户端导出或中转事件"`
 	EventID    string `json:"eventId" v:"required"`
-	InstanceID string `json:"instanceId" v:"required"`
 	OccurredAt string `json:"occurredAt" v:"required"`
 	Category   string `json:"category" v:"required"`
 	Action     string `json:"action" v:"required"`
@@ -126,7 +125,7 @@ func (c *ConfigController) ClientEvent(ctx context.Context, r *ClientEventReq) (
 		return nil, Error(403, "actor_mismatch", "日志用户与当前会话不一致")
 	}
 	receipt, err := c.App.AcceptClientEvent(ctx, u, ClientEventInput{
-		EventID: r.EventID, InstanceID: r.InstanceID, OccurredAt: r.OccurredAt,
+		EventID: r.EventID, OccurredAt: r.OccurredAt,
 		Category: r.Category, Action: r.Action, TargetID: r.TargetID, Outcome: r.Outcome,
 	})
 	if err != nil {
@@ -145,7 +144,6 @@ type ListClientEventsReq struct {
 type ClientEventRecord struct {
 	LogDisplay
 	EventID    string    `json:"eventId"`
-	InstanceID string    `json:"instanceId"`
 	ActorID    string    `json:"actorId"`
 	Category   string    `json:"category"`
 	Action     string    `json:"action"`
@@ -174,7 +172,7 @@ func (c *ConfigController) ListClientEvents(ctx context.Context, r *ListClientEv
 		return nil, Error(400, "invalid_page", "客户端事件查询参数无效")
 	}
 	rows, err := c.App.DB.QueryContext(ctx, `WITH page AS (
-		SELECT event_id,instance_id,actor_id,category,action,target_id,outcome,occurred_at,received_at,applied,actor_name FROM rdlog.main.client_events WHERE (?='' OR category=?) AND (?='' OR target_id=?) AND ((category='relay' AND ?) OR (category='client_export' AND ?)) ORDER BY received_at DESC,actor_id,event_id LIMIT ? OFFSET ?
+		SELECT event_id,actor_id,category,action,target_id,outcome,occurred_at,received_at,applied,actor_name FROM rdlog.main.client_events WHERE (?='' OR category=?) AND (?='' OR target_id=?) AND ((category='relay' AND ?) OR (category='client_export' AND ?)) ORDER BY received_at DESC,actor_id,event_id LIMIT ? OFFSET ?
 	) SELECT p.*,COALESCE(j.payload,''),COALESCE((SELECT NULLIF(c.name,'') FROM connections c WHERE c.file_id=j.dataset_id ORDER BY c.created_at,c.id LIMIT 1),f.name,'')
 	FROM page p LEFT JOIN jobs j ON p.category='client_export' AND j.id=p.target_id LEFT JOIN data_files f ON f.id=j.dataset_id ORDER BY p.received_at DESC,p.actor_id,p.event_id`,
 		r.Category, r.Category, r.TargetID, r.TargetID, HasPage(u, "relay-log"), HasPage(u, "export-log"), r.Limit, r.Offset)
@@ -189,7 +187,7 @@ func (c *ConfigController) ListClientEvents(ctx context.Context, r *ListClientEv
 			occurredRaw string
 			payload     string
 		)
-		if err = rows.Scan(&item.EventID, &item.InstanceID, &item.ActorID, &item.Category, &item.Action, &item.TargetID, &item.Outcome, &occurredRaw, &item.ReceivedAt, &item.Applied, &item.ActorName, &payload, &item.DatasetName); err != nil {
+		if err = rows.Scan(&item.EventID, &item.ActorID, &item.Category, &item.Action, &item.TargetID, &item.Outcome, &occurredRaw, &item.ReceivedAt, &item.Applied, &item.ActorName, &payload, &item.DatasetName); err != nil {
 			return nil, err
 		}
 		item.OccurredAt, err = time.Parse(time.RFC3339Nano, occurredRaw)

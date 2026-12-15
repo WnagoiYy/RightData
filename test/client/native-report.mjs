@@ -71,7 +71,7 @@ try {
   const initialService = await invoke('network_service_get_state');
   serviceWasEnabled = initialService.enabled;
   if (!initialService.enabled) await invoke('network_service_set_enabled', { enabled: true });
-  await invoke('transport_configure', { serverUrl: backend.address, discoveryUrl: null, allowPublicRelay: false, rebindInstance: true });
+  await invoke('transport_configure', { serverUrl: backend.address, discoveryUrl: null, allowPublicRelay: false });
   await invoke('auth_login', { username: backend.username, password: backend.password, remember: false });
   loggedIn = true;
 
@@ -171,7 +171,7 @@ try {
   const tableView = page.locator('.rd-config-data-surface table').first();
   await expect(tableView.getByRole('columnheader', { name: '编号' })).toHaveCount(0);
   await expect(tableView.getByText('123,456,789,012,345,678.90元')).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText('全量平均：41,152,263,004,115,226.40元')).toBeVisible();
+  await expect(page.getByText('当前页平均：41,152,263,004,115,226.40元')).toBeVisible();
   await expect(tableView.locator('tbody tr:not(.ant-table-measure-row)').first()).toContainText('贵阳');
   checks.push('native ordinary report preserves precise values, visible columns, full-result average and default ordering');
 

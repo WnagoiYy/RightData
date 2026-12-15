@@ -33,12 +33,10 @@ pub(crate) fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-pub(crate) fn read_only(input: &str, agent: bool) -> Result<Query<'_>> {
-    let sql = input.trim();
+fn tokenize(sql: &str, agent: bool) -> Result<Vec<Token<'_>>> {
     let bytes = sql.as_bytes();
     let mut tokens = Vec::new();
     let (mut i, mut depth) = (0, 0usize);
-    let mut end = None;
     let single = "仅支持单条只读 SELECT 或 WITH 查询";
     while i < bytes.len() {
         let start = i;
@@ -68,11 +66,7 @@ pub(crate) fn read_only(input: &str, agent: bool) -> Result<Query<'_>> {
                 i += size + 2;
                 continue;
             }
-            _ if end.is_some() => return Err(invalid(single)),
-            ';' if depth == 0 => {
-                end = Some(start);
-                continue;
-            }
+            ';' if depth == 0 => {}
             '\'' | '"' | '`' => {
                 if c == '`' && !agent {
                     return Err(invalid("集市列名请使用双引号"));
@@ -117,6 +111,43 @@ pub(crate) fn read_only(input: &str, agent: bool) -> Result<Query<'_>> {
     }
     if depth != 0 {
         return Err(invalid("SQL 括号不匹配"));
+    }
+    Ok(tokens)
+}
+
+// Split only at unquoted, top-level separators. A comment-only editor has no checks.
+pub(crate) fn checks(input: &str) -> Result<Vec<&str>> {
+    let mut statements = Vec::new();
+    let mut begin = 0;
+    let mut has_sql = false;
+    for token in tokenize(input, false)? {
+        if token.text == ";" {
+            if has_sql {
+                statements.push(read_only(&input[begin..token.start], false)?.source);
+            }
+            has_sql = false;
+            begin = token.start + 1;
+        } else {
+            has_sql = true;
+        }
+    }
+    if has_sql {
+        statements.push(read_only(&input[begin..], false)?.source);
+    }
+    Ok(statements)
+}
+
+pub(crate) fn read_only(input: &str, agent: bool) -> Result<Query<'_>> {
+    let sql = input.trim();
+    let single = "仅支持单条只读 SELECT 或 WITH 查询";
+    let mut tokens = tokenize(sql, agent)?;
+    let end = if tokens.last().is_some_and(|t| t.text == ";") {
+        tokens.pop().map(|t| t.start)
+    } else {
+        None
+    };
+    if tokens.iter().any(|t| t.text == ";") {
+        return Err(invalid(single));
     }
     if !tokens
         .first()

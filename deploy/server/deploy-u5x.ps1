@@ -56,8 +56,8 @@ $script | & ssh @sshArgs $target "tr -d '\015' | sh -s -- '$id' '$digest' '$vers
 if ($LASTEXITCODE -ne 0) { throw "Phone deployment failed. Deployment identifier: $id." }
 
 $current = Read-Probe $probe
-if (!$current -or $current.version -ne $version -or $current.instanceId -ne $previous.instanceId) {
-    throw "EasyTier did not confirm version $version on the original instance: $probe"
+if (!$current -or $current.version -ne $version -or $current.apiVersion -ne '1') {
+    throw "EasyTier did not confirm version ${version}: $probe"
 }
 Write-Output "EasyTier ready: $probe, version $($current.version)"
 $lanProbe = 'https://192.168.3.30:8003/api/probe'
@@ -66,7 +66,7 @@ $lanAddress = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue
     Where-Object { (Get-NetAdapter -InterfaceIndex $_.InterfaceIndex -ErrorAction SilentlyContinue).HardwareInterface }
 if ($lanAddress) {
     $lan = Read-Probe $lanProbe
-    if (!$lan -or $lan.version -ne $version -or $lan.instanceId -ne $current.instanceId) { throw "LAN probe failed: $lanProbe" }
+    if (!$lan -or $lan.version -ne $version -or $lan.apiVersion -ne '1') { throw "LAN probe failed: $lanProbe" }
     Write-Output "LAN ready: $lanProbe"
 } else {
     Write-Output "LAN untested from a separate device: this Windows PC has no interface on 192.168.3.0/24."

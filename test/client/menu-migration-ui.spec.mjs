@@ -34,7 +34,8 @@ test('新增一级目录和二级资源菜单，表单保持同行并阻止循�
   await expect(page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')).not.toContainText('权益日常明细');
   await modal.getByLabel('菜单名称', { exact: true }).click();
   await modal.locator('.rd-config-field').filter({ hasText: '绑定资源' }).locator('.ant-select').click();
-  await page.locator('.ant-select-item-option-content').filter({ hasText: '权益日常明细' }).click();
+  await page.locator('.ant-cascader-menu-item-content').filter({hasText:/^报表$/}).click();
+  await page.locator('.ant-cascader-menu-item-content').filter({hasText:'权益日常明细'}).click();
   await modal.getByRole('button', { name: '保存', exact: true }).click();
   await expect.poll(() => [...control.configs.values()].find(item => item.name === '销售明细')?.body.parentId).toBe(directory.id);
   await modal.getByRole('button', { name: '取消', exact: true }).click();

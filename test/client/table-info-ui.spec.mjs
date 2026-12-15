@@ -27,8 +27,7 @@ test('数据管理显示数据表信息并按库和表备注筛选', async ({ pa
   await search.fill('订单流水');
   await expect(catalog.getByRole('cell', { name: 'archive.duckdb' })).toHaveCount(0);
   await search.clear();
-  await page.getByRole('combobox', { name: '数据库文件' }).click();
-  await page.locator('.ant-select-item-option').getByText('archive.duckdb', { exact: true }).click();
+  await page.getByRole('button', { name: /archive.duckdb/ }).click();
   await expect(catalog.getByRole('cell', { name: 'orders.duckdb' })).toHaveCount(0);
   await expect(catalog.getByRole('cell', { name: 'archive.duckdb' })).toBeVisible();
 });
@@ -47,7 +46,26 @@ test('表结构弹窗区分同名表并显示默认值、主键和可空状态',
   await expect(dialog.getByRole('row').filter({ hasText: '金额' }).getByRole('cell')).toHaveText(['金额', '—', 'DECIMAL(18,2)', '是', '0.00', '否', '否']);
   const request = control.requests.find(item => item.path?.startsWith('/api/v1/table-info/fields?'));
   expect(Object.fromEntries(new URL(request.path, 'http://localhost').searchParams)).toEqual({ datasetId: 'archive-db', schemaName: 'history', tableName: '订单 & 明细' });
-  await dialog.locator('.ant-modal-footer').getByRole('button', { name: '关闭', exact: true }).click();
+  await expect(dialog.locator('.ant-modal-footer')).toHaveCount(0);
+  await expect(dialog.locator('.ant-modal-body')).toHaveCSS('overflow-y', 'hidden');
+  const body = dialog.locator('.ant-table-body');
+  expect(await body.evaluate(el => el.scrollHeight <= el.clientHeight)).toBe(true);
+  await dialog.locator('.ant-modal-close').click();
+  await expect(dialog).toBeHidden();
+
+  const fields = Array.from({ length: 60 }, (_, i) => ({ name: '字段' + i, dataType: 'INTEGER' }));
+  control.tableInfoFields.set(JSON.stringify([archive.datasetId, archive.schemaName, archive.tableName]), fields);
+  await page.getByRole('row').filter({ hasText: 'archive.duckdb' }).getByRole('button', { name: '查看表结构' }).click();
+  await expect(dialog.getByText('字段59', { exact: true })).toBeAttached();
+  for (const height of [900, 500]) {
+    await page.setViewportSize({ width: 1200, height });
+    await expect.poll(() => dialog.evaluate(el => el.offsetHeight)).toBe(height * 0.8);
+    expect(await body.evaluate(el => {
+      el.scrollTop = el.scrollHeight;
+      return el.scrollTop > 0 && el.scrollTop + el.clientHeight === el.scrollHeight;
+    })).toBe(true);
+  }
+  await page.keyboard.press('Escape');
   await expect(dialog).toBeHidden();
 });
 
@@ -62,4 +80,19 @@ test('返回数据表信息时重新读取建表删表后的列表', async ({ pa
   await page.evaluate(() => { location.hash = '#table-info'; });
   await expect(page.getByRole('cell', { name: '新建汇总', exact: true })).toBeVisible();
   await expect(page.getByRole('cell', { name: '订单 & 明细', exact: true })).toHaveCount(0);
+});
+
+test('数据表单页仍能调整分页，切换数据库回第一页', async ({ page }) => {
+  const control = await installNativeMock(page);
+  control.tableInfo = [...Array.from({length: 32}, (_, index) => ({ ...sales, tableName: 'orders_' + index })), archive];
+  await page.goto('/#table-info');
+  const pager = page.locator('.workspace-table .ant-pagination');
+  await pager.locator('.ant-select').click();
+  await page.locator('.ant-select-item-option').filter({hasText:/^20\s*条/}).click();
+  await pager.locator('.ant-pagination-item-2').click();
+  await expect(page.getByRole('cell', {name:'orders_31'})).toBeVisible();
+  await expect(page.getByRole('cell', {name:'orders_0', exact:true})).toHaveCount(0);
+  await page.getByRole('button', { name: /archive.duckdb/ }).click();
+  await expect(page.getByRole('cell', {name:'archive.duckdb'})).toBeVisible();
+  await expect(pager).toHaveCount(0);
 });

@@ -180,7 +180,7 @@ where
     Ok(pages.finish(&columns))
 }
 
-fn input_files(kind: &str, config: &Value) -> Result<Vec<PathBuf>> {
+pub(super) fn input_files(kind: &str, config: &Value) -> Result<Vec<PathBuf>> {
     let path = Path::new(string(config, "path"));
     if !path.is_absolute() {
         return Err(invalid("请输入文件绝对路径"));
@@ -206,7 +206,13 @@ fn input_files(kind: &str, config: &Value) -> Result<Vec<PathBuf>> {
             ..Default::default()
         };
         for entry in
-            std::fs::read_dir(parent).map_err(|e| invalid(format!("{}：{e}", parent.display())))?
+            std::fs::read_dir(parent).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    crate::error::TransportError::validation("source_file_missing", format!("未找到目录：{}", parent.display()))
+                } else {
+                    invalid(format!("{}：{e}", parent.display()))
+                }
+            })?
         {
             let file = entry.map_err(|e| invalid(e.to_string()))?.path();
             if file.is_file()
@@ -226,7 +232,9 @@ fn input_files(kind: &str, config: &Value) -> Result<Vec<PathBuf>> {
     }
     paths.sort();
     if paths.is_empty() {
-        return Err(invalid(format!("未找到输入文件：{}", path.display())));
+        return Err(crate::error::TransportError::validation(
+            "source_file_missing", format!("未找到输入文件：{}", path.display()),
+        ));
     }
     if paths.iter().any(|p| {
         !extensions.contains(
@@ -264,7 +272,11 @@ pub(super) enum FileSource {
 }
 
 pub(super) fn prepare_file_source(kind: &str, mut config: Value) -> Result<FileSource> {
-    let paths = input_files(kind, &config)?;
+    let mut paths = input_files(kind, &config)?;
+    if config["latest"]==true {
+      paths.sort_by_key(|p| p.metadata().and_then(|m|m.modified()).ok());
+      paths=paths.into_iter().rev().take(1).collect();
+    }
     if config["pathsOnly"] == true {
         return Ok(FileSource::Ready(
             json!({"files":paths,"rows":[],"columns":[],"rowCount":0}),

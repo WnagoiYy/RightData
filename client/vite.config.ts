@@ -5,7 +5,20 @@ const host = process.env.TAURI_DEV_HOST;
 
 // https://vite.dev/config/
 export default defineConfig(() => ({
-  plugins: [react()],
+  plugins: [
+    react(),
+    {
+      name: 'rightdata-dev-cache',
+      apply: 'serve',
+      // Test servers must not replace the running desktop client's optimized chunks.
+      config({ server, cacheDir }) {
+        if (!cacheDir && server?.port && server.port !== 1420) {
+          return { cacheDir: `node_modules/.vite-${server.port}` };
+        }
+      },
+    },
+  ],
+  resolve: { dedupe: ['react', 'react-dom'] },
   // Keep the React runtime together across the shell and lazy workspaces.
   build: {
     rolldownOptions: {

@@ -117,6 +117,8 @@ export type DataJob = {
 }
 
 export type DataFile = {
+  databaseName?: string
+  remark?: string
   id: string
   name: string
   kind: 'business' | 'backup' | string

@@ -27,13 +27,16 @@ type Config struct {
 type App struct {
 	DB                  *sql.DB
 	Config              Config
-	InstanceID          string
 	EngineVersion       string
 	systemPassword      string
+	logPassword         string
+	transferMu          sync.Mutex
+	snapshotMu          sync.RWMutex
 	mu                  sync.Mutex
 	handles             map[string]*Database
 	tableCatalogMu      sync.Mutex
 	tableCatalogPending sync.Map
+	folderMu            sync.Mutex
 	authMu              sync.RWMutex
 	profileLocks        [32]sync.Mutex
 	grants              grantMemo
@@ -107,24 +110,25 @@ func lockDatabase(ctx context.Context, db *Database) error {
 }
 
 type User struct {
-	ID                string    `json:"id"`
-	Username          string    `json:"username"`
-	DisplayName       string    `json:"displayName"`
-	Phone             string    `json:"phone"`
-	Email             string    `json:"email"`
-	Company           string    `json:"company"`
-	Department        string    `json:"department"`
-	Section           string    `json:"section"`
-	Position          string    `json:"position"`
-	Builtin           bool      `json:"builtin"`
-	CreatedAt         time.Time `json:"createdAt"`
-	UpdatedAt         time.Time `json:"updatedAt"`
-	Permissions       []string  `json:"permissions"`
-	DirectPermissions []string  `json:"directPermissions"`
-	RoleIDs           []string  `json:"roleIds"`
-	MenuIDs           []string  `json:"menuIds"`
-	activeRoles       []string
-	Disabled          bool `json:"disabled"`
+	ProtectedProfileFields []string  `json:"protectedProfileFields,omitempty"`
+	ID                     string    `json:"id"`
+	Username               string    `json:"username"`
+	DisplayName            string    `json:"displayName"`
+	Phone                  string    `json:"phone"`
+	Email                  string    `json:"email"`
+	Company                string    `json:"company"`
+	Department             string    `json:"department"`
+	Section                string    `json:"section"`
+	Position               string    `json:"position"`
+	Builtin                bool      `json:"builtin"`
+	CreatedAt              time.Time `json:"createdAt"`
+	UpdatedAt              time.Time `json:"updatedAt"`
+	Permissions            []string  `json:"permissions"`
+	DirectPermissions      []string  `json:"directPermissions"`
+	RoleIDs                []string  `json:"roleIds"`
+	MenuIDs                []string  `json:"menuIds"`
+	activeRoles            []string
+	Disabled               bool `json:"disabled"`
 }
 type APIError struct {
 	Status  int

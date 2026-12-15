@@ -27,7 +27,7 @@ mod macos_update;
 use collector::*;
 use commands::*;
 use mcp::transfer::mcp_save_export;
-use mcp::{mcp_exports, mcp_pair, mcp_revoke, mcp_status};
+use mcp::{mcp_exports, mcp_status};
 use dacp::{
     ai_settings_get, ai_settings_save, dacp_close, dacp_credential_save, dacp_open, dacp_resize,
     dacp_set_visible, dacp_status, embed_prewarm, online_link_reset, online_link_close, online_link_open, online_link_resize,
@@ -107,6 +107,14 @@ fn install_tray(app: &mut tauri::App) -> tauri::Result<()> {
     Ok(())
 }
 
+// A regular tauri dev session must not adopt or modify the installed client's connection.
+#[cfg(debug_assertions)]
+fn local_development() -> bool {
+    ["RIGHTDATA_CLIENT_DATA_DIR", "RIGHTDATA_NETWORK_PIPE", "RIGHTDATA_NETWORK_SOCKET"]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
+}
+
 fn app_data_root(app: &tauri::App) -> error::Result<PathBuf> {
     #[cfg(debug_assertions)]
     if let Some(value) = std::env::var_os("RIGHTDATA_CLIENT_DATA_DIR") {
@@ -119,13 +127,18 @@ fn app_data_root(app: &tauri::App) -> error::Result<PathBuf> {
         }
         return Ok(root);
     }
-    app.path()
-        .app_data_dir()
-        .map_err(|_| TransportError::storage("无法确定客户端本地数据目录"))
+    let root = app.path().app_data_dir()
+        .map_err(|_| TransportError::storage("无法确定客户端本地数据目录"))?;
+    #[cfg(debug_assertions)]
+    if local_development() {
+        return Ok(root.join("development"));
+    }
+    Ok(root)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+ if std::env::args_os().nth(1).is_some_and(|s|s=="--rd-sql-worker"){workflow::development::engine::worker();return;}
     let mut context = tauri::generate_context!();
     #[cfg(all(desktop, not(debug_assertions)))]
     if let Some(window) = context
@@ -183,9 +196,9 @@ pub fn run() {
             }
             let state = AppState::new(root.clone())?;
             app.manage(state);
-            app.manage(mcp::Mcp::new(root.clone())?);
+            app.manage(mcp::Mcp::new(root.clone()));
             let handle=app.handle().clone();
-            tauri::async_runtime::spawn(async move { if let Err(e)=mcp::Mcp::restore(handle).await { eprintln!("MCP: {}",e.message); } });
+            tauri::async_runtime::spawn(async move { if let Err(e)=mcp::Mcp::listen(handle).await { eprintln!("MCP: {}",e.message); } });
             let event_queue = client_events::ClientEventQueue::open(root.clone())?;
             let event_queue_error = event_queue.initialization_error();
             app.manage(event_queue);
@@ -218,6 +231,8 @@ pub fn run() {
                 interval.tick().await;
                 loop {
                     interval.tick().await;
+                    let handle=scheduler_handle.clone();
+                    tauri::async_runtime::spawn(async move {workflow::development::tick(&handle.state::<AppState>(),&handle.state::<dacp::DacpManager>()).await;});
                     collector::run_scheduled_jobs(&scheduler_handle).await;
                 }
             });
@@ -234,8 +249,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             transport_get_state,
             mcp_status,
-            mcp_pair,
-            mcp_revoke,
             mcp_exports,
             mcp_save_export,
             transport_get_logs,
@@ -253,6 +266,7 @@ pub fn run() {
             auth_restore,
             auth_logout,
             api_request,
+            pick_database_package,
             api_upload,
             api_download,
             api_download_read,
@@ -293,6 +307,7 @@ pub fn run() {
             collector_job_transfer,
             collector_preview,
             workflow_file_dialog,
+            workflow::development::development_command,
             collector_runtime_list,
             collector_runtime_verify,
             collector_run_start,

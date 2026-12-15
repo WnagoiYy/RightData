@@ -107,13 +107,13 @@ function parseRoute(url) {
   const parts = url.pathname.split('/').filter(Boolean).map(part => {
     try { return decodeURIComponent(part); } catch { throw new HttpError(400, 'invalid_path', '路径编码无效'); }
   });
-  if (parts[0] !== 'v1' || parts[1] !== 'instances' || parts[3] !== 'nodes' || (parts.length !== 4 && parts.length !== 5)) return undefined;
-  const instanceId = parts[2];
-  if (!/^[A-Za-z0-9_-]{1,100}$/.test(instanceId)) throw new HttpError(400, 'invalid_instance_id', 'instanceId 无效');
+  if (parts[0] !== 'v1' || parts[1] !== 'servers' || parts[3] !== 'nodes' || (parts.length !== 4 && parts.length !== 5)) return undefined;
+  const addressKey = parts[2];
+  if (!/^[0-9a-f]{64}$/.test(addressKey)) throw new HttpError(400, 'invalid_address_key', 'addressKey 无效');
   const endpointId = parts[4];
   if (endpointId !== undefined) validateEndpointId(endpointId);
-  const path = `/v1/instances/${instanceId}/nodes${endpointId ? `/${endpointId}` : ''}`;
-  return { instanceId, endpointId, path };
+  const path = `/v1/servers/${addressKey}/nodes${endpointId ? `/${endpointId}` : ''}`;
+  return { addressKey, endpointId, path };
 }
 
 async function readJson(request, maxBodyBytes) {
@@ -164,11 +164,11 @@ export function createDiscoveryServer(options = {}) {
 
   function prune(time) {
     for (const [signature, expiry] of replay) if (expiry <= time) replay.delete(signature);
-    for (const [instanceId, instance] of nodes) {
-      for (const [endpointId, node] of instance) {
-        if (node.expiresAt <= time) { instance.delete(endpointId); totalNodes -= 1; }
+    for (const [addressKey, group] of nodes) {
+      for (const [endpointId, node] of group) {
+        if (node.expiresAt <= time) { group.delete(endpointId); totalNodes -= 1; }
       }
-      if (instance.size === 0) nodes.delete(instanceId);
+      if (group.size === 0) nodes.delete(addressKey);
     }
   }
 
@@ -207,14 +207,14 @@ export function createDiscoveryServer(options = {}) {
       if (!route) throw new HttpError(404, 'not_found', '接口不存在');
 
       if (request.method === 'GET' && !route.endpointId) {
-        const instance = nodes.get(route.instanceId);
-        const result = [...(instance?.values() || [])].sort((a, b) => compareCodePoints(a.endpointId, b.endpointId)).map(node => ({
+        const group = nodes.get(route.addressKey);
+        const result = [...(group?.values() || [])].sort((a, b) => compareCodePoints(a.endpointId, b.endpointId)).map(node => ({
           protocol: node.protocol,
           endpointId: node.endpointId,
           directAddresses: [...node.directAddresses],
           expiresAt: node.expiresAt,
         }));
-        send(response, 200, { protocol: DISCOVERY_PROTOCOL, instanceId: route.instanceId, generatedAt: time, nodes: result });
+        send(response, 200, { protocol: DISCOVERY_PROTOCOL, addressKey: route.addressKey, generatedAt: time, nodes: result });
         return;
       }
 
@@ -225,14 +225,14 @@ export function createDiscoveryServer(options = {}) {
         const directAddresses = validateDirectAddresses(body.directAddresses);
         const payload = { protocol: body.protocol, endpointId: body.endpointId, directAddresses, expiresAt: body.expiresAt };
         verifySignedRequest('PUT', route.path, route.endpointId, body, payload, time);
-        let instance = nodes.get(route.instanceId);
-        const isNewEndpoint = !instance?.has(route.endpointId);
-        if (isNewEndpoint && instance?.size >= 256) throw new HttpError(429, 'instance_full', '实例节点数量已达上限');
+        let group = nodes.get(route.addressKey);
+        const isNewEndpoint = !group?.has(route.endpointId);
+        if (isNewEndpoint && group?.size >= 256) throw new HttpError(429, 'server_full', '该地址节点数量已达上限');
         if (isNewEndpoint && totalNodes >= 10_000) throw new HttpError(503, 'capacity_reached', '服务容量已达上限');
-        if (!instance) { instance = new Map(); nodes.set(route.instanceId, instance); }
+        if (!group) { group = new Map(); nodes.set(route.addressKey, group); }
         if (isNewEndpoint) totalNodes += 1;
         const effectiveExpiry = Math.min(body.expiresAt, time + 60_000);
-        instance.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, expiresAt: effectiveExpiry });
+        group.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, expiresAt: effectiveExpiry });
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, registered: true, expiresAt: effectiveExpiry });
         return;
       }
@@ -243,10 +243,10 @@ export function createDiscoveryServer(options = {}) {
         assertExactKeys(body, ['protocol', 'endpointId', 'expiresAt', 'signature']);
         const payload = { protocol: body.protocol, endpointId: body.endpointId, expiresAt: body.expiresAt };
         verifySignedRequest('DELETE', route.path, route.endpointId, body, payload, time);
-        const instance = nodes.get(route.instanceId);
-        const removed = instance?.delete(route.endpointId) || false;
+        const group = nodes.get(route.addressKey);
+        const removed = group?.delete(route.endpointId) || false;
         if (removed) totalNodes -= 1;
-        if (instance?.size === 0) nodes.delete(route.instanceId);
+        if (group?.size === 0) nodes.delete(route.addressKey);
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, removed });
         return;
       }

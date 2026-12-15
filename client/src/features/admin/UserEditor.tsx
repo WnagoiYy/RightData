@@ -1,9 +1,45 @@
 import { useEffect, useState } from 'react';
-import { App, Checkbox, Collapse, Modal, Form, Input, Select, Spin } from 'antd';
+import { App, Button, Checkbox, Collapse, Modal, Form, Input, Select, Space, Spin, Tooltip } from 'antd';
+import { CopyOutlined, ReloadOutlined } from '@ant-design/icons';
 import type { Api, User } from '../../lib/api';
 import { Failure } from '../../components/Feedback';
 import { profileGroups, profileKeys, profileValues, userPatch } from './user-profile';
 import './user-profile.css';
+
+function randomPassword() {
+  // 64 characters: six independent random bits per character.
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const bytes = new Uint8Array(20);
+  for (;;) {
+    crypto.getRandomValues(bytes);
+    const value = Array.from(bytes, byte => alphabet[byte & 63]).join('');
+    if (/[A-Z]/.test(value) && /[a-z]/.test(value) && /[0-9]/.test(value) && /[-_]/.test(value)) return value;
+  }
+}
+
+function InitialPassword({ id, value = '', onChange }: {
+  id?: string;
+  value?: string;
+  onChange?: (value: string) => void;
+}) {
+  const { message } = App.useApp();
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      void message.success('密码已复制');
+    } catch {
+      void message.error('复制失败，请手动复制密码');
+    }
+  };
+  return <Space.Compact block>
+    <Input.Password id={id} aria-label="初始密码" autoComplete="new-password" value={value}
+      onChange={event => onChange?.(event.target.value)} style={{ minWidth: 0, flex: 1 }} />
+    <Button icon={<ReloadOutlined />} aria-label="随机生成密码" onClick={() => onChange?.(randomPassword())}>随机生成</Button>
+    <Tooltip title="复制密码">
+      <Button aria-label="复制密码" icon={<CopyOutlined />} disabled={!value} onClick={() => void copy()} />
+    </Tooltip>
+  </Space.Compact>;
+}
 
 export function UserEditor({ api, user, currentUser, onClose, onSaved, prefill }: { api: Api; user: User | 'new'; currentUser: User; onClose(): void; onSaved(): void | Promise<void>; prefill?: { fields: Record<string, string>; roleNames: string[] } }) {
   const { message } = App.useApp();
@@ -68,13 +104,13 @@ export function UserEditor({ api, user, currentUser, onClose, onSaved, prefill }
     <Spin spinning={loading}><Form form={form} layout="horizontal" labelCol={{ flex: '104px' }} wrapperCol={{ flex: 1 }} name="user-profile" disabled={saving || loading} onFinish={() => void save()}>
       <div className="user-profile-grid">
         <Form.Item name="username" label="账号" rules={[{ required: true }]}><Input disabled={!isNew} autoComplete="off" /></Form.Item>
-        {isNew && <Form.Item name="password" label="初始密码" rules={[{ required: true }, { min: 12, max: 256, message: '请输入 12–256 个字符' }]}><Input.Password autoComplete="new-password" /></Form.Item>}
+        {isNew && <Form.Item name="password" label="初始密码" rules={[{ required: true }, { min: 12, max: 256, message: '请输入 12–256 个字符' }]}><InitialPassword /></Form.Item>}
         {isNew && !!prefill?.roleNames.length && <Form.Item name="roleIds" label="角色" validateStatus={missingRoles.length ? 'error' : undefined} help={missingRoles.length ? `请核对角色：${missingRoles.join('、')}` : undefined}>
           <Select mode="multiple" loading={rolesLoading} options={roleOptions.map(role => ({ value: role.id, label: role.name }))} onChange={() => setMissingRoles([])} />
         </Form.Item>}
         {!self && <Form.Item name="disabled" label="状态" valuePropName="checked"><Checkbox>停用账号</Checkbox></Form.Item>}
       </div>
-      <Collapse ghost defaultActiveKey={['basic', 'organization']} items={profileGroups.map(group => ({ key: group.key, label: group.label, forceRender: true, children: <div className="user-profile-grid">{group.fields.map(field => <Form.Item key={field.key} name={field.key} label={field.label} rules={[{ max: field.max }, ...(field.key === 'email' ? [{ type: 'email' as const, message: '请输入有效的邮箱' }] : [])]}><Input type={field.key === 'phone' ? 'tel' : field.key === 'email' ? 'email' : 'text'} maxLength={field.max} /></Form.Item>)}</div> }))} />
+      <Collapse ghost defaultActiveKey={['basic', 'organization']} items={profileGroups.map(group => ({ key: group.key, label: group.label, forceRender: true, children: <div className="user-profile-grid">{group.fields.map(field => <Form.Item key={field.key} name={field.key} label={field.label} rules={[{ max: field.max }, ...(field.key === 'email' ? [{ type: 'email' as const, message: '请输入有效的邮箱' }] : [])]}><Input disabled={self && original?.protectedProfileFields?.includes(field.key) || undefined} type={field.key === 'phone' ? 'tel' : field.key === 'email' ? 'email' : 'text'} maxLength={field.max} /></Form.Item>)}</div> }))} />
     </Form></Spin>
   </Modal>;
 }

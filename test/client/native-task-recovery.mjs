@@ -23,7 +23,7 @@ const api = async (method, path, body) => {
 try {
   serviceWasEnabled = (await invoke('network_service_get_state')).enabled;
   if (!serviceWasEnabled) await invoke('network_service_set_enabled', { enabled: true });
-  await invoke('transport_configure', { serverUrl: session.address, allowPublicRelay: false, rebindInstance: true });
+  await invoke('transport_configure', { serverUrl: session.address, allowPublicRelay: false });
   const auth = await invoke('auth_login', { username: session.username, password: session.password, remember: false });
   const transport = await invoke('transport_get_state');
   const suffix = randomUUID().slice(0, 8);
@@ -34,7 +34,7 @@ try {
   const task = await api('POST', '/api/v1/export-jobs', { datasetId: databaseId, table: 'recovery_rows', fields: ['id', 'label'] });
   await expect.poll(async () => (await api('GET', `/api/v1/jobs/${task.jobId}`)).state, { timeout: 45000 }).toBe('succeeded');
   const completed = await api('GET', `/api/v1/jobs/${task.jobId}`);
-  historyKey = `rightdata:job-history:v1:${encodeURIComponent(`${transport.connection.instanceId}:${auth.user.id}`)}:export`;
+  historyKey = `rightdata:job-history:v1:${encodeURIComponent(`${transport.settings.serverUrl.replace(/\/+$/, '')}:${auth.user.id}`)}:export`;
   previousHistory = await page.evaluate(key => localStorage.getItem(key), historyKey);
   await page.evaluate(({ key, record }) => {
     const previous = JSON.parse(localStorage.getItem(key) || '[]');

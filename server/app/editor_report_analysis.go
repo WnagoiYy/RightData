@@ -74,7 +74,7 @@ func (c *ResourceController) AnalysisRows(ctx context.Context, req *ResourceAnal
 		if err != nil {
 			return nil, err
 		}
-		res.HasFilters = res.HasFilters || len(report.FixedFilters) > 0
+		res.HasFilters = res.HasFilters || len(report.FixedFilters) > 0 || (report.DataPermission != nil && report.DataPermission.Enabled)
 		fields := reportFieldMap(report.Fields)
 		for _, field := range result.Fields {
 			configured := fields[strings.ToLower(field.Name)]

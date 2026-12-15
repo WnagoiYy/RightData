@@ -158,7 +158,7 @@ func serveDesktopCapacity(t *testing.T, a *app.App, base string, board app.Dashb
 		widget["layouts"] = map[string]any{"lg": wide, "md": narrow, "sm": narrow}
 	}
 	editorSave(t, a, "bench-board", "dashboard", body, 1)
-	fmt.Printf("DESKTOP_READY %s %s\n", base, a.InstanceID)
+	fmt.Printf("DESKTOP_READY %s\n", base)
 	var result struct {
 		Runs int
 		IDs  []any
@@ -286,8 +286,8 @@ func checkBusinessResponse(client *http.Client, url, token, name string, body []
 			return "", fmt.Errorf("id %d got %v", id, got)
 		}
 	}
-	if name == "report" && (len(data.RowTokens) != 50 || data.Summary["amount"] != float64(499570000)) {
-		return "", fmt.Errorf("row tokens=%d summary=%v", len(data.RowTokens), data.Summary)
+	if name == "report" && (len(data.RowTokens) != 50 || len(data.Rows) != 50) {
+		return "", fmt.Errorf("row tokens=%d rows=%d", len(data.RowTokens), len(data.Rows))
 	}
 	return reply.RequestID, nil
 }

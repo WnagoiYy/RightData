@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { generateKeyPairSync, randomUUID, sign } from 'node:crypto';
+import { createHash, generateKeyPairSync, randomUUID, sign } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { signatureMessage } from '../../deploy/discovery/server.mjs';
 
 const base = new URL(process.argv[2] || 'https://39.106.128.14');
 assert.equal(base.protocol, 'https:');
-const instance = `verification-${randomUUID()}`;
+const key = createHash('sha256').update(randomUUID()).digest("hex");
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const endpointId = publicKey.export({ format: 'der', type: 'spki' }).subarray(-32).toString('hex');
-const collection = `/v1/instances/${instance}/nodes`;
+const collection = `/v1/servers/${key}/nodes`;
 const path = `${collection}/${endpointId}`;
 function body(method, expiresAt, fields = {}) {
   const value = { protocol: 'rightdata/relay/1', endpointId, ...fields, expiresAt };

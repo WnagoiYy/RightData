@@ -1,40 +1,36 @@
 import { useCallback, useEffect, useState } from 'react';
-import { App, Button, Input, Modal, Popconfirm, Select, Tag } from 'antd';
+import { App, Button, Input, Modal, Select, Tag } from 'antd';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { errorMessage, native } from '../../lib/api';
 
 type Tool = { name: string; group: string; title: string; description: string; allowed: boolean };
-type Status = { paired: boolean; tools: Tool[] };
+type Status = { url: string; tools: Tool[] };
 
 export default function McpWorkspace({ revision }: { revision: number }) {
   const { notification } = App.useApp();
   const [status, setStatus] = useState<Status>();
-  const [config, setConfig] = useState('');
+  const [connectionOpen, setConnectionOpen] = useState(false);
   const [group, setGroup] = useState<string>();
   const [query, setQuery] = useState('');
   const [permission, setPermission] = useState<'all' | 'allowed' | 'denied'>('all');
-  const [busy, setBusy] = useState(false);
+  const config = status ? JSON.stringify({
+    mcpServers: { rightdata: { type: 'streamableHttp', url: status.url } },
+  }, null, 2) : '';
   const refresh = useCallback(async () => {
     try { setStatus(await native<Status>('mcp_status')); }
     catch (error) { setStatus(undefined); notification.error({ title: '读取 MCP 工具失败', description: errorMessage(error) }); }
   }, [notification]);
   useEffect(() => { void refresh(); }, [refresh, revision]);
 
-  async function changePair(enable: boolean) {
-    setBusy(true);
+  async function copyConnection(value: string, label: string) {
     try {
-      if (enable) {
-        const value = await native('mcp_pair');
-        setConfig(JSON.stringify(value, null, 2));
-      } else {
-        await native('mcp_revoke');
-        setConfig('');
-        notification.success({ title: '已解除 WorkBuddy 配对' });
-      }
-      await refresh();
-    } catch (error) { notification.error({ title: '配对设置失败', description: errorMessage(error) }); }
-    finally { setBusy(false); }
+      await navigator.clipboard.writeText(value);
+      notification.success({ title: `MCP ${label}已复制`, placement: 'bottomRight' });
+    } catch {
+      notification.info({ title: `请选中${label}后复制`, placement: 'bottomRight' });
+    }
   }
+
   const visible = status?.tools.filter(tool =>
     (!group || tool.group === group) &&
     (permission === 'all' || tool.allowed === (permission === 'allowed')) &&
@@ -47,10 +43,7 @@ export default function McpWorkspace({ revision }: { revision: number }) {
       <Select aria-label="权限筛选" value={permission} onChange={setPermission} options={[{value:'all',label:'全部权限'},{value:'allowed',label:'有权限'},{value:'denied',label:'无权限'}]} />
       <Button onClick={() => void refresh()}>刷新</Button>
       <div className="toolbar-spacer" />
-      {status?.paired ? <>
-        <Button loading={busy} onClick={() => void changePair(true)}>查看连接配置</Button>
-        <Popconfirm title="解除配对后，WorkBuddy 将无法调用本机工具。" onConfirm={() => changePair(false)}><Button danger loading={busy}>解除配对</Button></Popconfirm>
-      </> : <Button type="primary" disabled={!status} loading={busy} onClick={() => void changePair(true)}>配对 WorkBuddy</Button>}
+      <Button type="primary" disabled={!status} onClick={() => setConnectionOpen(true)}>MCP 连接信息</Button>
     </div>
     <WorkspaceTable<Tool> rowKey="name" size="small" dataSource={visible ?? []} scroll={{x:770}} pagination={{defaultPageSize:50,showSizeChanger:true}} columns={[
       {title:'MCP 分组',dataIndex:'group',width:135},
@@ -59,13 +52,12 @@ export default function McpWorkspace({ revision }: { revision: number }) {
       {title:'功能',dataIndex:'description'},
       {title:'当前权限',dataIndex:'allowed',align:'center',width:100,render:(allowed:boolean)=><Tag color={allowed?'success':undefined}>{allowed?'有权限':'无权限'}</Tag>},
     ]} />
-    <Modal centered title="配对 WorkBuddy" open={!!config} onCancel={()=>setConfig('')} footer={<Button type="primary" onClick={async()=>{
-      try { await navigator.clipboard.writeText(config); notification.success({title:'配对配置已复制'}); }
-      catch { notification.info({title:'请选中配置后复制'}); }
-    }}>复制配置</Button>}>
-      <p>在 WorkBuddy 的「连接器 → 自定义连接器 → 添加 MCP」中，将 rightdata 加入现有的 mcpServers。保存后返回 MCP 列表，点击「信任」。配置一次即可。切换账号后使用当前账号的权限。</p>
-      <Input.TextArea aria-label="WorkBuddy 配对配置" readOnly value={config} autoSize={{minRows:8,maxRows:13}} />
+    <Modal centered title="MCP 连接信息" open={connectionOpen && !!status} onCancel={() => setConnectionOpen(false)}
+      footer={[
+        <Button key="url" onClick={() => status && void copyConnection(status.url, '地址')}>复制地址</Button>,
+        <Button key="config" type="primary" onClick={() => void copyConnection(config, '配置')}>复制配置</Button>,
+      ]}>
+      <Input.TextArea aria-label="MCP 连接配置" readOnly value={config} autoSize />
     </Modal>
   </div>;
 }
-

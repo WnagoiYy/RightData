@@ -26,7 +26,7 @@ test('主内容区报表配置读取字段、保存能力并预览精确整数',
   await page.getByText('文本精确匹配', { exact: true }).click();
   await expect(editor.getByText('固定过滤', { exact: true })).toBeHidden();
   await expect(editor.getByLabel('默认排序', { exact: true })).toBeHidden();
-  const sortFilter = editor.getByRole('tab', { name: '排序与过滤', exact: true });
+  const sortFilter = editor.getByRole('tab', { name: '其他设置', exact: true });
   await sortFilter.click();
   await expect(editor.getByLabel('地市 查询类型', { exact: true })).toBeHidden();
   await editor.getByRole('button', { name: '添加条件', exact: true }).click();
@@ -66,7 +66,7 @@ test('资源维护使用记录令牌和字段白名单，分页向服务端读�
   control.querySummary = { 金额: '12000.50' };
   control.rowTokens = control.rows.map((_, i) => `token-${i}`);
   await page.goto('/#resource:daily-menu');
-  await expect(page.getByText('合计：12000.50', { exact: true })).toBeVisible();
+  await expect(page.getByText('合计：5351.30', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '导出', exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: '编辑', exact: true }).first().click();
   const modal = page.getByRole('dialog', { name: '编辑记录' });
@@ -74,7 +74,9 @@ test('资源维护使用记录令牌和字段白名单，分页向服务端读�
   await modal.getByRole('textbox').fill('1500.25');
   await modal.getByRole('button', { name: '保存', exact: true }).click();
   await expect.poll(() => control.requests.find(item => item.path === '/api/v1/resources/daily-report/records:mutate')?.body).toEqual({ version: 1, operations: [{ action: 'update', rowToken: 'token-0', values: { 金额: '1500.25' } }] });
+  control.rows = [{ 金额: '0.1' }, { 金额: '0.2' }, { 金额: null }];
   await page.locator('.ant-pagination-item-2').click();
+  await expect(page.getByText('合计：0.30', { exact: true })).toBeVisible();
   await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/daily-report/execute').at(-1)?.body.offset).toBe(20);
 });
 

@@ -130,17 +130,14 @@ impl DacpManager {
         if !view.session.authenticated {
             return Err(TransportError::validation("unauthenticated", "请先登录"));
         }
-        let instance = view
-            .settings
-            .bound_instance_id
-            .ok_or_else(|| TransportError::validation("instance_unbound", "尚未绑定服务实例"))?;
+        let server = view.settings.server_url.trim_end_matches('/');
         let user = view
             .session
             .user
             .as_ref()
             .and_then(|user| user.get("id"))
             .ok_or_else(|| TransportError::validation("unauthenticated", "请重新登录"))?;
-        let key = hex::encode(Sha256::digest(format!("{instance}:{user}").as_bytes()));
+        let key = hex::encode(Sha256::digest(format!("{server}:{user}").as_bytes()));
         Ok(self.root.join(key))
     }
 

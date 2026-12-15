@@ -111,6 +111,9 @@ func (a *App) validateEditorConfig(ctx context.Context, id, kind string, body js
 	switch kind {
 	case "report":
 		report, err := editorBody[ReportConfig](body)
+		if err == nil {
+			err = validateReportPermission(report)
+		}
 		if err != nil || report.Source == nil {
 			return err // Existing definition-only documents stay readable.
 		}

@@ -204,20 +204,16 @@ impl ScreenManager {
         validate_resource_id(&request.resource_id)?;
         let generation = self.generation()?;
         let state_view = state.state_view().await;
-        let instance_id = state_view
-            .settings
-            .bound_instance_id
-            .clone()
-            .ok_or_else(|| invalid_package("instance_unbound", "尚未绑定服务实例"))?;
+        let server_url = state_view.settings.server_url.trim_end_matches('/').to_owned();
         let identity = session_identity(&state_view)?;
-        let marker = self.published_cache_path(&instance_id, &identity, &request.resource_id);
+        let marker = self.published_cache_path(&server_url, &identity, &request.resource_id);
         if request.prefer_cache && !request.preview {
             let manager = self.clone();
-            let cached_instance = instance_id.clone();
+            let cached_server = server_url.clone();
             let cached_identity = identity.clone();
             let resource_id = request.resource_id.clone();
             let cached = tokio::task::spawn_blocking(move || {
-                manager.cached_publication(&cached_instance, &cached_identity, &resource_id)
+                manager.cached_publication(&cached_server, &cached_identity, &resource_id)
             })
             .await
             .map_err(|_| cache_error("screen_cache_failed", "无法校验大屏缓存"))?;
@@ -227,7 +223,7 @@ impl ScreenManager {
                         state,
                         window_label,
                         generation,
-                        &instance_id,
+                        &server_url,
                         &identity,
                         expected,
                         package,
@@ -256,7 +252,7 @@ impl ScreenManager {
         };
         validate_server_version(&expected, &request.resource_id)?;
 
-        let final_root = self.cache_path(&instance_id, &request.resource_id, &expected);
+        let final_root = self.cache_path(&server_url, &request.resource_id, &expected);
         let _prepare_guard = self.inner.prepare_lock.lock().await;
 
         let existing = final_root.clone();
@@ -299,7 +295,7 @@ impl ScreenManager {
                 state,
                 window_label,
                 generation,
-                &instance_id,
+                &server_url,
                 &identity,
                 expected,
                 package,
@@ -320,7 +316,7 @@ impl ScreenManager {
         state: &AppState,
         window_label: &str,
         generation: u64,
-        instance_id: &str,
+        server_url: &str,
         identity: &str,
         expected: ScreenVersion,
         package: VerifiedArchive,
@@ -336,13 +332,13 @@ impl ScreenManager {
             invalid_package("screen_entry_invalid", "大屏入口文件必须使用 UTF-8 编码")
         })?;
         let current_state = state.state_view().await;
-        if current_state.settings.bound_instance_id.as_deref() != Some(instance_id)
+        if current_state.settings.server_url.trim_end_matches('/') != server_url
             || session_identity(&current_state)? != identity
         {
             return Err(TransportError::new(
                 ErrorKind::Auth,
                 "screen_session_changed",
-                "登录会话或服务实例已变化，请重新打开大屏",
+                "登录会话或服务器已变化，请重新打开大屏",
             ));
         }
 
@@ -380,27 +376,27 @@ impl ScreenManager {
 
     fn published_cache_path(
         &self,
-        instance_id: &str,
+        server_url: &str,
         identity: &str,
         resource_id: &str,
     ) -> PathBuf {
         self.inner
             .root
-            .join(hash_identifier(instance_id))
+            .join(hash_identifier(server_url))
             .join(hash_identifier(resource_id))
             .join(format!("published-{}.json", hash_identifier(identity)))
     }
 
     fn cached_publication(
         &self,
-        instance_id: &str,
+        server_url: &str,
         identity: &str,
         resource_id: &str,
     ) -> Option<(ScreenVersion, VerifiedArchive, PathBuf)> {
-        let bytes = fs::read(self.published_cache_path(instance_id, identity, resource_id)).ok()?;
+        let bytes = fs::read(self.published_cache_path(server_url, identity, resource_id)).ok()?;
         let expected: ScreenVersion = serde_json::from_slice(&bytes).ok()?;
         validate_server_version(&expected, resource_id).ok()?;
-        let root = self.cache_path(instance_id, resource_id, &expected);
+        let root = self.cache_path(server_url, resource_id, &expected);
         let package = verify_cached_package(&root, &expected).ok()?;
         Some((expected, package, root))
     }
@@ -428,17 +424,17 @@ impl ScreenManager {
             return Err(TransportError::new(
                 ErrorKind::Auth,
                 "screen_session_changed",
-                "登录会话、窗口或服务实例已变化，请重新打开大屏",
+                "登录会话、窗口或服务器已变化，请重新打开大屏",
             ));
         }
         registry.grants.insert(token, grant);
         Ok(())
     }
 
-    fn cache_path(&self, instance_id: &str, resource_id: &str, version: &ScreenVersion) -> PathBuf {
+    fn cache_path(&self, server_url: &str, resource_id: &str, version: &ScreenVersion) -> PathBuf {
         self.inner
             .root
-            .join(hash_identifier(instance_id))
+            .join(hash_identifier(server_url))
             .join(hash_identifier(resource_id))
             .join(&version.version)
             .join(&version.sha256)
@@ -2252,7 +2248,7 @@ mod tests {
         let root = runtime_dir();
         let manager = ScreenManager::new(root.clone());
         let (archive, version) = write_package(&root, None);
-        let cache = manager.cache_path("instance-a", &version.screen_id, &version);
+        let cache = manager.cache_path("http://127.0.0.1:9", &version.screen_id, &version);
         fs::create_dir_all(&cache).unwrap();
         fs::rename(archive, cache.join("package.zip")).unwrap();
         inspect_archive(
@@ -2264,10 +2260,10 @@ mod tests {
         // A package alone (for example a preview) is never a published cache.
         assert!(
             manager
-                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .cached_publication("http://127.0.0.1:9", "user-a", &version.screen_id)
                 .is_none()
         );
-        let marker = manager.published_cache_path("instance-a", "user-a", &version.screen_id);
+        let marker = manager.published_cache_path("http://127.0.0.1:9", "user-a", &version.screen_id);
         fs::write(&marker, serde_json::to_vec(&version).unwrap()).unwrap();
         let restarted = ScreenManager::new(root.clone());
         let state_root = root.join("state");
@@ -2277,13 +2273,12 @@ mod tests {
                 server_url: "http://127.0.0.1:9".into(),
                 discovery_url: None,
                 allow_public_relay: false,
-                bound_instance_id: Some("instance-a".into()),
             })
             .unwrap();
         let state = AppState::new(state_root).unwrap();
         state
             .set_test_session(crate::storage::StoredSession {
-                instance_id: "instance-a".into(),
+                server_url: "http://127.0.0.1:9".into(),
                 access_token: "cached-test-only".into(),
                 refresh_token: "cached-test-only".into(),
                 access_expires_at_ms: u64::MAX,
@@ -2318,34 +2313,34 @@ mod tests {
         restarted.release("main", &prepared.base_url).unwrap();
         assert!(
             restarted
-                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .cached_publication("http://127.0.0.1:9", "user-a", &version.screen_id)
                 .is_some()
         );
         assert!(
             restarted
-                .cached_publication("instance-b", "user-a", &version.screen_id)
+                .cached_publication("http://127.0.0.1:10", "user-a", &version.screen_id)
                 .is_none()
         );
         assert!(
             restarted
-                .cached_publication("instance-a", "user-b", &version.screen_id)
+                .cached_publication("http://127.0.0.1:9", "user-b", &version.screen_id)
                 .is_none()
         );
         assert!(
             restarted
-                .cached_publication("instance-a", "user-a", "other-screen")
+                .cached_publication("http://127.0.0.1:9", "user-a", "other-screen")
                 .is_none()
         );
         fs::write(cache.join("content/assets/app.js"), b"tampered").unwrap();
         assert!(
             restarted
-                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .cached_publication("http://127.0.0.1:9", "user-a", &version.screen_id)
                 .is_none()
         );
         fs::write(marker, b"{truncated").unwrap();
         assert!(
             restarted
-                .cached_publication("instance-a", "user-a", &version.screen_id)
+                .cached_publication("http://127.0.0.1:9", "user-a", &version.screen_id)
                 .is_none()
         );
         fs::remove_dir_all(root).unwrap();

@@ -10,31 +10,22 @@ use self::business::Business;
 use self::catalog::TOOLS;
 use crate::dacp::require_main;
 use crate::error::{Result, TransportError};
-use crate::storage::Storage;
 use crate::transport::AppState;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use rand::RngCore;
 use serde::Serialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tauri::Manager;
 use tauri::{AppHandle, Emitter, State, Webview};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::Mutex;
 
 const PORT: u16 = 39281;
-const URL: &str = "http://127.0.0.1:39281/mcp";
 
-struct Pair {
-    digest: [u8; 32],
-    stop: oneshot::Sender<()>,
-}
 pub struct Mcp {
     root: PathBuf,
-    storage: Storage,
+    port: u16,
     instance: uuid::Uuid,
-    pair: Mutex<Option<Pair>>,
+    listening: Mutex<bool>,
     exports: Mutex<ExportQueue>,
     copy_report: Mutex<()>,
 }
@@ -53,51 +44,52 @@ pub struct Export {
     name: String,
 }
 impl Mcp {
-    pub fn new(root: PathBuf) -> Result<Self> {
-        Ok(Self {
-            storage: Storage::new(root.clone())?,
+    pub fn new(root: PathBuf) -> Self {
+        // Old versions persisted a separate pairing secret. It is no longer used.
+        let legacy = root.join("mcp.enc");
+        if let Err(error) = std::fs::remove_file(legacy)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("MCP: 无法清理旧版连接凭证 ({})", error.kind());
+        }
+        #[cfg(debug_assertions)]
+        let port = std::env::var("RIGHTDATA_TEST_MCP_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+            .filter(|port| *port > 0 && std::env::var_os("RIGHTDATA_CLIENT_DATA_DIR").is_some())
+            .unwrap_or(PORT);
+        #[cfg(not(debug_assertions))]
+        let port = PORT;
+        Self {
             root,
+            port,
             instance: uuid::Uuid::new_v4(),
-            pair: Default::default(),
+            listening: Default::default(),
             exports: Default::default(),
             copy_report: Default::default(),
-        })
+        }
     }
-    fn saved(&self) -> Result<Option<zeroize::Zeroizing<String>>> {
-        Ok(self
-            .storage
-            .load_app_secret("mcp.enc", b"rightdata/mcp-client/v1")?
-            .filter(|s| !s.is_empty()))
-    }
-    async fn listen(&self, app: AppHandle, guard: &mut Option<Pair>, token: &str) -> Result<()> {
-        if guard.is_some() {
+
+    pub async fn listen(app: AppHandle) -> Result<()> {
+        let mcp = app.state::<Self>();
+        let mut listening = mcp.listening.lock().await;
+        if *listening {
             return Ok(());
         }
-        let listener = tokio::net::TcpListener::bind(("127.0.0.1", PORT))
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", mcp.port))
             .await
-            .map_err(|_| TransportError::storage("无法监听 MCP 端口 39281，请检查端口占用"))?;
-        let (stop, done) = oneshot::channel();
-        *guard = Some(Pair {
-            digest: Sha256::digest(token.as_bytes()).into(),
-            stop,
-        });
+            .map_err(|_| {
+                TransportError::storage(format!("无法监听 MCP 端口 {}，请检查端口占用", mcp.port))
+            })?;
+        *listening = true;
+        let handle = app.clone();
         tauri::async_runtime::spawn(async move {
-            let _ = axum::serve(listener, protocol::router(app))
-                .with_graceful_shutdown(async {
-                    let _ = done.await;
-                })
-                .await;
+            let _ = axum::serve(listener, protocol::router(handle.clone())).await;
+            *handle.state::<Self>().listening.lock().await = false;
         });
         Ok(())
     }
-    pub async fn restore(app: AppHandle) -> Result<()> {
-        let mcp = app.state::<Self>();
-        let mut guard = mcp.pair.lock().await;
-        if let Some(token) = mcp.saved()? {
-            mcp.listen(app.clone(), &mut guard, &token).await?;
-        }
-        Ok(())
-    }
+
     async fn queue_export(&self, app: &AppHandle, generation: u64, job_id: &str, name: &str) {
         let mut queue = self.exports.lock().await;
         if queue.generation != Some(generation) {
@@ -137,6 +129,7 @@ pub async fn mcp_exports(
 }
 #[tauri::command]
 pub async fn mcp_status(
+    app: AppHandle,
     window: Webview,
     state: State<'_, AppState>,
     mcp: State<'_, Mcp>,
@@ -147,51 +140,18 @@ pub async fn mcp_status(
         .await?
         .access(true, None)
         .await?;
-    let paired = mcp.pair.lock().await.is_some();
-    let tools:Vec<_>=TOOLS.iter().map(|tool| json!({"name":tool.name,"title":tool.title,"group":tool.group,"description":tool.description,"allowed":access.grants(tool)})).collect();
-    Ok(json!({"url":URL,"paired":paired,"tools":tools}))
-}
-#[tauri::command]
-pub async fn mcp_pair(
-    window: Webview,
-    app: AppHandle,
-    state: State<'_, AppState>,
-    mcp: State<'_, Mcp>,
-) -> Result<Value> {
-    require_main(&window)?;
-    let generation = state.mcp_generation().await?;
-    Business::connect(&state, generation)
-        .await?
-        .access(false, None)
-        .await?;
-    let mut guard = mcp.pair.lock().await;
     if generation != state.mcp_generation().await? {
         return Err(TransportError::validation("session_changed", "登录已变化"));
     }
-    let token = match mcp.saved()? {
-        Some(token) => token,
-        None => {
-            let mut bytes = [0u8; 32];
-            rand::rngs::OsRng.fill_bytes(&mut bytes);
-            let token = zeroize::Zeroizing::new(URL_SAFE_NO_PAD.encode(bytes));
-            mcp.storage
-                .save_app_secret("mcp.enc", b"rightdata/mcp-client/v1", &token)?;
-            token
-        }
-    };
-    mcp.listen(app, &mut guard, &token).await?;
-    Ok(
-        json!({"mcpServers":{"rightdata":{"type":"streamableHttp","url":URL,"headers":{"Authorization":format!("Bearer {}",token.as_str())}}}}),
-    )
-}
-#[tauri::command]
-pub async fn mcp_revoke(window: Webview, mcp: State<'_, Mcp>) -> Result<()> {
-    require_main(&window)?;
-    let mut guard = mcp.pair.lock().await;
-    mcp.storage
-        .save_app_secret("mcp.enc", b"rightdata/mcp-client/v1", "")?;
-    if let Some(pair) = guard.take() {
-        let _ = pair.stop.send(());
-    }
-    Ok(())
+    Mcp::listen(app).await?;
+    let tools: Vec<_> = TOOLS
+        .iter()
+        .map(|tool| {
+            json!({
+                "name": tool.name, "title": tool.title, "group": tool.group,
+                "description": tool.description, "allowed": access.grants(tool)
+            })
+        })
+        .collect();
+    Ok(json!({"url":format!("http://127.0.0.1:{}/mcp", mcp.port),"tools":tools}))
 }

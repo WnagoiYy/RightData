@@ -26,10 +26,6 @@ func TestSystemDatabaseUsesDuckDB2EncryptionAndPersists(t *testing.T) {
 	if !strings.HasPrefix(a.EngineVersion, "v2.") {
 		t.Fatalf("expected DuckDB 2.x, got %q", a.EngineVersion)
 	}
-	if a.InstanceID == "" {
-		t.Fatal("instance ID is empty")
-	}
-	firstInstanceID := a.InstanceID
 
 	var encrypted bool
 	var cipher string
@@ -58,9 +54,6 @@ func TestSystemDatabaseUsesDuckDB2EncryptionAndPersists(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer reopened.Close()
-	if reopened.InstanceID != firstInstanceID {
-		t.Fatalf("instance ID changed across restart: %q != %q", reopened.InstanceID, firstInstanceID)
-	}
 	var marker string
 	if err = reopened.DB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='restart_marker'`).Scan(&marker); err != nil {
 		t.Fatal(err)

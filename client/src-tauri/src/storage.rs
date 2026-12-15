@@ -26,12 +26,15 @@ struct SettingsDocument {
     settings: ConnectionSettings,
     #[serde(default)]
     migrations: SettingsMigrations,
+    #[serde(default, rename = "boundInstanceId", skip_serializing)]
+    legacy_binding: Option<String>,
 }
 
 impl SettingsDocument {
     fn current(settings: ConnectionSettings) -> Self {
         Self {
             settings,
+            legacy_binding: None,
             migrations: SettingsMigrations {
                 discovery_default_v1: true,
                 published_addresses: crate::build_defaults::published_address_stamp(),
@@ -43,7 +46,7 @@ impl SettingsDocument {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoredSession {
-    pub instance_id: String,
+    pub server_url: String,
     pub access_token: String,
     pub refresh_token: String,
     pub access_expires_at_ms: u64,
@@ -77,11 +80,13 @@ impl Storage {
         let bytes = fs::read(&path).map_err(|_| TransportError::storage("无法读取连接设置"))?;
         let mut document: SettingsDocument = crate::connection_address::decode_document(&bytes)
             .map_err(|_| TransportError::storage("连接设置已损坏"))?;
+        if let Some(legacy) = document.legacy_binding.as_deref().filter(|v| !v.is_empty()) {
+            crate::client_events::migrate_queue(&self.root, legacy, &document.settings.server_url)?;
+        }
         crate::build_defaults::apply_published_addresses(
             &mut document.migrations.published_addresses,
             &mut document.settings.server_url,
             &mut document.settings.discovery_url,
-            &mut document.settings.bound_instance_id,
         );
         if !document.migrations.discovery_default_v1 {
             if document
@@ -278,7 +283,7 @@ mod tests {
         let root = test_root("dacp-credential");
         let storage = Storage::new(root.clone()).unwrap();
         let session = StoredSession {
-            instance_id: "test".into(),
+            server_url: "test".into(),
             access_token: "application-session".into(),
             refresh_token: "application-refresh".into(),
             access_expires_at_ms: 123,
@@ -337,6 +342,7 @@ mod tests {
             document.pointer("/migrations/discoveryDefaultV1"),
             Some(&Value::Bool(true))
         );
+        assert!(document.get("boundInstanceId").is_none());
         assert!(document["serverUrl"].as_str().unwrap().starts_with("rd1:"));
         assert!(
             document["discoveryUrl"]
@@ -390,7 +396,7 @@ mod tests {
         let root = test_root("storage");
         let storage = Storage::new(root.clone()).unwrap();
         let session = StoredSession {
-            instance_id: "instance-a".into(),
+            server_url: "instance-a".into(),
             access_token: "plain-access-secret".into(),
             refresh_token: "plain-refresh-secret".into(),
             access_expires_at_ms: 123,

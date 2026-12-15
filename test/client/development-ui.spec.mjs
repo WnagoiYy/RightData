@@ -1,0 +1,191 @@
+import { test, expect } from '../../client/node_modules/@playwright/test/index.mjs';
+import { installNativeMock } from './mock-native.mjs';
+test('数据开发支持本地 SQL、十日补数及图标操作', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const calls = [];
+  control.development = (q) => {
+    calls.push(q);
+    if (q.action === 'list')
+      return [
+        {
+          id: 'a',
+          name: '每日订单',
+          mode: 'partition',
+          schedule: { enabled: false, dateOffsetDays: -1 },
+          sources: [],
+          table: 'orders',
+          days: 10,
+          sql: 'select 1',
+        },
+      ];
+    if (q.action === 'logs' || q.action === 'run') return [];
+    if (q.action === 'check')
+      return q.job.sources[0].checkSql.includes('SELECT 0;')
+        ? { ready: false, reason: '订单明细 · 第 1 条前置检查未通过，等待数据就绪' }
+        : { ready: true, count: 2 };
+    if (q.action === 'preview') return { columns: ['编号'], rows: [{ 编号: '00123' }] };
+    if (q.action === 'components') return { version: '2.0.1', loaded: ['excel'], path: 'components' };
+    return {};
+  };
+  await page.goto('/#development');
+  const button = (name) =>
+    page.getByRole('button', { name, exact: !['新建任务', '测试查询'].includes(name) }).first();
+  await expect(button('补数')).toBeVisible();
+  await expect(button('补数')).toHaveText('');
+  await page.setViewportSize({ width: 1180, height: 720 });
+  await expect(button('补数')).toBeInViewport();
+  await expect(page.getByRole('switch').first()).toBeInViewport();
+  await page.screenshot({ path: 'test/results/development-list.png' });
+  await button('补数').click();
+  await button('开始补数').click();
+  await expect.poll(() => calls.find((q) => q.action === 'run')).toBeTruthy();
+  const run = calls.find((q) => q.action === 'run');
+  const day = (d) => Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6));
+  expect(day(run.end) - day(run.start)).toBe(9 * 86400000);
+  expect(run.force).toBe(false);
+  await button('删除').click();
+  await expect(page.getByText('删除本机任务？已入库数据将保留。')).toBeVisible();
+  await page.getByPlaceholder('搜索任务名称或目标表').click();
+  await button('新建任务').click();
+  await expect(page.getByText('同步规则')).toBeInViewport();
+  await expect(page.getByLabel('数据源类型')).toHaveCount(0);
+  await expect(page.getByRole('switch', { name: '定时执行' })).toBeChecked();
+  await expect(page.locator('.dev-test button')).toHaveCount(2);
+  await expect(page.locator('.dev-test')).toHaveText(['', '']);
+  await expect(page.locator('.dev-sql:not(.dev-check)')).toHaveCSS('padding-top', '0px');
+  await expect(page.getByText('插入账期')).toHaveCount(0);
+  await expect(page.locator('.dev-check')).toHaveCSS('height', '131px');
+  await button('测试前置检查').click();
+  await expect(page.getByText('已通过 2 条前置检查')).toBeVisible();
+  const check = calls.find((q) => q.action === 'check').job.sources[0];
+  expect(check.checkSql).toContain('FROM orders');
+  expect(check.checkSql).toContain('FROM users');
+  expect(check.sql).toContain('东方航空');
+  await page.locator('.dev-tab-name').first().dblclick();
+  await page.getByLabel('数据源名称').fill('订单明细');
+  await page.getByLabel('数据源名称').press('Enter');
+  await expect(page.getByRole('tab', { name: /订单明细/ })).toBeVisible();
+  const checks = page.locator('.dev-check .monaco-editor');
+  await checks.click();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.insertText('SELECT 0;');
+  await button('测试前置检查').click();
+  await expect(page.getByText('订单明细 · 第 1 条前置检查未通过，等待数据就绪')).toBeVisible();
+  await checks.click();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.insertText('SELECT 1; SELECT TRUE;');
+  const previews = () => calls.filter((q) => q.action === 'preview');
+  await button('测试查询').click();
+  await expect(page.getByText('00123')).toBeVisible();
+  expect(previews()[0].listagg).toBe(false);
+  expect(previews()[0].job.sources[0].checkSql).toBe('SELECT 1; SELECT TRUE;');
+  await button('测试 LISTAGG 查询').click();
+  await expect.poll(() => previews().length).toBe(2);
+  expect(previews()[1].listagg).toBe(true);
+  const add = async (name) => {
+    await button('新增数据源').click();
+    await page.getByRole('menuitem', { name }).click();
+  };
+  await add('文件直传');
+  await expect(page.locator('.dev-check')).toHaveCount(0);
+  await expect(button('测试查询')).toHaveCount(0);
+  await button('解析测试').click();
+  await expect(page.getByText('00123')).toBeVisible();
+  expect(previews()[2].job.sources[0].type).toBe('file');
+  await add('本地 SQL');
+  await button('预览结果').click();
+  await expect(page.getByText('00123')).toBeVisible();
+  const local = previews()[3].job.sources[0];
+  expect(local.type).toBe('sql');
+  expect(local.checkSql).toContain("glob('D:/data/${taskid}.csv')");
+  expect(local.checkSql).toContain('*.csv');
+  expect(local.sql).toContain('read_xlsx');
+  expect(local.sql).toContain('read_csv');
+  await page.locator('.monaco-editor').first().waitFor();
+  await page.screenshot({ path: 'test/results/development-editor.png' });
+  await expect(page.locator('.dev-split .ant-tabs-card')).toHaveCount(0);
+  await expect(page.locator('.dev-split .ant-tabs-ink-bar')).toBeVisible();
+  await page.getByRole('button', { name: '移除文件直传' }).click();
+  await expect(page.getByRole('tab')).toHaveCount(2);
+  await page.locator('.dev-tab-name').first().click();
+  await expect(button('测试 LISTAGG 查询')).toBeVisible();
+  await page.screenshot({ path: 'test/results/development-dacp.png' });
+});
+
+test('头像展示运行组件，未授权时不下载', async ({ page }) => {
+  const control = await installNativeMock(page);
+  control.development = ({ action }) =>
+    action === 'components'
+      ? { version: '2.0.1', loaded: ['excel.duckdb_extension'], path: 'components' }
+      : [];
+  await page.goto('/#development');
+  await page.getByRole('button', { name: /联调管理员/ }).click();
+  await page.getByText('运行组件', { exact: true }).first().click();
+  await expect(page.getByText(/excel.duckdb_extension/)).toBeVisible();
+  control.systemItems = [{ id: 'page:overview', page: 'overview', name: '系统概览', system: true }];
+  control.requests.length = 0;
+  await page.goto('/#overview');
+  await page.reload();
+  await page.getByRole('button', { name: /联调管理员/ }).click();
+  await expect(page.getByText('运行组件', { exact: true })).toHaveCount(0);
+  expect(
+    control.requests.filter((r) => r.command === 'development_command' && r.action === 'components'),
+  ).toHaveLength(0);
+});
+
+test('账期从目标表选列，日期自动匹配，整数可以选月', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const calls = [];
+  control.development = (q) => {
+    calls.push(q);
+    if (q.action === 'preview') return { columns: ['订单号'], rows: [{ 订单号: 1 }] };
+    return [];
+  };
+  control.requestHandlers = new Map([
+    ['/api/v1/datasets/rights-db/tables', () => ({ tables: ['orders'] })],
+    [
+      '/api/v1/datasets/rights-db/tables/orders/schema',
+      () => ({
+        fields: [
+          { name: 'stat_date', dataType: 'DATE' },
+          { name: 'month_id', dataType: 'INTEGER' },
+          { name: '周期', dataType: 'VARCHAR' },
+        ],
+      }),
+    ],
+  ]);
+  await page.goto('/#development');
+  await page.getByRole('button', { name: /新建任务/ }).click();
+  const choose = async (label, value) => {
+    await page.getByLabel(label, { exact: true }).click();
+    await page
+      .locator('.ant-select-dropdown:visible .ant-select-item-option')
+      .filter({ hasText: value })
+      .first()
+      .click();
+  };
+  await choose('目标数据库', '权益业务库');
+  await choose('目标表', 'orders');
+  const rules = page.locator('.dev-rules');
+  await expect(rules).toContainText('stat_date · DATE');
+  await expect(rules).toContainText('YYYY-MM-DD');
+  await expect(page.getByLabel('账期格式', { exact: true })).toBeDisabled();
+  await choose('账期字段', 'month_id');
+  await expect(rules).toContainText('YYYYMMDD');
+  await choose('账期格式', /^YYYYMM$/);
+  await page.getByLabel('自动填入账期', { exact: true }).click();
+  await page.getByRole('button', { name: '测试查询', exact: true }).click();
+  await expect(page.getByText('字段数量与目标表不一致')).toBeVisible();
+  await expect(page.getByText('测试结果 1 列，预计写入 2 列，目标表「orders」3 列。')).toBeVisible();
+  await page.getByLabel('任务名称', { exact: true }).fill('订单月报');
+  await page.getByRole('button', { name: /保\s*存/ }).click();
+  await expect
+    .poll(() => calls.find((q) => q.action === 'save')?.job)
+    .toMatchObject({
+      table: 'orders',
+      periodField: 'month_id',
+      periodFormat: 'month',
+      addPeriod: true,
+      schedule: { enabled: true },
+    });
+});

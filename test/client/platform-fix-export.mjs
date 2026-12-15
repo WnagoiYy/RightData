@@ -13,7 +13,7 @@ const user = await api('/api/v1/auth/me', { token });
 assert.ok(user.permissions.includes('data.export'));
 assert.ok(!user.permissions.includes('jobs.read'));
 const meta = await manifest();
-const { instanceId } = await api('/api/probe');
+assert.equal((await api('/api/probe')).ready, true);
 const browser = await chromium.launch({ channel: 'msedge' });
 const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
 const control = await installNativeMock(page, { permissions: user.permissions });
@@ -39,7 +39,7 @@ try {
     return { saved: true, path: fileURLToPath(file) };
   });
   await page.exposeFunction('__fixEvent', async input => {
-    await api('/api/v1/client-events', { token, method: 'POST', body: { eventId: randomUUID(), instanceId, occurredAt: new Date().toISOString(), category: 'client_export', action: 'file_generation', targetId: input.jobId, outcome: input.outcome } });
+    await api('/api/v1/client-events', { token, method: 'POST', body: { eventId: randomUUID(), occurredAt: new Date().toISOString(), category: 'client_export', action: 'file_generation', targetId: input.jobId, outcome: input.outcome } });
     events.push(input);
     return {};
   });

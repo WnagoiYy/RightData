@@ -111,7 +111,7 @@ impl AppState {
         let client = self.http_client().await?;
         let state = self.inner.lock().await;
         let session = state.session.as_ref().ok_or_else(unauthenticated)?;
-        if state.login_generation != generation || state.settings.bound_instance_id.as_deref() != Some(session.instance_id.as_str()) {
+        if state.login_generation != generation || state.settings.server_url != session.server_url {
             return Err(unauthenticated());
         }
         Ok((client, state.settings.server_url.clone(), zeroize::Zeroizing::new(session.access_token.clone())))
@@ -200,7 +200,6 @@ impl AppState {
                 network_service::configure(&ServiceConfig {
                     server_url: settings.server_url,
                     discovery_url: settings.discovery_url,
-                    bound_instance_id: settings.bound_instance_id,
                     allow_public_relay: false,
                     enabled: status.enabled,
                 })
@@ -216,7 +215,7 @@ impl AppState {
     async fn clear_mismatched_session(&self) -> Result<()> {
         let mut state = self.inner.lock().await;
         if state.session.as_ref().is_some_and(|session| {
-            Some(&session.instance_id) != state.settings.bound_instance_id.as_ref()
+            session.server_url != state.settings.server_url
         }) {
             clear_session_locked(&self.storage, &mut state)?;
         }
@@ -249,35 +248,13 @@ impl AppState {
 
         let mut state = self.inner.lock().await;
         let previous_url = state.settings.server_url.clone();
-        let previous_instance = state.settings.bound_instance_id.clone();
-        if previous_url == server_url
-            && previous_instance
-                .as_deref()
-                .is_some_and(|value| value != probe.instance_id)
-            && !is_loopback_server_url(&server_url)
-            && !input.rebind_instance
-        {
-            state.connection = ConnectionStatus {
-                last_error: Some("服务实例与已绑定实例不一致".into()),
-                ..ConnectionStatus::default()
-            };
-            return Err(TransportError::new(
-                ErrorKind::Validation,
-                "instance_mismatch",
-                "服务实例与已绑定实例不一致；确认更换实例后再重新绑定",
-            ));
-        }
-        let changed_instance = previous_instance
-            .as_deref()
-            .is_some_and(|value| value != probe.instance_id);
-        if changed_instance {
+        if previous_url.trim_end_matches('/') != server_url.trim_end_matches('/') {
             clear_session_locked(&self.storage, &mut state)?;
         }
         state.settings = ConnectionSettings {
             server_url,
             discovery_url,
             allow_public_relay: false,
-            bound_instance_id: Some(probe.instance_id.clone()),
         };
         self.storage.save_settings(&state.settings)?;
         self.settings_explicit.store(true, Ordering::Relaxed);
@@ -308,21 +285,9 @@ impl AppState {
             self.mark_disconnected(&error).await;
             return Err(error);
         }
-        let instance_changed = settings
-            .bound_instance_id
-            .as_deref()
-            .is_some_and(|bound| bound != probe.instance_id);
         let mut state = self.inner.lock().await;
-        if instance_changed {
-            // The configured address is the connection authority. An updated
-            // service may publish a new instance ID without requiring the
-            // user to rebind before logging in again.
-            clear_session_locked(&self.storage, &mut state)?;
-            state.settings.bound_instance_id = Some(probe.instance_id.clone());
-            self.storage.save_settings(&state.settings)?;
-        } else if state.settings.bound_instance_id.is_none() {
-            state.settings.bound_instance_id = Some(probe.instance_id.clone());
-            self.storage.save_settings(&state.settings)?;
+        if state.settings.server_url != settings.server_url {
+            return Err(TransportError::validation("address_changed", "服务地址已更改，请重试"));
         }
         state.connection = self.connection_status(&probe, started.elapsed()).await;
         let mode = state.connection.mode.clone();
@@ -347,7 +312,6 @@ impl AppState {
             network_service::configure(&ServiceConfig {
                 server_url: status.server_url,
                 discovery_url: Some(crate::build_defaults::DISCOVERY_URL.to_string()),
-                bound_instance_id: status.bound_instance_id,
                 allow_public_relay: false,
                 enabled: status.enabled,
             })
@@ -364,9 +328,11 @@ impl AppState {
                 .transpose()?
                 .map(|url| url.to_string()),
             allow_public_relay: false,
-            bound_instance_id: status.bound_instance_id.clone(),
         };
         let mut state = self.inner.lock().await;
+        if state.settings.server_url.trim_end_matches('/') != settings.server_url.trim_end_matches('/') {
+            state.connection = ConnectionStatus::default();
+        }
         apply_service_status_cached(&settings, &mut state.connection, &status);
         state.settings = settings;
         drop(state);
@@ -400,7 +366,6 @@ impl AppState {
             let state = self.inner.lock().await;
             state.connection.mode != ConnectionMode::Disconnected
                 && state.connection.ready
-                && state.connection.instance_id == state.settings.bound_instance_id
         };
         if !direct {
             self.probe_current().await?;
@@ -428,15 +393,9 @@ impl AppState {
             .map_err(TransportError::from_reqwest);
         input.password.zeroize();
         let data: SessionData = parse_typed_response(response?).await?;
-        let instance_id = settings.bound_instance_id.ok_or_else(|| {
-            TransportError::new(
-                ErrorKind::Validation,
-                "instance_unbound",
-                "尚未绑定服务实例",
-            )
-        })?;
+        let server_url = settings.server_url;
         let session = StoredSession {
-            instance_id,
+            server_url,
             access_token: data.access_token,
             refresh_token: data.refresh_token,
             access_expires_at_ms: now_ms().saturating_add(data.expires_in * 1_000),
@@ -444,6 +403,9 @@ impl AppState {
             remember: input.remember,
         };
         let mut state = self.inner.lock().await;
+        if state.settings.server_url != session.server_url {
+            return Err(TransportError::validation("address_changed", "服务端地址已变更，请重新登录"));
+        }
         if let Some(mut previous) = state.session.take() {
             previous.clear_secrets();
         }
@@ -545,12 +507,14 @@ impl AppState {
             .map_err(|_| TransportError::validation("invalid_method", "请求方法无效"))?;
         let safe_to_replay = matches!(method, Method::GET | Method::HEAD | Method::OPTIONS)
             || input.idempotency_key.is_some();
-        let token = self.fresh_access().await?;
-        let response = self.send_api_request(&input, &method, &token).await;
+        let generation = self.inner.lock().await.login_generation;
+        self.fresh_access().await?;
+        let response = self.send_api_request(&input, &method, generation).await;
         let response = match response {
             Ok(response) if response.status() == StatusCode::UNAUTHORIZED => {
                 let _ = response.bytes().await;
-                let refreshed = self.refresh_access_force(true).await?;
+                if self.inner.lock().await.login_generation != generation { return Err(unauthenticated()); }
+                self.refresh_access_force(true).await?;
                 if !safe_to_replay {
                     return Err(TransportError::server(
                         409,
@@ -559,7 +523,7 @@ impl AppState {
                         None,
                     ));
                 }
-                self.send_api_request(&input, &method, &refreshed).await?
+                self.send_api_request(&input, &method, generation).await?
             }
             Ok(response) => response,
             Err(error) => {
@@ -571,10 +535,14 @@ impl AppState {
             let error = parse_api_response(response)
                 .await
                 .expect_err("401 response must be an error");
-            self.clear_session().await?;
+            let mut state = self.inner.lock().await;
+            if state.login_generation == generation {
+                clear_session_locked(&self.storage, &mut state)?;
+            }
             return Err(error);
         }
         let result = parse_api_response(response).await?;
+        if self.inner.lock().await.login_generation != generation { return Err(unauthenticated()); }
         if method == Method::GET
             && input.path.split('?').next() == Some("/api/v1/auth/me")
             && let Some(user) = result.data.get("data").and_then(Value::as_object)
@@ -586,7 +554,7 @@ impl AppState {
                 .filter(|(key, _)| key.as_str() != "navigation")
                 .map(|(key, value)| (key.clone(), value.clone()))
                 .collect();
-            self.update_session_user(Value::Object(profile)).await?;
+            self.update_session_user(generation, Value::Object(profile)).await?;
         }
         Ok(result)
     }
@@ -595,9 +563,9 @@ impl AppState {
         &self,
         input: &ApiRequestInput,
         method: &Method,
-        token: &str,
+        generation: u64,
     ) -> Result<Response> {
-        let settings = { self.inner.lock().await.settings.clone() };
+        let (settings, token) = self.session_snapshot(generation).await?;
         let url = build_api_url(&settings.server_url, &input.path, &input.query)?;
         validate_command_api_path(url.path())?;
         let client = self.http_client().await?;
@@ -639,7 +607,7 @@ impl AppState {
 
     async fn refresh_access_force(&self, force: bool) -> Result<String> {
         let _guard = self.refresh_lock.lock().await;
-        let (settings, mut refresh_token, remember, instance_id, generation) = {
+        let (settings, mut refresh_token, remember, server_url, generation) = {
             let state = self.inner.lock().await;
             let session = state.session.as_ref().ok_or_else(unauthenticated)?;
             if !force && session.access_expires_at_ms > now_ms().saturating_add(30_000) {
@@ -649,7 +617,7 @@ impl AppState {
                 state.settings.clone(),
                 session.refresh_token.clone(),
                 session.remember,
-                session.instance_id.clone(),
+                session.server_url.clone(),
                 state.login_generation,
             )
         };
@@ -685,7 +653,7 @@ impl AppState {
             Err(error) => return Err(error),
         };
         let session = StoredSession {
-            instance_id,
+            server_url,
             access_token: data.access_token,
             refresh_token: data.refresh_token,
             access_expires_at_ms: now_ms().saturating_add(data.expires_in * 1_000),
@@ -711,8 +679,9 @@ impl AppState {
         clear_session_locked(&self.storage, &mut state)
     }
 
-    async fn update_session_user(&self, user: Value) -> Result<()> {
+    async fn update_session_user(&self, generation: u64, user: Value) -> Result<()> {
         let mut state = self.inner.lock().await;
+        if state.login_generation != generation { return Err(unauthenticated()); }
         let Some(session) = state.session.as_mut() else {
             return Ok(());
         };
@@ -725,12 +694,21 @@ impl AppState {
 
     pub async fn settings_and_token(&self) -> Result<(ConnectionSettings, String)> {
         self.ensure_direct().await?;
-        let token = self.fresh_access().await?;
-        let settings = self.inner.lock().await.settings.clone();
-        Ok((settings, token))
+        let generation = self.inner.lock().await.login_generation;
+        self.fresh_access().await?;
+        self.session_snapshot(generation).await
     }
 
-    pub async fn client_event_context(&self) -> Result<(ClientEventBinding, String)> {
+    async fn session_snapshot(&self, generation: u64) -> Result<(ConnectionSettings, String)> {
+        let state = self.inner.lock().await;
+        let session = state.session.as_ref().ok_or_else(unauthenticated)?;
+        if state.login_generation != generation || session.server_url != state.settings.server_url {
+            return Err(unauthenticated());
+        }
+        Ok((state.settings.clone(), session.access_token.clone()))
+    }
+
+    pub async fn client_event_context(&self) -> Result<ClientEventBinding> {
         let state = self.inner.lock().await;
         let session = state.session.as_ref().ok_or_else(unauthenticated)?;
         let user_id = session
@@ -742,8 +720,8 @@ impl AppState {
                 _ => None,
             })
             .ok_or_else(|| TransportError::storage("当前登录用户标识无效"))?;
-        let binding = ClientEventBinding::new(session.instance_id.clone(), user_id)?;
-        Ok((binding, session.instance_id.clone()))
+        let key = crate::client_events::address_key(&session.server_url)?;
+        ClientEventBinding::new(key, user_id)
     }
 
     pub async fn update_context(
@@ -844,7 +822,6 @@ fn clear_session_locked(storage: &Storage, state: &mut RuntimeState) -> Result<(
 fn direct_status(probe: &ProbeData, elapsed: Duration) -> ConnectionStatus {
     ConnectionStatus {
         mode: ConnectionMode::Direct,
-        instance_id: Some(probe.instance_id.clone()),
         api_version: Some(probe.api_version.clone()),
         ready: probe.ready,
         peer_available: false,
@@ -863,7 +840,6 @@ fn service_settings_match(settings: &ConnectionSettings, status: &ServiceStatus)
                 .discovery_url
                 .as_deref()
                 .map(|url| url.trim_end_matches('/'))
-        && settings.bound_instance_id == status.bound_instance_id
         && settings.allow_public_relay == status.allow_public_relay
 }
 
@@ -879,7 +855,6 @@ fn service_status(
     };
     ConnectionStatus {
         mode,
-        instance_id: Some(probe.instance_id.clone()),
         api_version: Some(probe.api_version.clone()),
         ready: probe.ready,
         peer_available: status.peer_id.is_some(),
@@ -895,12 +870,8 @@ fn apply_service_status_cached(
 ) {
     // A service status may downgrade the cache immediately. It may only
     // restore readiness when a prior Tauri probe verified this exact binding.
-    let validated_instance = settings.bound_instance_id.as_deref().is_some_and(|bound| {
-        connection.instance_id.as_deref() == Some(bound)
-            && connection.api_version.as_deref() == Some(SUPPORTED_API_VERSION)
-            && status.bound_instance_id.as_deref() == Some(bound)
-            && status.server_url.trim_end_matches('/') == settings.server_url.trim_end_matches('/')
-    });
+    let validated_address = connection.api_version.as_deref() == Some(SUPPORTED_API_VERSION)
+        && status.server_url.trim_end_matches('/') == settings.server_url.trim_end_matches('/');
     let mode = match status.mode.as_str() {
         "direct" => ConnectionMode::Direct,
         "peer" => ConnectionMode::Peer,
@@ -909,7 +880,7 @@ fn apply_service_status_cached(
     let ready = status.running
         && status.enabled
         && status.ready
-        && validated_instance
+        && validated_address
         && mode != ConnectionMode::Disconnected;
 
     connection.mode = if ready {
@@ -998,12 +969,6 @@ fn validate_probe(probe: &ProbeData) -> Result<()> {
             ErrorKind::Server,
             "service_not_ready",
             "服务端尚未就绪",
-        ));
-    }
-    if probe.instance_id.trim().is_empty() || probe.instance_id.len() > 128 {
-        return Err(TransportError::validation(
-            "invalid_instance",
-            "服务端实例标识无效",
         ));
     }
     Ok(())
@@ -1355,6 +1320,19 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
+    #[tokio::test]
+    async fn development_stays_on_local_server() {
+        if !crate::local_development() {return;}
+        let root=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/runtime").join(uuid::Uuid::new_v4().to_string());
+        let state=AppState::new(root.clone()).unwrap();
+        state.initialize_network_service().await.unwrap();
+        assert_eq!(state.inner.lock().await.settings.server_url, "http://127.0.0.1:8003");
+        assert!(network_service::status().await.is_err());
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     fn service_status_fixture(enabled: bool, ready: bool) -> ServiceStatus {
         ServiceStatus {
             running: true,
@@ -1363,7 +1341,6 @@ mod tests {
             device_id: "test-device".into(),
             server_url: "http://127.0.0.1:8003".into(),
             discovery_url: None,
-            bound_instance_id: Some("test-instance".into()),
             allow_public_relay: false,
             proxy_url: None,
             proxy_token: None,
@@ -1380,7 +1357,6 @@ mod tests {
         let settings = ConnectionSettings {
             server_url: "http://127.0.0.1:8003/".into(),
             discovery_url: Some("https://discovery.example.test/".into()),
-            bound_instance_id: Some("test-instance".into()),
             allow_public_relay: false,
         };
         status.discovery_url = Some("https://discovery.example.test".into());
@@ -1394,9 +1370,6 @@ mod tests {
         assert!(!service_settings_match(&settings, &changed));
         changed = status.clone();
         changed.discovery_url = None;
-        assert!(!service_settings_match(&settings, &changed));
-        changed = status.clone();
-        changed.bound_instance_id = Some("different-instance".into());
         assert!(!service_settings_match(&settings, &changed));
         changed = status.clone();
         changed.allow_public_relay = true;
@@ -1426,7 +1399,7 @@ mod tests {
     }
 
     #[test]
-    fn loopback_instance_changes_are_safe_to_adopt_after_service_updates() {
+    fn loopback_addresses_are_recognized() {
         assert!(is_loopback_server_url("http://127.0.0.1:8003"));
         assert!(is_loopback_server_url("http://localhost:8003/"));
         assert!(is_loopback_server_url("http://[::1]:8003"));
@@ -1444,17 +1417,15 @@ mod tests {
     }
 
     #[test]
-    fn paused_service_downgrades_cached_connection_without_forgetting_verified_instance() {
+    fn paused_service_downgrades_cached_connection_without_forgetting_verified_address() {
         let settings = ConnectionSettings {
             server_url: "http://127.0.0.1:8003".into(),
             discovery_url: None,
             allow_public_relay: false,
-            bound_instance_id: Some("test-instance".into()),
         };
         let mut connection = direct_status(
             &ProbeData {
                 service: EXPECTED_SERVICE.into(),
-                instance_id: "test-instance".into(),
                 api_version: SUPPORTED_API_VERSION.into(),
                 ready: true,
             },
@@ -1470,7 +1441,6 @@ mod tests {
         assert_eq!(connection.mode, ConnectionMode::Disconnected);
         assert!(!connection.ready);
         assert!(!connection.peer_available);
-        assert_eq!(connection.instance_id.as_deref(), Some("test-instance"));
         assert_eq!(
             connection.api_version.as_deref(),
             Some(SUPPORTED_API_VERSION)
@@ -1483,7 +1453,6 @@ mod tests {
             server_url: "http://127.0.0.1:8003".into(),
             discovery_url: None,
             allow_public_relay: false,
-            bound_instance_id: Some("test-instance".into()),
         };
         let mut connection = ConnectionStatus::default();
 
@@ -1532,7 +1501,6 @@ mod tests {
             device_id: "test-device".into(),
             server_url: "http://backend.test:8080".into(),
             discovery_url: None,
-            bound_instance_id: Some("test-instance".into()),
             allow_public_relay: false,
             proxy_url: Some(format!("http://{proxy_address}")),
             proxy_token: Some("test-token".into()),

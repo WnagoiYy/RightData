@@ -42,11 +42,11 @@ impl Node {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct NodeList { protocol: String, instance_id: String, nodes: Vec<Node> }
+struct NodeList { protocol: String, address_key: String, nodes: Vec<Node> }
 
 pub fn now_ms() -> u64 { SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or(Duration::ZERO).as_millis() as u64 }
 
-fn node_path(config: &Config, endpoint: &str) -> Result<String> { Ok(format!("/v1/instances/{}/nodes/{endpoint}", config.bound_instance_id.as_ref().context("尚未绑定服务实例")?)) }
+fn node_path(config: &Config, endpoint: &str) -> Result<String> { Ok(format!("/v1/servers/{}/nodes/{endpoint}", config.address_key())) }
 
 pub fn signature_message(method: &str, path: &str, payload: &Value) -> Result<String> {
     // serde_json's default Map is a BTreeMap. All schema keys are ASCII and values contain no floats.
@@ -75,7 +75,6 @@ pub async fn register(service: &Network, config: &Config) -> Result<()> {
 
 pub async fn unregister(service: &Network, config: &Config) -> Result<()> {
     let Some(base) = config.discovery_url.as_ref() else { return Ok(()); };
-    if config.bound_instance_id.is_none() { return Ok(()); }
     let path = node_path(config, &service.device_id())?;
     let body = signed(service, "DELETE", &path, json!({"protocol":"rightdata/relay/1","endpointId":service.device_id(),"expiresAt":now_ms()+60_000}))?;
     let response = service.client.delete(format!("{base}{path}")).json(&body).send().await?;
@@ -85,14 +84,14 @@ pub async fn unregister(service: &Network, config: &Config) -> Result<()> {
 
 pub async fn lookup(service: &Network, config: &Config) -> Result<Vec<Node>> {
     let base = config.discovery_url.as_ref().context("未配置节点发现地址")?;
-    let instance = config.bound_instance_id.as_ref().context("尚未绑定服务实例")?;
-    let mut response = service.client.get(format!("{base}/v1/instances/{instance}/nodes")).send().await?;
+    let key = config.address_key();
+    let mut response = service.client.get(format!("{base}/v1/servers/{key}/nodes")).send().await?;
     ensure!(response.status().is_success(), "节点发现失败 ({})", response.status().as_u16());
     ensure!(response.content_length().is_none_or(|length| length <= 512 * 1024), "节点发现响应超限");
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? { ensure!(bytes.len() + chunk.len() <= 512 * 1024, "节点发现响应超限"); bytes.extend_from_slice(&chunk); }
     let list: NodeList = serde_json::from_slice(&bytes)?;
-    ensure!(list.protocol == "rightdata/discovery/1" && list.instance_id == *instance && list.nodes.len() <= 256, "节点发现响应与实例不匹配");
+    ensure!(list.protocol == "rightdata/discovery/1" && list.address_key == key && list.nodes.len() <= 256, "节点发现响应与服务地址不匹配");
     Ok(list.nodes.into_iter().filter(|node| node.address().is_ok()).collect())
 }
 

@@ -255,7 +255,6 @@ try {
     serverUrl: backend.address,
     discoveryUrl: null,
     allowPublicRelay: false,
-    rebindInstance: true,
   });
   const login = await invoke('auth_login', {
     username: backend.username,

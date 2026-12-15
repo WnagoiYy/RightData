@@ -1,11 +1,11 @@
 import { invoke, isTauri, type InvokeArgs } from '@tauri-apps/api/core';
 
 export type UserProfile = { displayName?: string; phone?: string; email?: string; company?: string; department?: string; section?: string; position?: string };
-export type User = UserProfile & { id: string; username: string; permissions: string[]; directPermissions?: string[]; roleIds?: string[]; menuIds?: string[]; disabled: boolean; authzRevision?: number | string; builtin?: boolean; createdAt?: string; updatedAt?: string };
+export type User = UserProfile & { protectedProfileFields?: string[]; id: string; username: string; permissions: string[]; directPermissions?: string[]; roleIds?: string[]; menuIds?: string[]; disabled: boolean; authzRevision?: number | string; builtin?: boolean; createdAt?: string; updatedAt?: string };
 export type ConnectionSettings = { serverUrl: string; discoveryUrl?: string; allowPublicRelay: boolean };
 export type TransportState = {
   settings: ConnectionSettings;
-  connection: { mode: 'disconnected' | 'direct' | 'peer'; instanceId?: string; apiVersion?: string; ready: boolean; lastError?: string };
+  connection: { mode: 'disconnected' | 'direct' | 'peer'; apiVersion?: string; ready: boolean; lastError?: string };
   session: { authenticated: boolean; user?: User; remember: boolean };
 };
 export type RequestOptions = { method?: string; query?: Record<string, string>; body?: unknown; idempotencyKey?: string; signal?: AbortSignal };

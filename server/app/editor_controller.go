@@ -31,6 +31,15 @@ func (a *App) executeResourceBody(ctx context.Context, cfg *SharedConfig, policy
 	ctx, cancel := context.WithTimeout(ctx, a.Config.QueryTimeout)
 	defer cancel()
 	if req.DefinitionID != "" {
+		if cfg.Kind == "report" {
+			report, err := editorBody[ReportConfig](cfg.Body)
+			if err != nil {
+				return nil, err
+			}
+			if report.DataPermission != nil && report.DataPermission.Enabled {
+				return nil, Error(403, "report_definition_forbidden", "该报表仅允许按数据权限查询")
+			}
+		}
 		if !containsDefinition(policy, req.DefinitionID) {
 			return nil, Error(403, "definition_forbidden", "查询定义未绑定到此资源")
 		}
@@ -91,6 +100,9 @@ func (c *ResourceController) Drilldown(ctx context.Context, req *ResourceDrilldo
 	}
 	claim, err := c.App.verifyEditorRow(ctx, cfg, source, req.RowToken)
 	if err != nil {
+		return nil, err
+	}
+	if _, err = applyReportPermission(ctx, &report); err != nil {
 		return nil, err
 	}
 	row, err := c.App.readEditorTokenRow(ctx, source, report, claim)

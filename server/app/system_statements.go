@@ -32,7 +32,7 @@ func (s *systemStatements) prepare(ctx context.Context, db *sql.DB) error {
 		{&s.userByID, "SELECT " + userSelectColumns + " FROM users WHERE id=?"},
 		{&s.listUsers, "SELECT " + userSelectColumns + ",authz.revision FROM users" + joinAuthzRevision},
 		{&s.revision, readAuthzRevision},
-		{&s.resourceByID, `SELECT id,kind,name,body,owner_id,version,updated_at FROM configs WHERE id=? AND kind IN ('report','dashboard','h5','screen')`},
+		{&s.resourceByID, `SELECT id,kind,name,body,owner_id,version,updated_at,COALESCE(n.code,'') FROM configs LEFT JOIN resource_numbers n ON n.resource_id=id WHERE id=? AND kind IN ('report','dashboard','h5','screen')`},
 		{&s.updateProfile, updateUserProfile},
 		{&s.accessInsert, "INSERT INTO rdlog.main.audit VALUES (?,?,?,?,?,?,?,?,?,?)"},
 		{&s.accessBatch, insertAccessBatch},

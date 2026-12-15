@@ -12,7 +12,7 @@ async function showCurrentJob(page, kind = 'backup') {
   await expect(page.getByRole('dialog')).not.toBeVisible()
 }
 
-const scope = 'test-instance:test-user'
+const scope = 'http://127.0.0.1:8003:test-user'
 const storageKey = (kind, targetScope = scope) => `rightdata:job-history:v1:${encodeURIComponent(targetScope)}:${encodeURIComponent(kind)}`
 const reference = (jobId, kind, label) => ({ jobId, kind, label, createdAt: '2026-10-23T02:00:00Z' })
 const job = (id, kind, state, result) => ({
@@ -44,14 +44,14 @@ test('backup progress updates one bottom-right notification and stays dismissed'
   await expect(notice).toHaveCount(0)
 })
 
-test('export task reference survives reload and remains isolated by instance and user scope', async ({ page }) => {
+test('export task reference survives reload and remains isolated by server address and user scope', async ({ page }) => {
   const control = await installNativeMock(page)
   control.jobs.set('export-test', job('export-test', 'export', 'succeeded', { name: '权益明细.ndjson', totalRows: 4 }))
   await page.addInitScript(({ foreignKey, foreignReference }) => {
     localStorage.setItem(foreignKey, JSON.stringify([foreignReference]))
   }, {
-    foreignKey: storageKey('export', 'another-instance:test-user'),
-    foreignReference: reference('foreign-export', 'export', '其他实例导出'),
+    foreignKey: storageKey('export', 'http://127.0.0.1:8004:test-user'),
+    foreignReference: reference('foreign-export', 'export', '其他服务端导出'),
   })
 
   await page.goto('/#data')

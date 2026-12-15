@@ -17,18 +17,18 @@ const MAX_RETRY_MS: u64 = 5 * 60 * 1_000;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientEventBinding {
-    instance_id: String,
+    address_key: String,
     user_id: String,
 }
 
 impl ClientEventBinding {
-    pub fn new(instance_id: impl Into<String>, user_id: impl Into<String>) -> Result<Self> {
-        let instance_id = instance_id.into();
+    pub fn new(address_key: impl Into<String>, user_id: impl Into<String>) -> Result<Self> {
+        let address_key = address_key.into();
         let user_id = user_id.into();
-        validate_identifier(&instance_id, 128, "服务实例标识")?;
+        validate_identifier(&address_key, 128, "服务地址摘要")?;
         validate_identifier(&user_id, 128, "用户标识")?;
         Ok(Self {
-            instance_id,
+            address_key,
             user_id,
         })
     }
@@ -48,7 +48,6 @@ pub struct PendingClientEvent {
     pub actor_id: String,
     pub event_id: String,
     pub occurred_at: String,
-    pub instance_id: String,
     pub category: String,
     pub action: String,
     pub target_id: String,
@@ -71,7 +70,8 @@ struct QueuedClientEvent {
     action: String,
     target_id: String,
     outcome: ClientEventOutcome,
-    instance_id: String,
+    #[serde(alias = "instanceId")]
+    address_key: String,
     user_id: String,
     attempts: u32,
     next_attempt_at_ms: u64,
@@ -88,7 +88,7 @@ struct ClientEventRejection {
 
 impl QueuedClientEvent {
     fn matches(&self, binding: &ClientEventBinding) -> bool {
-        self.instance_id == binding.instance_id && self.user_id == binding.user_id
+        self.address_key == binding.address_key && self.user_id == binding.user_id
     }
 
     fn outbound(&self) -> PendingClientEvent {
@@ -96,7 +96,6 @@ impl QueuedClientEvent {
             actor_id: self.user_id.clone(),
             event_id: self.event_id.clone(),
             occurred_at: self.occurred_at.clone(),
-            instance_id: self.instance_id.clone(),
             category: self.category.clone(),
             action: self.action.clone(),
             target_id: self.target_id.clone(),
@@ -221,7 +220,7 @@ impl ClientEventQueue {
             action: "file_generation".to_string(),
             target_id: target_id.to_string(),
             outcome,
-            instance_id: binding.instance_id.clone(),
+            address_key: binding.address_key.clone(),
             user_id: binding.user_id.clone(),
             attempts: 0,
             next_attempt_at_ms: now_ms,
@@ -348,6 +347,27 @@ impl ClientEventQueue {
     }
 }
 
+pub(crate) fn address_key(server_url: &str) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let origin = crate::transport::validate_server_url(server_url)?.origin().ascii_serialization();
+    Ok(hex::encode(Sha256::digest(origin.as_bytes())))
+}
+
+pub(crate) fn migrate_queue(root: &Path, legacy: &str, server_url: &str) -> Result<()> {
+    let path = root.join(QUEUE_FILE);
+    // Leave damaged files to the normal queue recovery path.
+    let Ok(mut entries) = load_queue(&path) else { return Ok(()) };
+    let mut changed = false;
+    for entry in &mut entries {
+        if entry.address_key == legacy {
+            entry.address_key = address_key(server_url)?;
+            changed = true;
+        }
+    }
+    if changed { persist_queue(&path, &entries)?; }
+    Ok(())
+}
+
 fn load_queue(path: &Path) -> Result<Vec<QueuedClientEvent>> {
     if !path.exists() {
         return Ok(Vec::new());
@@ -373,7 +393,7 @@ fn validate_stored_entries(entries: &[QueuedClientEvent]) -> Result<()> {
         {
             return Err(TransportError::storage("客户端事件队列格式无效"));
         }
-        validate_identifier(&entry.instance_id, 128, "服务实例标识")?;
+        validate_identifier(&entry.address_key, 128, "服务地址摘要")?;
         validate_identifier(&entry.user_id, 128, "用户标识")?;
         validate_identifier(&entry.target_id, 100, "导出任务标识")?;
         if entry.rejection.as_ref().is_some_and(|rejection| {
@@ -540,10 +560,28 @@ mod tests {
     }
 
     #[test]
+    fn migrates_only_the_previous_server_queue() {
+        let root = test_root();
+        let queue = ClientEventQueue::open(root.clone()).unwrap();
+        for key in ["old", "other"] {
+            let binding = ClientEventBinding::new(key, "alice").unwrap();
+            queue.enqueue_export(&binding, key, ClientEventOutcome::Success).unwrap();
+        }
+        drop(queue);
+        let path = root.join(QUEUE_FILE);
+        fs::write(&path, fs::read_to_string(&path).unwrap().replace("addressKey", "instanceId")).unwrap();
+        migrate_queue(&root, "old", "https://EXAMPLE.com:443/").unwrap();
+        let entries = load_queue(&path).unwrap();
+        assert_eq!(entries[0].address_key, address_key("https://example.com").unwrap());
+        assert_eq!(entries[1].address_key, "other");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn persists_events_and_only_exposes_the_matching_session_payload() {
         let root = test_root();
-        let alice = ClientEventBinding::new("instance-a", "alice").unwrap();
-        let bob = ClientEventBinding::new("instance-a", "bob").unwrap();
+        let alice = ClientEventBinding::new("address-a", "alice").unwrap();
+        let bob = ClientEventBinding::new("address-a", "bob").unwrap();
         let queue = ClientEventQueue::open(root.clone()).unwrap();
         let event = queue
             .enqueue_export(&alice, "job-1", ClientEventOutcome::Success)
@@ -558,7 +596,7 @@ mod tests {
         assert!(
             reopened
                 .ready(
-                    &ClientEventBinding::new("instance-b", "alice").unwrap(),
+                    &ClientEventBinding::new("address-b", "alice").unwrap(),
                     u64::MAX,
                     10
                 )
@@ -566,7 +604,7 @@ mod tests {
                 .is_empty()
         );
         let outbound = serde_json::to_value(reopened.ready(&alice, u64::MAX, 10).unwrap()).unwrap();
-        assert_eq!(outbound[0]["instanceId"], "instance-a");
+        assert!(outbound[0].get("addressKey").is_none());
         assert_eq!(outbound[0]["actorId"], "alice");
         assert!(outbound[0].get("userId").is_none());
         assert_eq!(outbound[0]["category"], "client_export");
@@ -577,7 +615,7 @@ mod tests {
     #[test]
     fn acknowledgement_removes_only_the_acknowledged_event() {
         let root = test_root();
-        let binding = ClientEventBinding::new("instance-a", "alice").unwrap();
+        let binding = ClientEventBinding::new("address-a", "alice").unwrap();
         let queue = ClientEventQueue::open(root.clone()).unwrap();
         let first = queue
             .enqueue_export(&binding, "job-1", ClientEventOutcome::Success)
@@ -594,14 +632,14 @@ mod tests {
     #[test]
     fn retry_uses_bounded_exponential_backoff() {
         let root = test_root();
-        let binding = ClientEventBinding::new("instance-a", "alice").unwrap();
+        let binding = ClientEventBinding::new("address-a", "alice").unwrap();
         let queue = ClientEventQueue::open(root.clone()).unwrap();
         let event = queue
             .enqueue_export(&binding, "job-1", ClientEventOutcome::Failed)
             .unwrap();
         assert!(queue.mark_retry(&event.event_id, 10_000).unwrap());
         assert_eq!(queue.next_delivery_ms(&binding).unwrap(), Some(12_000));
-        let bob = ClientEventBinding::new("instance-a", "bob").unwrap();
+        let bob = ClientEventBinding::new("address-a", "bob").unwrap();
         assert_eq!(queue.next_delivery_ms(&bob).unwrap(), None);
         assert!(queue.ready(&binding, 11_999, 10).unwrap().is_empty());
         assert_eq!(
@@ -621,7 +659,7 @@ mod tests {
     #[test]
     fn full_queue_returns_an_explicit_error_without_dropping_events() {
         let root = test_root();
-        let binding = ClientEventBinding::new("instance-a", "alice").unwrap();
+        let binding = ClientEventBinding::new("address-a", "alice").unwrap();
         fs::create_dir_all(&root).unwrap();
         let entries = (0..MAX_QUEUED_EVENTS)
             .map(|index| QueuedClientEvent {
@@ -631,7 +669,7 @@ mod tests {
                 action: "file_generation".to_string(),
                 target_id: format!("job-{index}"),
                 outcome: ClientEventOutcome::Success,
-                instance_id: "instance-a".to_string(),
+                address_key: "address-a".to_string(),
                 user_id: "alice".to_string(),
                 attempts: 0,
                 next_attempt_at_ms: 0,
@@ -657,7 +695,7 @@ mod tests {
     #[test]
     fn permanent_rejection_is_retained_for_diagnostics_and_not_retried() {
         let root = test_root();
-        let binding = ClientEventBinding::new("instance-a", "alice").unwrap();
+        let binding = ClientEventBinding::new("address-a", "alice").unwrap();
         let queue = ClientEventQueue::open(root.clone()).unwrap();
         let event = queue
             .enqueue_export(&binding, "job-1", ClientEventOutcome::Failed)
@@ -698,7 +736,7 @@ mod tests {
         assert!(queue.diagnostics().unwrap().disabled);
         let error = queue
             .enqueue_export(
-                &ClientEventBinding::new("instance-a", "alice").unwrap(),
+                &ClientEventBinding::new("address-a", "alice").unwrap(),
                 "job-1",
                 ClientEventOutcome::Success,
             )
@@ -711,7 +749,7 @@ mod tests {
     #[test]
     fn persistence_replaces_the_queue_without_backup_artifacts() {
         let root = test_root();
-        let binding = ClientEventBinding::new("instance-a", "alice").unwrap();
+        let binding = ClientEventBinding::new("address-a", "alice").unwrap();
         let queue = ClientEventQueue::open(root.clone()).unwrap();
         let first = queue
             .enqueue_export(&binding, "job-1", ClientEventOutcome::Success)

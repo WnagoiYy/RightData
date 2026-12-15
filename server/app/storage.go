@@ -161,7 +161,6 @@ type bootRecord struct {
 	LogPassword    string `json:"logPassword,omitempty"`
 	LogInitialized bool   `json:"logInitialized,omitempty"`
 	Password       string `json:"password"`
-	InstanceID     string `json:"instanceId"`
 	Initialized    bool   `json:"initialized"`
 }
 
@@ -230,6 +229,9 @@ func Open(ctx context.Context, c Config) (*App, error) {
 			unlock()
 		}
 	}()
+	if err = activatePackage(ctx, abs); err != nil {
+		return nil, fmt.Errorf("恢复数据库失败: %w", err)
+	}
 	bootPath := filepath.Join(abs, "startup.credential")
 	dbPath := filepath.Join(abs, "system.duckdb")
 	var boot bootRecord
@@ -238,7 +240,7 @@ func Open(ctx context.Context, c Config) (*App, error) {
 		if _, e := os.Stat(dbPath); !errors.Is(e, os.ErrNotExist) {
 			return nil, errors.New("系统库已存在但启动凭据缺失，停止初始化")
 		}
-		boot = bootRecord{Password: NewID(), InstanceID: NewID()}
+		boot = bootRecord{Password: NewID()}
 		if err = saveBoot(bootPath, boot); err != nil {
 			return nil, err
 		}
@@ -246,7 +248,7 @@ func Open(ctx context.Context, c Config) (*App, error) {
 		return nil, readErr
 	} else {
 		dec, e := protect(raw, true)
-		if e != nil || json.Unmarshal(dec, &boot) != nil || boot.Password == "" || boot.InstanceID == "" {
+		if e != nil || json.Unmarshal(dec, &boot) != nil || boot.Password == "" {
 			return nil, errors.New("启动凭据解密失败")
 		}
 	}
@@ -275,16 +277,16 @@ func Open(ctx context.Context, c Config) (*App, error) {
 		return nil, err
 	}
 	appCtx, cancel := context.WithCancel(context.Background())
-	a := &App{DB: db, Config: c, InstanceID: boot.InstanceID, systemPassword: boot.Password, handles: map[string]*Database{}, taskSlots: make(chan struct{}, c.MaxConcurrentTasks), ctx: appCtx, cancel: cancel, unlock: unlock}
-	if err = a.migrate(ctx, !boot.Initialized); err != nil {
+	a := &App{DB: db, Config: c, systemPassword: boot.Password, logPassword: boot.LogPassword, handles: map[string]*Database{}, taskSlots: make(chan struct{}, c.MaxConcurrentTasks), ctx: appCtx, cancel: cancel, unlock: unlock}
+	if err = a.initializeSchema(ctx, !boot.Initialized); err != nil {
 		db.Close()
 		cancel()
-		return nil, fmt.Errorf("系统库初始化或迁移失败: %w", err)
+		return nil, fmt.Errorf("系统库初始化失败: %w", err)
 	}
 	if err = a.initializeLogStore(ctx); err != nil {
 		db.Close()
 		cancel()
-		return nil, fmt.Errorf("日志库初始化或迁移失败: %w", err)
+		return nil, fmt.Errorf("日志库初始化失败: %w", err)
 	}
 	if err = db.QueryRowContext(ctx, "SELECT version()").Scan(&a.EngineVersion); err != nil {
 		db.Close()
@@ -307,10 +309,6 @@ func Open(ctx context.Context, c Config) (*App, error) {
 			cancel()
 			return nil, fmt.Errorf("示例大屏初始化失败: %w", err)
 		}
-	} else if err = a.upgradeInitialDefaults(ctx); err != nil {
-		db.Close()
-		cancel()
-		return nil, fmt.Errorf("旧实例初始配置补齐失败: %w", err)
 	}
 	boot.Initialized = true
 	boot.LogInitialized = true
@@ -342,14 +340,32 @@ func Open(ctx context.Context, c Config) (*App, error) {
 	return a, nil
 }
 
-func (a *App) migrate(ctx context.Context, firstStartup bool) error {
+const collectionUploadColumns = `(id VARCHAR PRIMARY KEY,actor_id VARCHAR NOT NULL,dataset_id VARCHAR NOT NULL,table_name VARCHAR NOT NULL,mode VARCHAR NOT NULL,state VARCHAR NOT NULL,schema_json VARCHAR NOT NULL,rows_json VARCHAR NOT NULL,row_count BIGINT NOT NULL,bytes BIGINT NOT NULL,idempotency_key VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL,UNIQUE(actor_id,idempotency_key))`
+
+const schemaVersion = "2"
+
+func checkSchema(ctx context.Context, db *sql.DB) error {
+	var v string
+	if err := db.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema_version'").Scan(&v); err != nil || v != schemaVersion {
+		return errors.New("系统库版本不匹配，请使用新数据目录或同版本恢复包")
+	}
+	return nil
+}
+
+func (a *App) initializeSchema(ctx context.Context, firstStartup bool) error {
+	if !firstStartup {
+		return checkSchema(ctx, a.DB)
+	}
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 	statements := []string{
-		collaborationSchema, collaborationAttachments,
+		"CREATE TABLE IF NOT EXISTS resource_folders(id VARCHAR PRIMARY KEY,kind VARCHAR NOT NULL,parent_id VARCHAR NOT NULL,name VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP DEFAULT now(),updated_at TIMESTAMP DEFAULT now(),UNIQUE(kind,parent_id,name))",
+		"CREATE TABLE IF NOT EXISTS resource_recent(user_id VARCHAR,kind VARCHAR,item_id VARCHAR,opened_at TIMESTAMP,PRIMARY KEY(user_id,kind,item_id))",
+		collaborationSchema, collaborationAttachments, collaborationSettingsSchema,
+		"CREATE TABLE IF NOT EXISTS development_jobs(owner_id VARCHAR,id VARCHAR,definition VARCHAR NOT NULL,updated_at TIMESTAMP NOT NULL,PRIMARY KEY(owner_id,id))",
 		"CREATE TABLE IF NOT EXISTS _rd_pending_audit " + auditColumns,
 		`CREATE TABLE IF NOT EXISTS metadata (key VARCHAR PRIMARY KEY,value VARCHAR NOT NULL)`,
 		"CREATE TABLE IF NOT EXISTS users " + usersDefinition,
@@ -357,39 +373,29 @@ func (a *App) migrate(ctx context.Context, firstStartup bool) error {
 		`CREATE TABLE IF NOT EXISTS sessions (id VARCHAR PRIMARY KEY,user_id VARCHAR NOT NULL,access_hash VARCHAR UNIQUE NOT NULL,refresh_hash VARCHAR UNIQUE NOT NULL,access_expires TIMESTAMP NOT NULL,refresh_expires TIMESTAMP NOT NULL,revoked BOOLEAN NOT NULL DEFAULT false)`,
 		`CREATE TABLE IF NOT EXISTS doc_tickets (hash VARCHAR PRIMARY KEY,session_id VARCHAR NOT NULL,expires_at TIMESTAMP NOT NULL,used BOOLEAN NOT NULL DEFAULT false)`,
 		`CREATE TABLE IF NOT EXISTS doc_sessions (hash VARCHAR PRIMARY KEY,session_id VARCHAR NOT NULL,expires_at TIMESTAMP NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS data_files (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,kind VARCHAR NOT NULL,source_id VARCHAR NOT NULL,path VARCHAR NOT NULL,password VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS data_files (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,kind VARCHAR NOT NULL,source_id VARCHAR NOT NULL,path VARCHAR NOT NULL,password VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,database_name VARCHAR DEFAULT '',remark VARCHAR DEFAULT '')`,
 		tableCatalogDefinition,
 		`CREATE TABLE IF NOT EXISTS connections (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,file_id VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS grants (user_id VARCHAR NOT NULL,dataset_id VARCHAR NOT NULL,table_name VARCHAR NOT NULL,operations VARCHAR NOT NULL,columns_json VARCHAR NOT NULL,row_filter VARCHAR NOT NULL,PRIMARY KEY(user_id,dataset_id,table_name))`,
+		`CREATE TABLE IF NOT EXISTS resource_series (prefix VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,kind VARCHAR NOT NULL,assigned BIGINT NOT NULL)`,
+		`INSERT INTO resource_series VALUES ('R','通用报表','report',0),('K','看板','dashboard',0),('T','通报','h5',0),('D','大屏','screen',0) ON CONFLICT DO NOTHING`,
+		`INSERT INTO resource_series SELECT chr(i::INTEGER),'','report',0 FROM range(65,91) AS letters(i) WHERE i NOT IN (68,75,82,84) ON CONFLICT DO NOTHING`,
+		`CREATE TABLE IF NOT EXISTS resource_numbers (resource_id VARCHAR PRIMARY KEY,code VARCHAR UNIQUE NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS configs (id VARCHAR PRIMARY KEY,kind VARCHAR NOT NULL,name VARCHAR NOT NULL,body VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,version BIGINT NOT NULL,updated_at TIMESTAMP NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS online_links (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,url VARCHAR NOT NULL,password VARCHAR NOT NULL,tags_json VARCHAR NOT NULL,rating INTEGER NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL,version BIGINT NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS online_links (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,url VARCHAR NOT NULL,password VARCHAR NOT NULL,tags_json VARCHAR NOT NULL,rating INTEGER NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL,version BIGINT NOT NULL,folder_id VARCHAR DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS screen_versions (screen_id VARCHAR NOT NULL,version VARCHAR NOT NULL,manifest VARCHAR NOT NULL,path VARCHAR NOT NULL,size BIGINT NOT NULL,sha256 VARCHAR NOT NULL,created_by VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,PRIMARY KEY(screen_id,version))`,
 		`CREATE TABLE IF NOT EXISTS screen_publications (screen_id VARCHAR PRIMARY KEY,version VARCHAR NOT NULL,revision BIGINT NOT NULL,published_by VARCHAR NOT NULL,published_at TIMESTAMP NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS files (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,path VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,size BIGINT NOT NULL,sha256 VARCHAR NOT NULL,media_type VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL)`,
+		`CREATE TABLE IF NOT EXISTS files (id VARCHAR PRIMARY KEY,name VARCHAR NOT NULL,path VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,size BIGINT NOT NULL,sha256 VARCHAR NOT NULL,media_type VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL,folder_id VARCHAR DEFAULT '')`,
 		`CREATE TABLE IF NOT EXISTS client_updates (id VARCHAR PRIMARY KEY,version VARCHAR NOT NULL,platform VARCHAR NOT NULL,arch VARCHAR NOT NULL,signature VARCHAR NOT NULL,path VARCHAR NOT NULL,size BIGINT NOT NULL,sha256 VARCHAR NOT NULL,file_name VARCHAR NOT NULL,publisher_id VARCHAR NOT NULL,active BOOLEAN NOT NULL DEFAULT true,created_at TIMESTAMP NOT NULL,disabled_at TIMESTAMP,UNIQUE(platform,arch,version))`,
 		`CREATE TABLE IF NOT EXISTS jobs (id VARCHAR PRIMARY KEY,actor_id VARCHAR NOT NULL,kind VARCHAR NOT NULL,dataset_id VARCHAR NOT NULL,state VARCHAR NOT NULL,progress VARCHAR NOT NULL,fingerprint VARCHAR NOT NULL,idempotency_key VARCHAR NOT NULL,payload VARCHAR NOT NULL,result VARCHAR,error VARCHAR,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL,expires_at TIMESTAMP NOT NULL,UNIQUE(actor_id,dataset_id,idempotency_key))`,
 		`CREATE TABLE IF NOT EXISTS _rd_operations (key VARCHAR PRIMARY KEY,actor VARCHAR NOT NULL,fingerprint VARCHAR NOT NULL,result VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL)`,
-		`CREATE TABLE IF NOT EXISTS collection_uploads (id VARCHAR PRIMARY KEY,actor_id VARCHAR NOT NULL,instance_id VARCHAR NOT NULL,dataset_id VARCHAR NOT NULL,table_name VARCHAR NOT NULL,mode VARCHAR NOT NULL,state VARCHAR NOT NULL,schema_json VARCHAR NOT NULL,rows_json VARCHAR NOT NULL,row_count BIGINT NOT NULL,bytes BIGINT NOT NULL,idempotency_key VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL,UNIQUE(actor_id,idempotency_key))`,
+		`CREATE TABLE IF NOT EXISTS collection_uploads ` + collectionUploadColumns,
 		`CREATE TABLE IF NOT EXISTS collector_jobs (id VARCHAR PRIMARY KEY,actor_id VARCHAR NOT NULL,name VARCHAR NOT NULL,source VARCHAR NOT NULL,table_name VARCHAR NOT NULL,enabled BOOLEAN NOT NULL DEFAULT true,status VARCHAR NOT NULL,flow_json VARCHAR NOT NULL,created_at TIMESTAMP NOT NULL,updated_at TIMESTAMP NOT NULL)`,
 	}
 	for _, q := range statements {
 		if _, err = tx.ExecContext(ctx, q); err != nil {
 			return errors.New("系统表结构不兼容")
 		}
-	}
-	if err = migrateUserProfiles(ctx, tx); err != nil {
-		return fmt.Errorf("用户资料迁移失败: %w", err)
-	}
-	if err = migrateClientEventOccurredAt(ctx, tx); err != nil {
-		return fmt.Errorf("系统表结构不兼容: 客户端事件时间迁移失败: %w", err)
-	}
-	var version string
-	err = tx.QueryRowContext(ctx, "SELECT value FROM metadata WHERE key='schema_version'").Scan(&version)
-	if err == nil && version != "1" {
-		return errors.New("系统库版本超出服务支持范围")
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
 	}
 	var n int
 	if err = tx.QueryRowContext(ctx, "SELECT count(*) FROM users").Scan(&n); err != nil {
@@ -418,29 +424,24 @@ func (a *App) migrate(ctx context.Context, firstStartup bool) error {
 			return err
 		}
 	}
-	if err = migrateConfigAccess(ctx, tx); err != nil {
-		return err
-	}
 	var menuOwner string
 	if err = tx.QueryRowContext(ctx, `SELECT id FROM users ORDER BY created_at,id LIMIT 1`).Scan(&menuOwner); err != nil {
 		return err
 	}
-	if err = migrateSystemMenus(ctx, tx, menuOwner); err != nil {
+	if err = initializeSystemMenus(ctx, tx, menuOwner); err != nil {
 		return err
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO data_files VALUES ('system','system.duckdb','system','',?,?, 'system',?) ON CONFLICT(id) DO NOTHING`, filepath.Join(a.Config.DataDir, "system.duckdb"), a.systemPassword, time.Now().UTC())
+	_, err = tx.ExecContext(ctx, `INSERT INTO data_files(id,name,kind,source_id,path,password,owner_id,created_at) VALUES ('system','system.duckdb','system','',?,?, 'system',?) ON CONFLICT(id) DO NOTHING`, filepath.Join(a.Config.DataDir, "system.duckdb"), a.systemPassword, time.Now().UTC())
 	if err != nil {
 		return err
 	}
-	if firstStartup {
-		_, err = tx.ExecContext(ctx, `INSERT INTO connections(id,name,file_id,owner_id,created_at)
+	_, err = tx.ExecContext(ctx, `INSERT INTO connections(id,name,file_id,owner_id,created_at)
 			VALUES ('system-connection','系统数据','system',(SELECT id FROM users WHERE username=?),?)
 			ON CONFLICT(id) DO NOTHING`, a.Config.AdminUsername, time.Now().UTC())
-		if err != nil {
-			return fmt.Errorf("登记系统数据连接失败: %w", err)
-		}
+	if err != nil {
+		return fmt.Errorf("登记系统数据连接失败: %w", err)
 	}
-	_, err = tx.ExecContext(ctx, `INSERT INTO metadata VALUES ('schema_version','1') ON CONFLICT(key) DO NOTHING`)
+	_, err = tx.ExecContext(ctx, `INSERT INTO metadata VALUES ('schema_version',?) ON CONFLICT(key) DO NOTHING`, schemaVersion)
 	if err != nil {
 		return err
 	}
@@ -450,76 +451,6 @@ func (a *App) migrate(ctx context.Context, firstStartup bool) error {
 	return tx.Commit()
 }
 
-func migrateClientEventOccurredAt(ctx context.Context, tx *sql.Tx) error {
-	type migrationSpec struct {
-		table        string
-		temporary    string
-		create       string
-		insertPrefix string
-		selectPrefix string
-		selectSuffix string
-	}
-	specs := []migrationSpec{
-		{
-			table:     "client_events",
-			temporary: "_client_events_rfc3339_migration",
-			create: `CREATE TABLE _client_events_rfc3339_migration (
-				actor_id VARCHAR NOT NULL,event_id VARCHAR NOT NULL,fingerprint VARCHAR NOT NULL,instance_id VARCHAR NOT NULL,
-				category VARCHAR NOT NULL,action VARCHAR NOT NULL,target_id VARCHAR NOT NULL,outcome VARCHAR NOT NULL,
-				occurred_at VARCHAR NOT NULL,received_at TIMESTAMP NOT NULL,applied BOOLEAN NOT NULL,audit_id VARCHAR NOT NULL,
-				PRIMARY KEY(actor_id,event_id))`,
-			insertPrefix: `INSERT INTO _client_events_rfc3339_migration(actor_id,event_id,fingerprint,instance_id,category,action,target_id,outcome,occurred_at,received_at,applied,audit_id) `,
-			selectPrefix: `SELECT actor_id,event_id,fingerprint,instance_id,category,action,target_id,outcome,`,
-			selectSuffix: `,received_at,applied,audit_id FROM client_events`,
-		},
-		{
-			table:     "client_event_latest",
-			temporary: "_client_event_latest_rfc3339_migration",
-			create: `CREATE TABLE _client_event_latest_rfc3339_migration (
-				actor_id VARCHAR NOT NULL,target_id VARCHAR NOT NULL,stage VARCHAR NOT NULL,event_id VARCHAR NOT NULL,
-				occurred_at VARCHAR NOT NULL,PRIMARY KEY(actor_id,target_id,stage))`,
-			insertPrefix: `INSERT INTO _client_event_latest_rfc3339_migration(actor_id,target_id,stage,event_id,occurred_at) `,
-			selectPrefix: `SELECT actor_id,target_id,stage,event_id,`,
-			selectSuffix: ` FROM client_event_latest`,
-		},
-	}
-	for _, spec := range specs {
-		var dataType string
-		err := tx.QueryRowContext(ctx, `SELECT data_type FROM information_schema.columns WHERE table_catalog='vault' AND table_schema='main' AND table_name=? AND column_name='occurred_at'`, spec.table).Scan(&dataType)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return fmt.Errorf("inspect %s occurred_at: %w", spec.table, err)
-		}
-		if strings.EqualFold(dataType, "VARCHAR") {
-			continue
-		}
-		timestampExpression := "occurred_at"
-		if strings.Contains(strings.ToUpper(dataType), "WITH TIME ZONE") {
-			timestampExpression = "timezone('UTC', occurred_at)"
-		} else if !strings.HasPrefix(strings.ToUpper(dataType), "TIMESTAMP") {
-			return fmt.Errorf("unsupported %s occurred_at type %s", spec.table, dataType)
-		}
-		if _, err = tx.ExecContext(ctx, spec.create); err != nil {
-			return fmt.Errorf("create %s replacement: %w", spec.table, err)
-		}
-		copyStatement := spec.insertPrefix + spec.selectPrefix + fmt.Sprintf(`strftime(%s, '%%Y-%%m-%%dT%%H:%%M:%%S.%%fZ')`, timestampExpression) + spec.selectSuffix
-		if _, err = tx.ExecContext(ctx, copyStatement); err != nil {
-			return fmt.Errorf("copy %s data: %w", spec.table, err)
-		}
-		if _, err = tx.ExecContext(ctx, `DROP TABLE `+spec.table); err != nil {
-			return fmt.Errorf("drop old %s: %w", spec.table, err)
-		}
-		if _, err = tx.ExecContext(ctx, fmt.Sprintf(`ALTER TABLE %s RENAME TO %s`, spec.temporary, spec.table)); err != nil {
-			return fmt.Errorf("rename %s replacement: %w", spec.table, err)
-		}
-	}
-	return nil
-}
-
-// Every mutation of an existing assignment, role or menu advances this value
-// in the same transaction. Exports and resolved grants use the same revision.
 func (a *App) AuthorizationRevision(ctx context.Context) (string, error) {
 	var revision string
 	if a.revision == nil {

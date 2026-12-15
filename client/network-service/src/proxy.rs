@@ -72,7 +72,9 @@ fn parse_header(header: &[u8], expected: &Url, authorization: &str) -> Result<Pr
             .iter()
             .any(|code| path.to_ascii_lowercase().contains(code))
             && (matches!(path, "/api/probe" | "/api/api.json" | "/api/docs/session")
-                || path.starts_with("/api/v1/")),
+                || path.starts_with("/api/v1/")
+                || (start[0] == "GET" && matches!(path,
+                    "/api/swagger/assets/swagger-ui.css" | "/api/swagger/assets/swagger-ui-bundle.js"))),
         "仅允许访问业务 API"
     );
     let mut auth = None;
@@ -148,7 +150,9 @@ fn tls_connector() -> Result<tokio_rustls::TlsConnector> {
     }
     use tokio_rustls::rustls::pki_types::{CertificateDer, pem::PemObject};
     let mut roots = RootCertStore::empty();
-    roots.add(CertificateDer::from_pem_slice(include_bytes!("../../platform/rightdata-ca.crt"))?)?;
+    roots.add(CertificateDer::from_pem_slice(include_bytes!(
+        "../../platform/rightdata-ca.crt"
+    ))?)?;
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     #[cfg(debug_assertions)]
     if let Some(path) = std::env::var_os("RIGHTDATA_TEST_CA_PEM") {
@@ -166,7 +170,209 @@ fn tls_connector() -> Result<tokio_rustls::TlsConnector> {
         .clone())
 }
 
-async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
+use crate::network::{Config, Tunnel};
+use http_body_util::{BodyExt, Full};
+use hyper::{
+    Request,
+    body::{Body, Bytes},
+    client::conn::http1,
+};
+use hyper_util::rt::TokioIo;
+use tokio::sync::{Mutex, watch};
+
+type Sender = http1::SendRequest<Full<Bytes>>;
+type Route = (String, Option<String>);
+
+// Keep one idle upstream connection per service. Local callers still authenticate
+// separately, and a busy connection never serializes other requests.
+type Pool = Arc<Mutex<Option<Idle>>>;
+struct Idle {
+    route: Route,
+    sender: Sender,
+    changes: watch::Receiver<()>,
+    since: tokio::time::Instant,
+}
+const IDLE: Duration = Duration::from_secs(15);
+
+async fn open(service: &Network, config: &Config, target: &Url) -> Result<(Tunnel, Route)> {
+    let (stream, mode, peer) = service.connect_backend(config).await?;
+    let route = (mode, peer);
+    if target.scheme() != "https" {
+        return Ok((stream, route));
+    }
+    let name = tokio_rustls::rustls::pki_types::ServerName::try_from(
+        target
+            .host_str()
+            .context("主机缺失")?
+            .trim_matches(['[', ']'])
+            .to_string(),
+    )?;
+    let connector = tls_connector()?;
+    let handshake = connector.connect(name.clone(), stream);
+    tokio::pin!(handshake);
+    if route.0 == "direct" && config.discovery_url.is_some() {
+        match tokio::time::timeout(Duration::from_secs(3), &mut handshake).await {
+            Ok(result) => return Ok((Box::new(result?), route)),
+            Err(_) => {
+                // No HTTP bytes have been sent. Keep a slow LAN usable, and
+                // never change routes on certificate or hostname rejection.
+                let fallback = async {
+                    let (peer, mode, id) = service.fallback_after_timeout(config).await?;
+                    let tls = connector.connect(name, peer).await?;
+                    Ok::<(Tunnel, Route), anyhow::Error>((Box::new(tls), (mode, id)))
+                };
+                return tokio::time::timeout(Duration::from_secs(7), async {
+                    tokio::select! {
+                        direct = &mut handshake => Ok((Box::new(direct?) as Tunnel, route)),
+                        peer = fallback => match peer {
+                            Ok(result) => Ok(result),
+                            Err(_) => Ok((Box::new(handshake.await?) as Tunnel, route)),
+                        }
+                    }
+                })
+                .await?;
+            }
+        }
+    }
+    let tls = tokio::time::timeout(Duration::from_secs(10), handshake).await??;
+    Ok((Box::new(tls), route))
+}
+
+async fn take_idle(pool: &Pool, service: &Network, config: &Config) -> Option<Idle> {
+    let idle = pool.lock().await.take()?;
+    if service.reusable_route(config).await.as_ref() == Some(&idle.route)
+        && idle.changes.has_changed().ok() == Some(false)
+        && idle.since.elapsed() < IDLE
+        && idle.sender.is_ready()
+    {
+        Some(idle)
+    } else {
+        None
+    }
+}
+
+async fn put_idle(pool: &Pool, mut idle: Idle) {
+    if idle.sender.ready().await.is_err() || idle.changes.has_changed().unwrap_or(true) {
+        return;
+    }
+    idle.since = tokio::time::Instant::now();
+    *pool.lock().await = Some(idle);
+}
+
+async fn send_small(
+    service: &Network,
+    pool: &Pool,
+    config: &Config,
+    target: &Url,
+    request: Request<Full<Bytes>>,
+) -> Result<(Idle, hyper::Response<hyper::body::Incoming>)> {
+    let mut request = request;
+    if let Some(mut idle) = take_idle(pool, service, config).await {
+        // A failed peer may have disappeared while idle. Only retry a read before
+        // response headers, or a request Hyper proves never left its queue.
+        let retry = (request.method() == hyper::Method::GET
+            && request.body().is_end_stream()
+            && matches!(
+                request.uri().path(),
+                "/api/probe" | "/api/v1/datasets" | "/api/v1/auth/me" | "/api/v1/menus"
+            ))
+        .then(|| request.clone());
+        let sending = idle.sender.try_send_request(request);
+        // A killed UDP peer has no FIN. Bound the wait only for short,
+        // repeatable metadata reads, never for queries, uploads or writes.
+        let result = if retry.is_some() && idle.route.1.is_some() {
+            tokio::time::timeout(Duration::from_secs(3), sending)
+                .await
+                .ok()
+        } else {
+            Some(sending.await)
+        };
+        match result {
+            Some(Ok(response)) => return Ok((idle, response)),
+            failure => {
+                if failure.is_none() && let Some(peer) = &idle.route.1 {
+                    service.note_peer_timeout(peer).await;
+                }
+                request = failure
+                    .and_then(|r| r.err()?.take_message())
+                    .or(retry)
+                    .context("后端连接已中断")?;
+            }
+        }
+    }
+    let changes = service.config_changes();
+    let (stream, route) = open(service, config, target).await?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let response = sender.send_request(request).await?;
+    Ok((
+        Idle {
+            sender,
+            route,
+            changes,
+            since: tokio::time::Instant::now(),
+        },
+        response,
+    ))
+}
+
+// Hyper validates upstream framing and decodes transfer chunks. Reframe each
+// chunk for the single local response so truncated streams stay detectable.
+async fn forward_response(
+    client: &mut TcpStream,
+    response: hyper::Response<hyper::body::Incoming>,
+) -> Result<()> {
+    let (parts, mut body) = response.into_parts();
+    let mut head = format!("HTTP/1.1 {}\r\nConnection: close\r\n", parts.status).into_bytes();
+    let chunked = parts.headers.contains_key("transfer-encoding");
+    for (name, value) in &parts.headers {
+        if matches!(
+            name.as_str(),
+            "connection" | "keep-alive" | "proxy-connection"
+        ) {
+            continue;
+        }
+        head.extend_from_slice(name.as_str().as_bytes());
+        head.extend_from_slice(b": ");
+        head.extend_from_slice(value.as_bytes());
+        head.extend_from_slice(b"\r\n");
+    }
+    head.extend_from_slice(b"\r\n");
+    client.write_all(&head).await?;
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        if let Some(data) = frame.data_ref().filter(|d| !d.is_empty()) {
+            if chunked {
+                client
+                    .write_all(format!("{:x}\r\n", data.len()).as_bytes())
+                    .await?;
+            }
+            client.write_all(data).await?;
+            if chunked {
+                client.write_all(b"\r\n").await?;
+            }
+        }
+        if let Some(trailers) = frame.trailers_ref().filter(|_| chunked) {
+            client.write_all(b"0\r\n").await?;
+            for (name, value) in trailers {
+                client.write_all(name.as_str().as_bytes()).await?;
+                client.write_all(b": ").await?;
+                client.write_all(value.as_bytes()).await?;
+                client.write_all(b"\r\n").await?;
+            }
+            client.write_all(b"\r\n").await?;
+            return Ok(());
+        }
+    }
+    if chunked {
+        client.write_all(b"0\r\n\r\n").await?;
+    }
+    Ok(())
+}
+
+async fn handle(service: Arc<Network>, mut client: TcpStream, pool: Pool) -> Result<()> {
     let mut bytes = Vec::new();
     let header_end = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -205,45 +411,52 @@ async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
             return Err(error);
         }
     };
-    let mut tunnel: crate::network::Tunnel = match async {
-        let (stream, _, _) = service.connect_backend(&config).await?;
-        if target.scheme() == "https" {
-            let name = tokio_rustls::rustls::pki_types::ServerName::try_from(
-                target
-                    .host_str()
-                    .context("主机缺失")?
-                    .trim_matches(['[', ']'])
-                    .to_string(),
-            )?;
-            let tls = tokio::time::timeout(
-                Duration::from_secs(10),
-                tls_connector()?.connect(name, stream),
-            )
-            .await??;
-            return Ok::<crate::network::Tunnel, anyhow::Error>(Box::new(tls));
+    // Keep uploads streaming with bounded memory. Buffer only small requests,
+    // before acquiring a tunnel so slow clients cannot pin peer slots.
+    if request.length <= 16 * 1024 && !request.first_bytes.starts_with(b"HEAD ") {
+        let mut body = bytes.split_off(header_end);
+        let received = body.len();
+        body.resize(request.length as usize, 0);
+        tokio::time::timeout(
+            Duration::from_secs(300),
+            client.read_exact(&mut body[received..]),
+        )
+        .await??;
+        let mut lines = std::str::from_utf8(&request.first_bytes)?.split("\r\n");
+        let mut start = lines.next().context("缺少请求行")?.split_whitespace();
+        let mut builder = Request::builder()
+            .method(start.next().context("缺少方法")?)
+            .uri(start.next().context("缺少路径")?);
+        for line in lines.take_while(|line| !line.is_empty()) {
+            let (key, val) = line.split_once(':').context("缺少请求头")?;
+            if !key.eq_ignore_ascii_case("connection") {
+                builder = builder.header(key, val.trim().as_bytes());
+            }
         }
-        Ok(stream)
+        let upstream = builder.body(Full::new(Bytes::from(body)))?;
+        let (idle, response) = match send_small(&service, &pool, &config, &target, upstream).await {
+            Ok(value) => value,
+            Err(error) => return unavailable(&mut client, error, false).await,
+        };
+        forward_response(&mut client, response).await?;
+        put_idle(&pool, idle).await;
+        return Ok(());
     }
-    .await
-    {
-        Ok(value) => value,
-        Err(error) => {
-            let body = serde_json::json!({"code":"backend_unavailable", "message":"暂时无法连接服务，请稍后重试", "data":null}).to_string();
-            let response = format!(
-                "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = client.write_all(response.as_bytes()).await;
-            return Err(error);
-        }
+    let mut tunnel = match open(&service, &config, &target).await {
+        Ok((stream, _)) => stream,
+        Err(error) => return unavailable(&mut client, error, request.first_bytes.starts_with(b"HEAD ")).await,
     };
     tunnel.write_all(&request.first_bytes).await?;
     tunnel.write_all(&bytes[header_end..]).await?;
     let pending = request.length - (bytes.len() - header_end) as u64;
     let mut body = (&mut client).take(pending);
+    let upload_seconds = if request.first_bytes.starts_with(b"POST /api/v1/data-files/package/restore ") {
+        3600
+    } else {
+        300
+    };
     let sent = tokio::time::timeout(
-        Duration::from_secs(300),
+        Duration::from_secs(upload_seconds),
         tokio::io::copy(&mut body, &mut tunnel),
     )
     .await??;
@@ -255,16 +468,44 @@ async fn handle(service: Arc<Network>, mut client: TcpStream) -> Result<()> {
     Ok(())
 }
 
+async fn unavailable(client: &mut TcpStream, error: anyhow::Error, head: bool) -> Result<()> {
+    let body = serde_json::json!({"code":"backend_unavailable", "message":"暂时无法连接服务，请稍后重试", "data":null}).to_string();
+    let response = format!(
+        "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{}",
+        body.len(),
+        if head { "" } else { &body }
+    );
+    let _ = client.write_all(response.as_bytes()).await;
+    Err(error)
+}
+
 pub async fn serve(service: Arc<Network>, listener: TcpListener) -> Result<()> {
+    let pool = Pool::default();
+    let mut changes = service.config_changes();
+    let mut cleanup = tokio::time::interval(IDLE);
     loop {
-        let (client, _) = listener.accept().await?;
+        let pool = pool.clone();
+        let (client, _) = tokio::select! {
+            accepted = listener.accept() => accepted?,
+            _ = changes.changed() => {
+                pool.lock().await.take();
+                continue;
+            }
+            _ = cleanup.tick() => {
+                let mut slot = pool.lock().await;
+                if slot.as_ref().is_some_and(|entry| entry.since.elapsed() >= IDLE) {
+                    slot.take();
+                }
+                continue;
+            }
+        };
         let Ok(permit) = service.local_slots.clone().try_acquire_owned() else {
             continue;
         };
         let service = service.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle(service, client).await;
+            let _ = handle(service, client, pool).await;
         });
     }
 }
@@ -272,6 +513,44 @@ pub async fn serve(service: Arc<Network>, listener: TcpListener) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn downstream_chunks_are_complete_only_after_a_valid_response() {
+        for complete in [true, false] {
+            let (upstream, mut backend) = tokio::io::duplex(2048);
+            let (mut sender, connection) = http1::handshake(TokioIo::new(upstream)).await.unwrap();
+            tokio::spawn(async move {
+                let _ = connection.await;
+            });
+            tokio::spawn(async move {
+                let mut request = [0; 512];
+                backend.read(&mut request).await.unwrap();
+                backend
+                    .write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n")
+                    .await
+                    .unwrap();
+                if complete {
+                    backend.write_all(b"0\r\n\r\n").await.unwrap();
+                }
+            });
+            let response = sender
+                .send_request(Request::new(Full::new(Bytes::new())))
+                .await
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut reader = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut writer, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                forward_response(&mut writer, response).await.is_ok(),
+                complete
+            );
+            drop(writer);
+            let mut wire = String::new();
+            reader.read_to_string(&mut wire).await.unwrap();
+            assert_eq!(wire.ends_with("3\r\nabc\r\n0\r\n\r\n"), complete);
+        }
+    }
     #[test]
     fn proxy_is_authenticated_and_fixed_target() {
         let target = Url::parse("http://127.0.0.1:8003").unwrap();
@@ -304,7 +583,14 @@ mod tests {
     fn reject_non_api_tunnels_and_ambiguous_framing() {
         let target = Url::parse("http://127.0.0.1:8003").unwrap();
         let req = "GET http://127.0.0.1:8003/api/probe HTTP/1.1\r\nHost: 127.0.0.1:8003\r\nProxy-Authorization: Basic secret\r\n\r\n";
+        for asset in ["swagger-ui.css", "swagger-ui-bundle.js"] {
+            let get = req.replace("/api/probe", &format!("/api/swagger/assets/{asset}"));
+            assert!(parse_header(get.as_bytes(), &target, "Basic secret").is_ok());
+            assert!(parse_header(get.replace("GET ", "POST ").as_bytes(), &target, "Basic secret").is_err());
+        }
         for path in [
+            "/api/swagger/assets/other.js",
+            "/api/swagger/assets/swagger-ui.css/extra",
             "/",
             "/api/other",
             "/api/v1/../probe",

@@ -177,7 +177,7 @@ func (c *JobsController) DownloadJob(ctx context.Context, req *DownloadJobReq) (
 		return nil, Error(500, "invalid_job_payload", "导出任务参数损坏")
 	}
 	if payload.ReportExport != nil {
-		if _, err = c.App.reportExportSpec(ctx, *payload.ReportExport); err != nil {
+		if _, err = c.App.reportExportSpec(ctx, payload.ReportExport, false); err != nil {
 			return nil, err
 		}
 	} else if _, err = RequirePage(ctx, "data.export", "data", "databases"); err != nil {

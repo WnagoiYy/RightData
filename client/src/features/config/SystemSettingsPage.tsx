@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { CloseOutlined, CodeOutlined, DeleteOutlined, PlusOutlined, RobotOutlined, SlidersOutlined } from '@ant-design/icons';
-import { App, Button, Form, Input, Modal, Popconfirm, Select } from 'antd';
+import { App, Button, Form, Input, Popconfirm, Select } from 'antd';
 import { errorMessage, native } from '../../lib/api';
 import { collector } from '../../lib/collector';
 import './system-settings.css';
@@ -8,6 +8,7 @@ import './system-settings.css';
 type AiItem = { provider: string; baseUrl: string; model: string; protocol: 'chat-completions' | 'responses' };
 type AiForm = AiItem & { apiKey?: string };
 type EnvironmentDraft = { name: string; value?: string };
+const savedMask = '••••••••';
 const DACP_SESSION = 'DACP_JSESSIONID';
 const defaultAi: AiItem = { provider: 'openai-compatible', baseUrl: '', model: '', protocol: 'chat-completions' };
 
@@ -33,7 +34,7 @@ function SecretSetting({ name, configured, onSave, onRemove, disabled }: {
   };
   return <div className="rd-settings-variable">
     <label><span>{name}</span><Input.Password aria-label={name} autoComplete="off" disabled={disabled || saving}
-      placeholder={configured ? '已配置，输入新值可替换' : undefined} value={value ?? ''}
+      placeholder={configured ? savedMask : undefined} aria-description={configured ? '已配置' : '未配置'} value={value ?? ''}
       onChange={event => setValue(event.target.value)} onBlur={() => void save()} onPressEnter={saveOnEnter} /></label>
     {onRemove && <Popconfirm title={`删除变量 ${name}？`} description="后续运行的流程将无法读取该变量。"
       okText="删除" cancelText="取消" onConfirm={async () => { await onRemove(); }}>
@@ -42,9 +43,10 @@ function SecretSetting({ name, configured, onSave, onRemove, disabled }: {
   </div>;
 }
 
-export default function SystemSettingsDialog({ title, onClose }: { title: string; onClose: () => void }) {
+export default function SystemSettingsPage() {
   const { notification } = App.useApp();
   const [form] = Form.useForm<AiForm>();
+  const [hasKey,setHasKey] = useState(false);
   const [aiReady, setAiReady] = useState(false);
   const [savedCookie, setSavedCookie] = useState<boolean>();
   const [pythonPath, setPythonPath] = useState<string>();
@@ -64,8 +66,10 @@ export default function SystemSettingsDialog({ title, onClose }: { title: string
     };
     void load('读取 DACP 凭证状态失败', native<{ saved: boolean }>('dacp_status'), value => setSavedCookie(value.saved));
     void load('读取环境变量失败', native<string[]>('app_environment_list'), setNames);
-    void load('读取 AI 接口配置失败', native<{ items: Partial<AiItem>[] }>('ai_settings_get'), value => {
-      savedAi.current = { ...defaultAi, ...value.items[0] };
+    void load('读取 AI 接口配置失败', native<{ items: (Partial<AiItem> & {apiKeyConfigured?:boolean})[] }>('ai_settings_get'), value => {
+      const {apiKeyConfigured, ...item} = value.items[0] ?? {};
+      setHasKey(Boolean(apiKeyConfigured));
+      savedAi.current = { ...defaultAi, ...item };
       form.setFieldsValue(savedAi.current);
       setAiReady(true);
     });
@@ -98,6 +102,7 @@ export default function SystemSettingsDialog({ title, onClose }: { title: string
       if (!apiKey && previous.provider === values.provider && previous.baseUrl === values.baseUrl && previous.model === values.model && previous.protocol === values.protocol) return;
       await native('ai_settings_save', { input: { ...values, apiKey } });
       savedAi.current = values;
+      if (apiKey) setHasKey(true);
       if (apiKey && form.getFieldValue('apiKey') === apiKey) form.setFieldValue('apiKey', '');
     });
   };
@@ -126,13 +131,7 @@ export default function SystemSettingsDialog({ title, onClose }: { title: string
     setAdding(false);
   };
 
-  const close = () => {
-    // Escape can close the dialog before a focused field receives blur.
-    if (document.activeElement instanceof HTMLInputElement) document.activeElement.blur();
-    onClose();
-  };
-
-  return <Modal open centered title={title} width={720} footer={null} onCancel={close} className="rd-system-settings">
+  return <div className="rd-system-settings">
     <section aria-label="Python 环境">
       <h3><CodeOutlined />Python 环境</h3>
       <div className="rd-settings-fields">
@@ -158,7 +157,7 @@ export default function SystemSettingsDialog({ title, onClose }: { title: string
         <Form.Item className="rd-settings-address" name="baseUrl" label="API 地址"><Input placeholder="https://api.example.com/v1"
           onBlur={saveAi} onPressEnter={saveOnEnter} /></Form.Item>
         <Form.Item name="model" label="模型"><Input placeholder="例如 deepseek-chat" onBlur={saveAi} onPressEnter={saveOnEnter} /></Form.Item>
-        <Form.Item name="apiKey" label="API Key"><Input.Password placeholder="留空保持现有 Key" autoComplete="off"
+        <Form.Item name="apiKey" label="API Key"><Input.Password placeholder={hasKey ? savedMask : '请输入 API Key'} aria-description={hasKey ? '已配置' : '未配置'} autoComplete="off"
           onBlur={saveAi} onPressEnter={saveOnEnter} /></Form.Item>
       </Form>
     </section>
@@ -183,5 +182,5 @@ export default function SystemSettingsDialog({ title, onClose }: { title: string
       {names?.map(name => <SecretSetting key={name} name={name} configured
         onSave={value => saveVariable(name, value)} onRemove={() => saveVariable(name, null)} />)}
     </section>
-  </Modal>;
+  </div>;
 }

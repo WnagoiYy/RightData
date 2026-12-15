@@ -154,6 +154,8 @@ func (c *CollectorController) DeleteJob(ctx context.Context, r *CollectorJobDele
 }
 
 type CollectorStartReq struct {
+	PeriodField    string `json:"periodField"`
+	Period         string `json:"period"`
 	g.Meta         `path:"/api/v1/collections/uploads" method:"post" tags:"数据采集" summary:"创建采集上传批次"`
 	IdempotencyKey string  `p:"Idempotency-Key" in:"header" json:"-"`
 	DatasetID      string  `json:"datasetId"`
@@ -235,8 +237,8 @@ func (c *CollectorController) Start(ctx context.Context, req *CollectorStartReq)
 	if req.IdempotencyKey == "" || len(req.IdempotencyKey) > 200 {
 		return nil, Error(400, "idempotency_required", "需要有效的 Idempotency-Key")
 	}
-	if req.Mode != "append" && req.Mode != "replace" && req.Mode != "upsert" {
-		return nil, Error(400, "invalid_write_mode", "写入模式必须为 append、replace 或 upsert")
+	if req.Mode != "append" && req.Mode != "replace" && req.Mode != "upsert" && req.Mode != "partition" {
+		return nil, Error(400, "invalid_write_mode", "不支持该采集写入模式")
 	}
 	if req.DatasetID == "" || req.Table == "" || len(req.Schema) > 1000 {
 		return nil, Error(400, "invalid_collection_target", "采集目标或字段无效")
@@ -244,17 +246,34 @@ func (c *CollectorController) Start(ctx context.Context, req *CollectorStartReq)
 	if err = validatePublicIdentifier(req.Table, "表名"); err != nil {
 		return nil, err
 	}
+	if req.Mode == "partition" {
+		if _, err = RequirePage(ctx, "data.write", "development"); err != nil {
+			return nil, err
+		}
+		if err = validatePublicIdentifier(req.PeriodField, "账期字段"); err != nil {
+			return nil, err
+		}
+		if !validCollectionPeriod(req.Period) {
+			return nil, Error(400, "invalid_period", "请选择有效的业务日期")
+		}
+	}
 	defer c.lockUpload(u.ID + ":" + req.IdempotencyKey)()
 	tables, err := c.App.ListTables(ctx, req.DatasetID)
 	if err != nil {
 		return nil, err
 	}
 	var existing CollectorUpload
-	var ignored string
-	err = c.App.DB.QueryRowContext(ctx, `SELECT id,state,dataset_id,table_name,mode,row_count,rows_json FROM collection_uploads WHERE actor_id=? AND idempotency_key=?`, u.ID, req.IdempotencyKey).Scan(&existing.ID, &existing.State, &existing.DatasetID, &existing.Table, &existing.Mode, &existing.RowCount, &ignored)
+	var savedSchema string
+	err = c.App.DB.QueryRowContext(ctx, `SELECT id,state,dataset_id,table_name,mode,row_count,schema_json FROM collection_uploads WHERE actor_id=? AND idempotency_key=?`, u.ID, req.IdempotencyKey).Scan(&existing.ID, &existing.State, &existing.DatasetID, &existing.Table, &existing.Mode, &existing.RowCount, &savedSchema)
 	if err == nil {
 		if existing.DatasetID != req.DatasetID || existing.Table != req.Table || existing.Mode != req.Mode {
 			return nil, Error(409, "idempotency_conflict", "该批次已用于不同目标或写入模式")
+		}
+		if req.Mode == "partition" {
+			var prev collectionPeriod
+			if json.Unmarshal([]byte(savedSchema), &prev) != nil || prev != (collectionPeriod{req.PeriodField, req.Period}) {
+				return nil, Error(409, "idempotency_conflict", "该批次已用于不同账期")
+			}
 		}
 		return &existing, nil
 	}
@@ -274,9 +293,10 @@ func (c *CollectorController) Start(ctx context.Context, req *CollectorStartReq)
 	id := NewID()
 	now := time.Now().UTC()
 	schema, _ := json.Marshal(req.Schema)
-	var instanceID string
-	_ = c.App.DB.QueryRowContext(ctx, `SELECT value FROM metadata WHERE key='instance_id'`).Scan(&instanceID)
-	_, err = c.App.DB.ExecContext(ctx, `INSERT INTO collection_uploads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, u.ID, instanceID, req.DatasetID, req.Table, req.Mode, "open", string(schema), "[]", 0, 0, req.IdempotencyKey, now, now)
+	if req.Mode == "partition" {
+		schema, _ = json.Marshal(collectionPeriod{req.PeriodField, req.Period})
+	}
+	_, err = c.App.DB.ExecContext(ctx, `INSERT INTO collection_uploads VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, u.ID, req.DatasetID, req.Table, req.Mode, "open", string(schema), "[]", 0, 0, req.IdempotencyKey, now, now)
 	if err != nil {
 		return nil, err
 	}
@@ -432,12 +452,32 @@ func (c *CollectorController) Commit(ctx context.Context, req *CollectorCommitRe
 	if err != nil {
 		return nil, err
 	}
+	var period collectionPeriod
+	if out.Mode == "partition" {
+		if _, err = RequirePage(ctx, "data.write", "development"); err != nil {
+			return nil, err
+		}
+		var spec string
+		if err = c.App.DB.QueryRowContext(ctx, "SELECT schema_json FROM collection_uploads WHERE id=?", req.ID).Scan(&spec); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(spec), &period); err != nil {
+			return nil, err
+		}
+		if err = period.validate(rows); err != nil {
+			return nil, err
+		}
+	}
 	fingerprint, err := requestFingerprint([]any{out.DatasetID, out.Table, out.Mode, raw})
 	if err != nil {
 		return nil, err
 	}
 	_, err = runIdempotent(ctx, db, CurrentUser(ctx).ID, "collection:"+req.ID, fingerprint, func(tx *sql.Tx) (int, error) {
-		if out.Mode == "replace" {
+		if out.Mode == "partition" {
+			if _, err := tx.ExecContext(ctx, "DELETE FROM "+qualifiedTable(out.Table)+" WHERE "+quoteIdentifier(period.Field)+"=?", period.Value); err != nil {
+				return 0, Error(400, "invalid_period", "请核对目标账期字段及格式")
+			}
+		} else if out.Mode == "replace" {
 			if _, err = tx.ExecContext(ctx, "DELETE FROM "+qualifiedTable(out.Table)); err != nil {
 				return 0, Error(400, "collection_target_invalid", "采集目标不可写")
 			}
@@ -490,7 +530,9 @@ func (c *CollectorController) LogRun(ctx context.Context, req *CollectorRunLogRe
 		return nil, Error(400, "invalid_collector_run_log", "采集运行日志字段无效")
 	}
 	outcome := "success"
-	if req.State != "succeeded" {
+	if req.State == "waiting" {
+		outcome = "waiting"
+	} else if req.State != "succeeded" {
 		outcome = "failed"
 	}
 	target := req.JobID + ":" + req.RunID

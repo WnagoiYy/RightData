@@ -2399,12 +2399,15 @@ dependencies = [
 
 [[package]]
 name = "rightdata-network-service"
-version = "0.1.13"
+version = "0.1.14"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
  "chrono",
  "hex",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "iroh",
  "libc",
  "minisign-verify",

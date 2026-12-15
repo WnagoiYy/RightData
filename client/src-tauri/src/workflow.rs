@@ -22,6 +22,8 @@ pub(crate) mod dates;
 use dates::DateVariables;
 #[path = "workflow_sources.rs"]
 mod sources;
+#[path="development.rs"]
+pub(crate) mod development;
 pub(crate) use agent_test::AgentWorkflowTest;
 
 static EXECUTION_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
@@ -860,7 +862,7 @@ async fn write_dataset(
         string(&config, "mode")
     };
     let start = json!({"datasetId":config["datasetId"],"table":config["table"],"mode":mode,
-        "schema":schema,"taskId":identity,"runId":batch_key});
+        "schema":schema,"periodField":config["periodField"],"period":config["period"],"taskId":identity,"runId":batch_key});
     let batch = collector::api_request_collector(
         state,
         "POST",

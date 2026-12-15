@@ -5,10 +5,11 @@ import type { ColumnsType } from 'antd/es/table'
 import { WorkspaceTable } from '../../components/WorkspaceTable'
 import { saveLocalFile } from '../../lib/api'
 import { settleOperation, stableOperation } from '../data/data-utils'
+import { formatReportValue } from './report-format'
 import { formatError } from './core'
 import { reportExportAvailability, reportExportColumns, reportExportFileName, reportXlsxBytes } from './report-export'
 import { compareCellValues, parameterDefaults, ResourceParameterBar, type RendererProps } from './resource-ui'
-import type { QueryResult, ReportBody, ReportColumn, ReportDrilldown } from './types'
+import type { QueryResult, ReportBody, ReportColumn, ReportDrilldown, ReportField } from './types'
 
 type ExtendedQueryResult = QueryResult & { truncated?: boolean }
 type MutationAction = 'insert' | 'update'
@@ -125,18 +126,16 @@ function formattedCell(value: unknown, column: ReportColumn): string {
   return `${text}${column.unit ?? ''}`
 }
 
-function summaryValue(rows: Array<Record<string, unknown>>, column: ReportColumn): string {
-  if (!column.summary) return ''
-  if (column.summary === 'count') return String(rows.filter((row) => row[column.key] !== null && row[column.key] !== undefined).length)
-  const values = rows.map((row) => row[column.key]).filter((value) => value !== null && value !== undefined && !(typeof value === 'string' && value.trim() === '')).map(decimalValue).filter((value): value is DecimalValue => !!value)
-  if (!values.length) return '--'
+function aggregate(rows: readonly Record<string, unknown>[], key: string, operation: ReportColumn['summary']) {
+  const values = rows.map(row => decimalValue(row[key])).filter((value): value is DecimalValue => !!value)
+  if (!values.length) return undefined
   const scale = Math.max(...values.map((value) => value.scale))
   const aligned = values.map((value) => value.coefficient * pow10(scale - value.scale))
   let coefficient: bigint
   let resultScale = scale
-  if (column.summary === 'sum' || column.summary === 'avg') coefficient = aligned.reduce((total, value) => total + value, 0n)
-  else coefficient = aligned.reduce((selected, value) => column.summary === 'min' ? (value < selected ? value : selected) : (value > selected ? value : selected))
-  if (column.summary === 'avg') {
+  if (operation === 'sum' || operation === 'avg') coefficient = aligned.reduce((total, value) => total + value, 0n)
+  else coefficient = aligned.reduce((selected, value) => operation === 'min' ? (value < selected ? value : selected) : (value > selected ? value : selected))
+  if (operation === 'avg') {
     const extraScale = 12
     const divisor = BigInt(aligned.length)
     const numerator = coefficient * pow10(extraScale)
@@ -146,8 +145,27 @@ function summaryValue(rows: Array<Record<string, unknown>>, column: ReportColumn
     coefficient = quotient
     resultScale += extraScale
   }
+  return { coefficient, scale: resultScale }
+}
+
+export function pageSum(rows: readonly Record<string, unknown>[], field: ReportField) {
+  const total = aggregate(rows, field.fieldName, 'sum')
+  if (!total) return '-'
+  const percent = field.showType === '百分比'
+  if (percent || field.showType === '小数') {
+    const precision = ['0', '1', '2'].includes(field.unitFormat ?? '') ? Number(field.unitFormat) : 2
+    return decimalText(total, precision, percent).replace(/,/g, '') + (percent ? '%' : '')
+  }
+  return formatReportValue(decimalText(total, total.scale).replace(/,/g, ''), field)
+}
+
+function summaryValue(rows: readonly Record<string, unknown>[], column: ReportColumn): string {
+  if (!column.summary) return ''
+  if (column.summary === 'count') return String(rows.filter(row => row[column.key] != null).length)
+  const total = aggregate(rows, column.key, column.summary)
+  if (!total) return '--'
   const decimals = Math.max(0, Math.min(12, column.decimals ?? (column.format === 'percent' ? 2 : 0)))
-  return `${decimalText({ coefficient, scale: resultScale }, decimals, column.format === 'percent')}${column.format === 'percent' ? '%' : (column.unit ?? '')}`
+  return `${decimalText(total, decimals, column.format === 'percent')}${column.format === 'percent' ? '%' : (column.unit ?? '')}`
 }
 
 function summaryLabel(summary: NonNullable<ReportColumn['summary']>): string {
@@ -313,7 +331,7 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
         size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result.rows}
         pagination={{ pageSize: Math.max(1, body.pageSize ?? 20), hideOnSinglePage: true, showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }} scroll={{ x: 'max-content' }}
         summary={(currentRows) => <>
-          {hasSummaries ? <Table.Summary.Row>{visibleColumns.map((column, index) => <Table.Summary.Cell key={column.key} index={index}>{column.summary ? `${fullResult ? '全量' : '已加载'}${summaryLabel(column.summary)}：${summaryValue(result.rows, column)}` : ''}</Table.Summary.Cell>)}{columns.length > visibleColumns.length ? <Table.Summary.Cell index={visibleColumns.length} /> : null}</Table.Summary.Row> : null}
+          {hasSummaries ? <Table.Summary.Row>{visibleColumns.map((column, index) => <Table.Summary.Cell key={column.key} index={index}>{column.summary ? `当前页${summaryLabel(column.summary)}：${summaryValue(currentRows, column)}` : ''}</Table.Summary.Cell>)}{columns.length > visibleColumns.length ? <Table.Summary.Cell index={visibleColumns.length} /> : null}</Table.Summary.Row> : null}
           <Table.Summary.Row><Table.Summary.Cell index={0} colSpan={columns.length}>当前页 {currentRows.length} 条 · 已加载 {result.rows.length} 条 · 查询总数 {result.total} 条{fullResult ? ' · 全量结果' : ''}</Table.Summary.Cell></Table.Summary.Row>
         </>}
       />}

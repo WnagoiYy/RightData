@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Button, Descriptions, Form, Input, Modal, Space, Switch, Tag } from 'antd';
-import { ApiError, native, type ConnectionSettings, type TransportState } from '../lib/api';
+import { native, type ConnectionSettings, type TransportState } from '../lib/api';
 import { Failure } from './Feedback';
 import { decodeConnectionAddress, encodeConnectionAddress, validateConnectionAddress } from '../lib/connection-address';
 
@@ -27,11 +27,24 @@ export function ConnectionDialog({ open, state, onClose, onChange, beforeChange 
     if (!open) { formInitialized.current = false; return; }
     if (!formInitialized.current && state) { form.setFieldsValue(encodedSettings(state.settings)); setError(undefined); formInitialized.current = true; }
   }, [open, state, form]);
-  const save = async (rebindInstance = false) => {
+  const save = async () => {
     let values: ConnectionSettings;
     try { values = await form.validateFields(); } catch { return; }
     setBusy(true); setError(undefined);
-    try { await beforeChange?.(); const result = await native<TransportState>('transport_configure', { request: { ...values, allowPublicRelay: false, serverUrl: decodeConnectionAddress(values.serverUrl), discoveryUrl: decodeConnectionAddress(values.discoveryUrl || '') || undefined, rebindInstance } }); onChange(result); onClose(); }
+    try {
+      const serverUrl = decodeConnectionAddress(values.serverUrl);
+      if (state?.session.authenticated && new URL(serverUrl).origin !== new URL(state.settings.serverUrl).origin) {
+        const confirmed = await new Promise<boolean>(resolve => Modal.confirm({
+          title: '切换服务端后需要重新登录，继续吗？', centered: true,
+          okText: '切换', cancelText: '取消', onOk: () => resolve(true), onCancel: () => resolve(false),
+        }));
+        if (!confirmed) return;
+      }
+      await beforeChange?.();
+      const result = await native<TransportState>('transport_configure', { request: { ...values, allowPublicRelay: false, serverUrl, discoveryUrl: decodeConnectionAddress(values.discoveryUrl || '') || undefined } });
+      onChange(result);
+      onClose();
+    }
     catch (cause) { setError(cause); }
     finally { setBusy(false); }
   };
@@ -42,7 +55,6 @@ export function ConnectionDialog({ open, state, onClose, onChange, beforeChange 
     </Form>
     {state?.connection && <Descriptions size="small" column={1} items={[
       { key: 'status', label: '当前连接', children: <Tag color={state.connection.ready ? 'green' : 'default'}>{state.connection.mode === 'direct' && state.connection.ready ? '内网直连' : state.connection.mode === 'peer' ? '内网节点中转' : '未连接'}</Tag> },
-      ...(state.connection.instanceId ? [{ key: 'instance', label: '服务实例', children: <span className="mono">{state.connection.instanceId}</span> }] : []),
     ]} />}
     <Failure error={!error ? state?.connection.lastError : undefined} />
     {service && <Descriptions size="small" column={1} items={[
@@ -51,6 +63,5 @@ export function ConnectionDialog({ open, state, onClose, onChange, beforeChange 
     ]} />}
     {!!serviceError && <Failure error={serviceError} />}
     <Failure error={error} />
-    {error instanceof ApiError && error.code === 'instance_mismatch' && <Button danger loading={busy} onClick={() => Modal.confirm({ title: '切换服务实例', content: '将清除当前登录和预览内容，连接此地址上的新服务。', okText: '切换并重新登录', cancelText: '取消', onOk: () => save(true) })}>绑定新的服务实例</Button>}
   </Modal>;
 }
