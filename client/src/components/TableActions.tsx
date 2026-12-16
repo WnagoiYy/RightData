@@ -14,6 +14,7 @@ import {
   CloseCircleOutlined,
   SendOutlined,
   UserSwitchOutlined,
+  UserAddOutlined,
   StopOutlined,
   DownloadOutlined,
   FileSearchOutlined,
@@ -38,6 +39,7 @@ const icons: Record<string, ReactNode> = {
   执行: <PlayCircleOutlined />,
   补数: <CalendarOutlined />,
   申请: <FormOutlined />,
+  单独授权: <UserAddOutlined />,
   查看表结构: <FileSearchOutlined />,
   转交创建人: <UserSwitchOutlined />,
   审核通过: <CheckCircleOutlined />,
@@ -48,6 +50,9 @@ const icons: Record<string, ReactNode> = {
   确认修复: <CheckCircleOutlined />,
   发布后回复: <SendOutlined />,
 };
+
+// A dialog moves focus during React commit. Defer the tooltip update to the next task.
+const focusTiming = { focusDelay: 0.01, blurDelay: 0.01 };
 
 // Preserve event handlers, confirmation wrappers and the original accessible label.
 function compact(node: ReactNode, described = false): ReactNode {
@@ -76,7 +81,7 @@ function compact(node: ReactNode, described = false): ReactNode {
     return described ? (
       button
     ) : (
-      <Tooltip key={node.key ?? undefined} title={label} trigger={['hover', 'focus']}>
+      <Tooltip key={node.key ?? undefined} title={label} trigger={['hover', 'focus']} {...focusTiming}>
         {button}
       </Tooltip>
     );

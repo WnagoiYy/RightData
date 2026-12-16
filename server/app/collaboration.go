@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -67,6 +68,7 @@ type RequestableMenu struct {
 	Disabled  bool      `json:"disabled"`
 }
 type CollaborationListRes struct {
+	Accounts map[string]string    `json:"accounts,omitempty"`
 	Policy   *CollaborationPolicy `json:"policy,omitempty"`
 	Items    []CollaborationItem  `json:"items"`
 	Eligible []string             `json:"eligible,omitempty"`
@@ -91,7 +93,7 @@ func canSeeItem(u *User, kind string, item CollaborationItem) bool {
 func requestableMenus(u *User, records map[string]menuRecord) []RequestableMenu {
 	var list []RequestableMenu
 	for id, m := range records {
-		if m.Page == "" && m.ResourceID == "" || !menuNavigationVisible(id, records) || m.Page == "agent" {
+		if m.Page == "resource-series" || m.Page == "collaboration-settings" || m.Page == "" && m.ResourceID == "" || !menuNavigationVisible(id, records) || m.Page == "agent" {
 			continue
 		}
 		entry := RequestableMenu{ConfigID: id, ID: id, Name: m.Name, Disabled: !enabledMenuPath(id, records)}
@@ -169,6 +171,9 @@ func (c *CollaborationController) List(ctx context.Context, r *CollaborationList
 	}
 	if r.ID == "" {
 		out.People = map[string]string{}
+		if r.Kind == "menu-requests" && out.Admin {
+			out.Accounts = map[string]string{}
+		}
 		rows, err := c.App.listUsers.QueryContext(ctx)
 		if err != nil {
 			return nil, err
@@ -188,6 +193,9 @@ func (c *CollaborationController) List(ctx context.Context, r *CollaborationList
 			out.People[candidate.ID] = name
 			if !candidate.Disabled {
 				users = append(users, candidate)
+				if out.Accounts != nil && candidate.ID != u.ID {
+					out.Accounts[candidate.ID] = candidate.Username
+				}
 			}
 		}
 		if err = rows.Err(); err != nil {
@@ -508,24 +516,7 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 			item.ResultFile = r.File
 		}
 	}
-	item.Version++
-	item.UpdatedAt = now
-	raw, err := json.Marshal(item)
-	if err != nil {
-		return nil, err
-	}
-	if create {
-		_, err = tx.ExecContext(ctx, "INSERT INTO collaboration(id,kind,owner_id,menu_id,status,body,version,updated_at,folder_id) VALUES (?,?,?,?,?,?,?,?,?)", item.ID, r.Kind, item.Owner, item.Menu, item.Status, string(raw), item.Version, now, r.FolderID)
-	} else {
-		var result sql.Result
-		result, err = tx.ExecContext(ctx, "UPDATE collaboration SET owner_id=?,status=?,body=?,version=?,updated_at=? WHERE id=? AND version=?", item.Owner, item.Status, string(raw), item.Version, now, item.ID, r.Version)
-		if err == nil {
-			if n, e := result.RowsAffected(); e != nil || n != 1 {
-				return nil, conflict
-			}
-		}
-	}
-	if err != nil {
+	if err = writeCollaborationItem(ctx, tx, &item, r.Kind, r.FolderID, now); err != nil {
 		return nil, err
 	}
 	if err = tx.Commit(); err != nil {
@@ -560,4 +551,160 @@ func (c *CollaborationController) File(ctx context.Context, r *CollaborationFile
 		return nil, err
 	}
 	return &CollaborationFileRes{Data: base64.StdEncoding.EncodeToString(data)}, nil
+}
+
+func writeCollaborationItem(ctx context.Context, tx *sql.Tx, item *CollaborationItem, kind, folder string, now time.Time) error {
+	previous := item.Version
+	item.Version++
+	item.UpdatedAt = now
+	raw, err := json.Marshal(item)
+	if err != nil {
+		return err
+	}
+	if previous == 0 {
+		_, err = tx.ExecContext(ctx, "INSERT INTO collaboration(id,kind,owner_id,menu_id,status,body,version,updated_at,folder_id) VALUES (?,?,?,?,?,?,?,?,?)", item.ID, kind, item.Owner, item.Menu, item.Status, string(raw), item.Version, now, folder)
+		return err
+	}
+	result, err := tx.ExecContext(ctx, "UPDATE collaboration SET owner_id=?,status=?,body=?,version=?,updated_at=? WHERE id=? AND version=?", item.Owner, item.Status, string(raw), item.Version, now, item.ID, previous)
+	if err != nil {
+		return err
+	}
+	if n, e := result.RowsAffected(); e != nil || n != 1 {
+		return Error(409, "conflict", "记录已更新，请刷新后重试")
+	}
+	return nil
+}
+
+type MenuGrantsReq struct {
+	g.Meta   `path:"/api/v1/collaboration/menu-grants" method:"post" tags:"协作事务" summary:"保存菜单单独授权"`
+	Menu     string   `json:"menu"`
+	Users    []string `json:"users"`
+	Expected []string `json:"expected"`
+}
+
+func (c *CollaborationController) MenuGrants(ctx context.Context, r *MenuGrantsReq) (*Empty, error) {
+	const kind = "menu-requests"
+	admin, err := collaborationUser(ctx, kind)
+	if err != nil {
+		return nil, err
+	}
+	if !HasPermission(admin, "*") {
+		return nil, Error(403, "forbidden", "仅管理员可单独授权")
+	}
+	if r.Users == nil || r.Expected == nil || r.Menu == "" {
+		return nil, Error(400, "invalid_grants", "请提交完整的授权名单")
+	}
+	c.App.authMu.Lock()
+	defer c.App.authMu.Unlock()
+	tx, err := c.App.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	records, err := menuRecordsWith(ctx, tx)
+	if err != nil {
+		return nil, err
+	}
+	var menu RequestableMenu
+	for _, m := range requestableMenus(admin, records) {
+		if m.ID == r.Menu && !m.Disabled {
+			menu = m
+			break
+		}
+	}
+	if menu.ID == "" {
+		return nil, Error(400, "invalid_menu", "该菜单不可授权")
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT body FROM collaboration WHERE kind=? AND menu_id=? AND status IN ('pending','approved')", kind, r.Menu)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	active := map[string]CollaborationItem{}
+	var expected []string
+	for rows.Next() {
+		var raw string
+		var item CollaborationItem
+		if err = rows.Scan(&raw); err != nil {
+			return nil, err
+		}
+		if err = json.Unmarshal([]byte(raw), &item); err != nil {
+			return nil, err
+		}
+		active[item.Owner] = item
+		expected = append(expected, item.ID+":"+strconv.Itoa(item.Version))
+	}
+	if err = rows.Err(); err != nil {
+		return nil, err
+	}
+	if !sameIDs(expected, r.Expected) {
+		return nil, Error(409, "conflict", "申请或授权已变更，请刷新后重新选择")
+	}
+	now := time.Now().UTC()
+	changed := false
+	save := func(item CollaborationItem, status string) error {
+		item.Status, item.Reviewer, item.ReviewedAt, item.Review = status, admin.ID, now.Format(time.RFC3339), ""
+		changed = true
+		return writeCollaborationItem(ctx, tx, &item, kind, "", now)
+	}
+	var restrictions [][]string
+	for key := menu.ConfigID; key != ""; key = records[key].ParentID {
+		if roles := records[key].RoleIDs; len(roles) > 0 {
+			restrictions = append(restrictions, roles)
+		}
+	}
+	lookup := tx.StmtContext(ctx, c.App.userByID)
+	selected := map[string]bool{}
+	for _, id := range r.Users {
+		if selected[id] {
+			continue
+		}
+		selected[id] = true
+		item := active[id]
+		if item.Status == "approved" {
+			continue
+		}
+		if id == "" || id == admin.ID {
+			return nil, Error(400, "invalid_user", "不能给自己授权")
+		}
+		candidate, e := scanUser(lookup.QueryRowContext(ctx, id))
+		if errors.Is(e, sql.ErrNoRows) || e == nil && candidate.Disabled {
+			return nil, Error(400, "invalid_user", "所选用户不存在或已停用")
+		}
+		if e != nil {
+			return nil, e
+		}
+		if len(restrictions) > 0 {
+			if err = resolveUserRolesWith(ctx, tx, candidate); err != nil {
+				return nil, err
+			}
+		}
+		for _, roles := range restrictions {
+			if !roleRestrictionAllows(candidate, roles) {
+				return nil, Error(400, "role_restricted", candidate.Username+" 不符合菜单的限定角色")
+			}
+		}
+		if item.ID == "" {
+			item = CollaborationItem{ID: NewID(), Owner: id, CreatedAt: now, Title: menu.Name, Menu: r.Menu}
+		}
+		if err = save(item, "approved"); err != nil {
+			return nil, err
+		}
+	}
+	for id, item := range active {
+		if item.Status == "approved" && !selected[id] {
+			if err = save(item, "revoked"); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if changed {
+		if err = bumpAuthorization(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Empty{}, nil
 }

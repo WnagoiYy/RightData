@@ -43,6 +43,7 @@ type Data = {
   items: Item[];
   menus?: Entry[];
   people?: Record<string, string>;
+  accounts?: Record<string, string>;
   eligible?: string[];
   policy?:Policy;
   admin: boolean;
@@ -96,6 +97,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
   const [status, setStatus] = useState<string>();
   const [relation, setRelation] = useState<'owner' | 'reviewer' | 'assignee'>();
   const [dialog, setDialog] = useState<{ action: string; item?: Item; menu?: Entry }>();
+  const [grant, setGrant] = useState<{ menu: Entry; users: string[]; original: string[]; expected: string[] }>();
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -278,6 +280,38 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
   );
   const [history, setHistory] = useState(false);
   const [expanded, setExpanded] = useState<React.Key[]>();
+  const openGrants = (menu: Entry) => {
+    const active = data.items.filter(item => item.menu === menu.id && ['approved', 'pending'].includes(item.status));
+    const original = active.filter(item => item.status === 'approved').map(item => item.owner);
+    setGrant({ menu, original, users: original, expected: active.map(item => item.id + ':' + item.version) });
+  };
+  const saveGrants = async () => {
+    if (!grant || busy) return;
+    setBusy(true);
+    try {
+      await api.request(path + '/menu-grants', {
+        method: 'POST', body: { menu: grant.menu.id, users: grant.users, expected: grant.expected },
+      });
+      setGrant(undefined);
+      notification.success({ title: '单独授权已保存', placement: 'bottomRight' });
+      await load();
+    } catch (e) {
+      report(e);
+      if (e instanceof ApiError && (e.status === 409 || e.code === 'conflict')) {
+        setGrant(undefined);
+        await load();
+      }
+    } finally {
+      setBusy(false);
+    }
+  };
+  const removed = grant?.original.filter(id => !grant.users.includes(id)) ?? [];
+  const grantOptions = grant ? [...new Set([...Object.keys(data.accounts ?? {}), ...grant.original])]
+    .map(value => {
+      const name = person(value), account = data.accounts?.[value];
+      const label = account && name !== account ? name + '（' + account + '）' : name;
+      return { value, label };
+    }).sort((a, b) => a.label.localeCompare(b.label, 'zh-CN')) : [];
   const tree = useMemo(() => menuTableTree(data.menus ?? [], m => ({
     parentId: m.parentId, order: m.order, system: m.system, page: m.configId?.replace(/^page:/, ''),
   }), m => m.configId ?? m.id), [data.menus]);
@@ -415,8 +449,10 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
                 { title: '版本', dataIndex: 'version', width: 72, render: version => <span className="rd-config-version">{version ? 'V' + version : '—'}</span> },
                 { title: '更新时间', dataIndex: 'updatedAt', width: 172, render: time => time ? new Date(time).toLocaleString('zh-CN', { hour12: false }) : '—' },
                 { title: '操作', width: 224, fixed: 'right', render: (_, m) =>
-                  !m.directory && !m.disabled && !m.granted && !pending.has(m.id) &&
-                    <Button type="link" size="small" onClick={() => void open('create', undefined, m)}>申请</Button> },
+                  !m.directory && !m.disabled && (data.admin
+                    ? <Button type="link" size="small" onClick={() => openGrants(m)}>单独授权</Button>
+                    : !m.granted && !pending.has(m.id) &&
+                      <Button type="link" size="small" onClick={() => void open('create', undefined, m)}>申请</Button>) },
               ]}
             />
           </div>
@@ -466,6 +502,23 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
             </article>
           ))}
         </div>
+      )}
+      {requests && data.admin && grant && (
+        <Modal centered title={'单独授权 · ' + grant.menu.name} width={540}
+          open onCancel={() => !busy && setGrant(undefined)} onOk={() => void saveGrants()}
+          okText="保存" confirmLoading={busy} styles={{ body: { maxHeight: '60vh', overflow: 'auto' } }}>
+          <Form layout="vertical" component={false}>
+            <Form.Item label="授权人员" htmlFor="menu-grant-users" style={{ marginBottom: 0 }}>
+              <Select id="menu-grant-users" aria-label="授权人员" mode="multiple" disabled={busy}
+                placeholder="搜索姓名或账号" showSearch={{ optionFilterProp: 'label' }}
+                value={grant.users} options={grantOptions} style={{ width: '100%' }}
+                onChange={users => setGrant({ ...grant, users })} />
+            </Form.Item>
+          </Form>
+          {removed.length > 0 && <div role="status" style={{ marginTop: 12 }}>
+            保存后将撤销 {removed.length} 人的单独授权，保留角色权限。
+          </div>}
+        </Modal>
       )}
       <Modal
         centered
