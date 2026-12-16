@@ -134,7 +134,7 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 	requireStringSet(t, testSession.User.MenuIDs, []string{
 		"menu:example-menu-fulfillment-board",
 		"menu:example-menu-sales-pulse",
-		"page:knowledge", "page:tasks", "page:feedback", "page:menu-requests",
+		"page:knowledge", "page:todos", "page:tasks", "page:feedback", "page:menu-requests",
 		"page:data",
 		"page:overview",
 		"page:screens",
@@ -246,7 +246,7 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 		t.Fatalf("hidden example menus leaked for ordinary user: %#v", testMenus.Items)
 	}
 	requireStringSet(t, bootstrapIDs(testMenus.SystemItems), []string{
-		"group:collaboration", "page:knowledge", "page:tasks", "page:feedback", "page:menu-requests", "group:data-management", "page:data", "page:overview", "page:screens",
+		"group:collaboration", "page:knowledge", "page:todos", "page:tasks", "page:feedback", "page:menu-requests", "group:data-management", "page:data", "page:overview", "page:screens",
 	})
 
 	permissionEnvelope := screenJSON(t, client, http.MethodGet, base+"/api/v1/permission-menus", admin.AccessToken, nil, nil, http.StatusOK)
