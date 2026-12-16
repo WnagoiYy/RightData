@@ -40,6 +40,8 @@ Registration uses `PUT /v1/servers/{addressKey}/nodes/{endpointId}`:
 }
 ```
 
+Successful registration returns the response header `RightData-Load: 1`. On subsequent renewals the node may include a signed `load` object, for example `{"active":3,"capacity":48,"kibPerSec":215}`. It carries the number of occupied forwarding slots, the node's total forwarding capacity and the combined KiB/s since the last sample. The directory returns this object with the node until the lease expires. No user, request path or business content is included. Clients without this header continue using the minimal registration above.
+
 Direct addresses must be sorted, unique numeric IP socket strings. Loopback and private addresses are valid. Hostnames are rejected and the service never resolves DNS for direct addresses. The registry rejects `relayUrl` and does not relay business traffic.
 
 Unregister with `DELETE` on the same endpoint path and body:

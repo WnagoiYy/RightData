@@ -4,7 +4,7 @@ import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { App, Button, DatePicker, Empty, Form, Input, Modal, Select, Space, Tag, Upload } from 'antd';
 import { FileTextOutlined, FolderOutlined, PlusOutlined, ReloadOutlined, PaperClipOutlined } from '@ant-design/icons';
 import MDEditor from '@uiw/react-md-editor';
-import rehypeSanitize from 'rehype-sanitize';
+import { DocumentBody, documentPreview, encodeDocumentImages } from './DocumentImages';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { ApiError, errorMessage, type Api, type User } from '../../lib/api';
 import { usePageVisible } from '../../lib/page-visibility';
@@ -82,7 +82,7 @@ const tag = (s: string) => (
     {states[s]}
   </Tag>
 );
-const preview = { rehypePlugins: [rehypeSanitize] };
+
 export function Collaboration({ api, page, user }: { api: Api; page: Page; user: User }) {
   const { notification } = App.useApp();
   const visible = usePageVisible();
@@ -98,6 +98,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
   const [relation, setRelation] = useState<'owner' | 'reviewer' | 'assignee'>();
   const [dialog, setDialog] = useState<{ action: string; item?: Item; menu?: Entry }>();
   const [grant, setGrant] = useState<{ menu: Entry; users: string[]; original: string[]; expected: string[] }>();
+  const documentFiles = useRef(new Map<string, File>());
   const [text, setText] = useState('');
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -154,6 +155,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
         if (!item) throw new Error('文档已不存在');
         recordRecent(api,'knowledge',item.id)
       }
+      documentFiles.current = new Map();
       setText(item?.content ?? '');
       setDialog({ action, item, menu });
     } catch (e) {
@@ -178,7 +180,9 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
         });
       }
       if (docs && action !== 'transfer') fields.content = text;
-      await api.request(path, {
+      const illustrated = docs && action !== 'transfer' && text.includes('rd-image/');
+      if (illustrated) fields.images = await encodeDocumentImages(documentFiles.current, text);
+      await api.request(illustrated ? path + '/document' : path, {
         method: 'POST',
         body: {
           ...fields,
@@ -523,6 +527,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
       <Modal
         centered
         destroyOnHidden
+        afterClose={() => documentFiles.current.clear()}
         open={!!dialog}
         title={create ? newTitle : action === 'view' ? dialog?.item?.title : labels[action ?? '']}
         width={editor ? '90vw' : 540}
@@ -541,9 +546,9 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
           initialValues={{ title: dialog?.item?.title }}
         >
           {editor ? (
-            <div data-color-mode="light">
-              {action === 'view' ? (
-                <MDEditor.Markdown source={text} {...preview} />
+            <DocumentBody api={api} documentId={dialog?.item?.id} files={documentFiles.current} onChange={editingDoc ? setText : undefined}>
+              {toolbar => action === 'view' ? (
+                <MDEditor.Markdown source={text} {...documentPreview} />
               ) : (
                 <>
                   <div className="collab-doc-fields">
@@ -555,12 +560,13 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
                     height="100%"
                     value={text}
                     onChange={(s) => setText(s ?? '')}
-                    previewOptions={preview}
+                    commands={toolbar}
+                    previewOptions={documentPreview}
                     visibleDragbar={false}
                   />
                 </>
               )}
-            </div>
+            </DocumentBody>
           ) : action === 'transfer' ? (
             <>
               <p>转交后，你将失去此文档的编辑和转交权限。</p>

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import * as XLSX from '../../client/node_modules/xlsx/dist/xlsx.full.min.js'
+import { openImportWorkbook } from '../../client/src/features/data/import-workbook.ts'
 import {
   createImportCsv,
   hasPermission,
@@ -27,6 +29,56 @@ test('parsed rows reject invalid headers and infer common types', () => {
   assert.deepEqual(parsed.headers, ['id', 'amount', 'active', 'day'])
   assert.deepEqual(parsed.inferredTypes, ['BIGINT', 'DOUBLE', 'BOOLEAN', 'DATE'])
   assert.throws(() => normalizeParsedRows('bad.csv', 'Sheet1', [['id', 'ID'], [1, 2]]), /表头不能重复/)
+})
+
+for (const bookType of ['xls', 'xlsx'] as const) {
+  test(bookType + ' preserves Excel dates in preview, type inference and import CSV', async () => {
+    const book = XLSX.utils.book_new()
+    const sheet = XLSX.utils.aoa_to_sheet([
+      ['数据日期', '办理时间', '编号', '午夜', '毫秒'],
+      [46290, 46290 + 48062 / 86400, 46290, 46290, 46290 + 0.123 / 86400],
+      [46289, null, 123, null, null],
+    ])
+    sheet.A2.z = sheet.A3.z = 'yyyy-mm-dd'
+    sheet.B2.z = sheet.D2.z = 'yyyy-mm-dd hh:mm:ss'
+    sheet.E2.z = 'yyyy-mm-dd hh:mm:ss.000'
+    XLSX.utils.book_append_sheet(book, sheet, '历史办理清单')
+    const source = new File([XLSX.write(book, { bookType, type: 'array' })], 'data.' + bookType)
+    const parsed = (await openImportWorkbook(source)).readSheet('历史办理清单')
+    assert.deepEqual(parsed.inferredTypes, ['DATE', 'TIMESTAMP', 'BIGINT', 'TIMESTAMP', 'TIMESTAMP'])
+    assert.deepEqual(parsed.rows[0], ['2026-09-25', '2026-09-25 13:21:02', 46290, '2026-09-25 00:00:00', '2026-09-25 00:00:00.123'])
+    const csv = createImportCsv(parsed, parsed.headers.map((source, i) => ({
+      source, target: source, included: true, dataType: parsed.inferredTypes[i],
+    })))
+    assert.equal((await csv.text()).split('\n')[1], '2026-09-25,2026-09-25 13:21:02,46290,2026-09-25 00:00:00,2026-09-25 00:00:00.123')
+  })
+}
+
+test('Excel 1904 workbooks use their own date origin', async () => {
+  const book = XLSX.utils.book_new()
+  book.Workbook = { WBProps: { date1904: true } }
+  const sheet = XLSX.utils.aoa_to_sheet([['日期'], [46290 - 1462]])
+  sheet.A2.z = 'yyyy-mm-dd'
+  XLSX.utils.book_append_sheet(book, sheet, 'dates')
+  const source = new File([XLSX.write(book, { bookType: 'xlsx', type: 'array' })], 'dates.xlsx')
+  const parsed = (await openImportWorkbook(source)).readSheet('dates')
+  assert.deepEqual(parsed.rows, [['2026-09-25']])
+})
+
+test('times beyond the first 200 dates still require a timestamp', () => {
+  const parsed = normalizeParsedRows('dates.xlsx', 'Sheet1', [
+    ['day'], ...Array.from({ length: 200 }, () => ['2026-09-25']), ['2026-09-25 13:21:02'],
+  ])
+  assert.deepEqual(parsed.inferredTypes, ['TIMESTAMP'])
+})
+
+test('date objects do not become numeric timestamps or shift to UTC', () => {
+  const parsed = normalizeParsedRows('dates.xlsx', 'Sheet1', [
+    ['day', 'time'], [new Date(2026, 8, 25), new Date(2026, 8, 25, 13, 21, 2)],
+    [null, '2026-09-24'],
+  ])
+  assert.deepEqual(parsed.inferredTypes, ['DATE', 'TIMESTAMP'])
+  assert.deepEqual(parsed.rows[0], ['2026-09-25', '2026-09-25 13:21:02'])
 })
 
 test('record writes use primary key or a single unique field', () => {

@@ -282,21 +282,21 @@ test('切换到其他页面后拒绝过期画布操作', async ({ page }) => {
   await expect(panel.getByText('页面或草稿已变更，请在当前页面重新发送请求')).toBeVisible();
 });
 
-test('只有授权角色能打开助手，撤权后收起正在显示的侧栏', async ({ page }) => {
+test('只有授权角色能打开助手，重新登录后按最新授权展示', async ({ page }) => {
   const control = await installNativeMock(page, { permissions: ['data.read'] });
   control.systemItems = [{ id: 'page:overview', page: 'overview', name: '系统概览' }];
   await page.goto('/#overview');
   const refresh = page.getByRole('button', { name: '刷新权限和菜单' });
-  await expect(refresh).toBeVisible();
+  await expect(refresh).toHaveCount(0);
   await expect(page.getByRole('button', { name: '打开 AI 助手' })).toHaveCount(0);
   control.systemItems.push({ id: 'page:agent', page: 'agent', name: 'AI 助手', hidden: true });
-  await refresh.click();
+  await page.reload();
   await page.getByRole('button', { name: '打开 AI 助手' }).click();
   const panel = page.getByRole('complementary', { name: 'AI 助手' });
   await expect(panel).toBeVisible();
   await expect(page.getByRole('menuitem', { name: 'AI 助手' })).toHaveCount(0);
   control.systemItems.pop();
-  await refresh.click();
+  await page.reload();
   await expect(panel).toHaveCount(0);
   await expect(page.getByRole('button', { name: '打开 AI 助手' })).toHaveCount(0);
 });

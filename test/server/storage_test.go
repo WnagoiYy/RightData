@@ -37,6 +37,9 @@ func TestSystemDatabaseUsesDuckDB2EncryptionAndPersists(t *testing.T) {
 	if !encrypted || !strings.EqualFold(cipher, "GCM") {
 		t.Fatalf("expected encrypted GCM database, got encrypted=%v cipher=%q", encrypted, cipher)
 	}
+	if err = a.DB.QueryRowContext(ctx, "SELECT encrypted FROM duckdb_databases() WHERE database_name='rdattachments'").Scan(&encrypted); err != nil || !encrypted {
+		t.Fatal("unencrypted attachment store", err)
+	}
 	if _, err = a.DB.ExecContext(ctx, `INSERT INTO metadata VALUES ('restart_marker','kept')`); err != nil {
 		t.Fatal(err)
 	}

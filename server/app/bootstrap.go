@@ -71,7 +71,7 @@ func (a *App) initializeIdentity(ctx context.Context) error {
 		policy   rolePolicy
 	}{
 		{"role:administrator", "管理员", rolePolicy{Permissions: []string{"*"}, MenuIDs: adminMenus}},
-		{"role:user", "普通用户", rolePolicy{Permissions: []string{"resources.read", "data.read"}, MenuIDs: []string{"page:overview", "page:screens", "page:data", "page:tasks", "page:knowledge", "page:feedback", "page:menu-requests", "menu:example-menu-sales-pulse", "menu:example-menu-fulfillment-board"}}},
+		{"role:user", "普通用户", rolePolicy{Permissions: []string{"resources.read", "data.read"}, MenuIDs: []string{"page:overview", "page:screens", "page:data", "page:todos", "page:tasks", "page:knowledge", "page:feedback", "page:menu-requests", "menu:example-menu-sales-pulse", "menu:example-menu-fulfillment-board"}}},
 	}
 	for _, role := range roles {
 		enabled := true

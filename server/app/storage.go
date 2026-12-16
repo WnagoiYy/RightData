@@ -100,6 +100,8 @@ func openVault(ctx context.Context, path, password, backupDirectory, logPassword
 	}
 	settings := []string{"SET temp_directory = " + sqlLiteral(filepath.ToSlash(temp)), "SET max_temp_directory_size = '1GB'", "ATTACH " + sqlLiteral(filepath.ToSlash(path)) + " AS vault (TYPE DUCKDB, ENCRYPTION_KEY " + sqlLiteral(password) + ", STORAGE_VERSION 'latest')", "USE vault"}
 	if logPassword != "" {
+		imagePath := filepath.ToSlash(filepath.Join(filepath.Dir(path), "attachments.duckdb"))
+		settings = append(settings, "ATTACH "+sqlLiteral(imagePath)+" AS rdattachments (TYPE DUCKDB, ENCRYPTION_KEY "+sqlLiteral(attachmentPassword(password))+", STORAGE_VERSION 'latest')")
 		logPath := filepath.ToSlash(filepath.Join(filepath.Dir(path), "log.duckdb"))
 		settings = append(settings, "ATTACH "+sqlLiteral(logPath)+" AS rdlog (TYPE DUCKDB, ENCRYPTION_KEY "+sqlLiteral(logPassword)+", STORAGE_VERSION 'latest')")
 	}
@@ -158,10 +160,11 @@ func defaults(c Config) Config {
 }
 
 type bootRecord struct {
-	LogPassword    string `json:"logPassword,omitempty"`
-	LogInitialized bool   `json:"logInitialized,omitempty"`
-	Password       string `json:"password"`
-	Initialized    bool   `json:"initialized"`
+	AttachmentsInitialized bool   `json:"attachmentsInitialized,omitempty"`
+	LogPassword            string `json:"logPassword,omitempty"`
+	LogInitialized         bool   `json:"logInitialized,omitempty"`
+	Password               string `json:"password"`
+	Initialized            bool   `json:"initialized"`
 }
 
 func protect(data []byte, decrypt bool) ([]byte, error) {
@@ -257,6 +260,11 @@ func Open(ctx context.Context, c Config) (*App, error) {
 			return nil, errors.New("已初始化实例的系统库缺失，停止启动")
 		}
 	}
+	if boot.AttachmentsInitialized {
+		if err = requireRegularFile(filepath.Join(abs, "attachments.duckdb")); err != nil {
+			return nil, errors.New("已初始化实例的附件库缺失，停止启动")
+		}
+	}
 	logPath := filepath.Join(abs, "log.duckdb")
 	if boot.LogInitialized {
 		if _, err = os.Stat(logPath); err != nil || boot.LogPassword == "" {
@@ -310,6 +318,12 @@ func Open(ctx context.Context, c Config) (*App, error) {
 			return nil, fmt.Errorf("示例大屏初始化失败: %w", err)
 		}
 	}
+	if err = prepareAttachments(ctx, db, boot.AttachmentsInitialized); err != nil {
+		db.Close()
+		cancel()
+		return nil, fmt.Errorf("附件库初始化失败: %w", err)
+	}
+	boot.AttachmentsInitialized = true
 	boot.Initialized = true
 	boot.LogInitialized = true
 	if err = saveBoot(bootPath, boot); err != nil {
@@ -364,7 +378,7 @@ func (a *App) initializeSchema(ctx context.Context, firstStartup bool) error {
 	statements := []string{
 		"CREATE TABLE IF NOT EXISTS resource_folders(id VARCHAR PRIMARY KEY,kind VARCHAR NOT NULL,parent_id VARCHAR NOT NULL,name VARCHAR NOT NULL,owner_id VARCHAR NOT NULL,created_at TIMESTAMP DEFAULT now(),updated_at TIMESTAMP DEFAULT now(),UNIQUE(kind,parent_id,name))",
 		"CREATE TABLE IF NOT EXISTS resource_recent(user_id VARCHAR,kind VARCHAR,item_id VARCHAR,opened_at TIMESTAMP,PRIMARY KEY(user_id,kind,item_id))",
-		collaborationSchema, collaborationAttachments, collaborationSettingsSchema,
+		todoSchema, todoFileSchema, collaborationSchema, collaborationAttachments, collaborationSettingsSchema,
 		"CREATE TABLE IF NOT EXISTS development_jobs(owner_id VARCHAR,id VARCHAR,definition VARCHAR NOT NULL,updated_at TIMESTAMP NOT NULL,PRIMARY KEY(owner_id,id))",
 		"CREATE TABLE IF NOT EXISTS _rd_pending_audit " + auditColumns,
 		`CREATE TABLE IF NOT EXISTS metadata (key VARCHAR PRIMARY KEY,value VARCHAR NOT NULL)`,

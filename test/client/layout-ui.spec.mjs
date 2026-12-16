@@ -44,22 +44,16 @@ test('all menu layouts keep labeled filters left and scroll records beneath fixe
   }
 });
 
-test('a transient context error keeps the current draft and navigation mounted', async ({ page }) => {
+test('window focus keeps the current draft and navigation mounted', async ({ page }) => {
   const control = await installNativeMock(page);
   await page.goto('/#bulletins');
   await page.getByRole('button', { name: '新增通报', exact: true }).click();
   const name = page.getByLabel('通报名称', { exact: true });
   await expect(page.getByRole('region', { name: '通报编辑', exact: true })).toBeVisible();
   await name.fill('未保存的通报草稿');
-  control.pathErrors = new Map([['/api/v1/auth/me', { status: 502, code: 'backend_unavailable', message: '暂时无法连接服务，请稍后重试' }]]);
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
-  await expect(page.getByText('暂时无法连接服务，请稍后重试')).toBeVisible();
-  await expect(page.getByRole('region', { name: '通报编辑', exact: true })).toBeVisible();
-  await expect(page.getByRole('button', { name: '返回列表', exact: true })).toHaveCount(1);
-  control.pathErrors.clear();
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
-  await expect(page.getByText('暂时无法连接服务，请稍后重试')).toHaveCount(0);
-  await expect(page.getByRole('region', { name: '通报编辑', exact: true })).toBeVisible();
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('button',{name:'刷新权限和菜单'})).toHaveCount(0);
+  expect(control.requests.filter(item=>item.path==='/api/v1/auth/me')).toHaveLength(1);
   await expect(name).toHaveValue('未保存的通报草稿');
 });
 

@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { App, Button, Checkbox, Input, type TableProps } from 'antd';
 import { ReloadOutlined, SaveOutlined } from '@ant-design/icons';
-import type { Api, User } from '../../lib/api';
-import { Failure } from '../../components/Feedback';
+import { isAccessDenied, type Api, type User } from '../../lib/api';
+import { Failure, ListLoadFailure } from '../../components/Feedback';
+import { usePageVisible } from '../../lib/page-visibility';
 import { FilterField } from '../../components/FilterField';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import type { RoleBody, SharedConfig } from '../config/types';
@@ -10,7 +11,7 @@ import './access.css';
 
 const userName = (user: User) => user.displayName || user.username;
 
-export function UserRolesWorkspace({ api, currentUser, onChanged }: { api: Api; currentUser: User; onChanged: () => void }) {
+export function UserRolesWorkspace({ api, currentUser }: { api: Api; currentUser: User }) {
   const { message, modal } = App.useApp();
   const [users, setUsers] = useState<User[]>([]);
   const [roles, setRoles] = useState<SharedConfig<RoleBody>[]>([]);
@@ -19,16 +20,26 @@ export function UserRolesWorkspace({ api, currentUser, onChanged }: { api: Api; 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>();
+  const visiblePage = usePageVisible();
   const pending = useRef<Promise<void> | undefined>(undefined);
   const load = useCallback(() => {
     if (pending.current) return pending.current;
     setLoading(true); setError(undefined);
-    const request = Promise.all([api.request<{ items: User[] }>('/api/v1/users'), api.request<{ items: SharedConfig<RoleBody>[] }>('/api/v1/configs?kind=role')])
-      .then(([accounts, assignments]) => {
-        setUsers(accounts.items);
-        setRoles(assignments.items);
+    const request = Promise.all([
+      api.request<{ items: User[] }>('/api/v1/users'),
+      api.request<{ items: SharedConfig<RoleBody>[] }>('/api/v1/configs?kind=role'),
+    ]).then(([accounts, assignments]) => {
+      setUsers(accounts.items);
+      setRoles(assignments.items);
+      setDrafts(new Map());
+    }).catch(cause => {
+      if (isAccessDenied(cause)) {
+        setRoles([]);
+        setUsers([]);
         setDrafts(new Map());
-      }).catch(setError).finally(() => { setLoading(false); pending.current = undefined; });
+      }
+      setError(cause);
+    }).finally(() => { setLoading(false); pending.current = undefined; });
     pending.current = request;
     return request;
   }, [api]);
@@ -63,7 +74,6 @@ export function UserRolesWorkspace({ api, currentUser, onChanged }: { api: Api; 
         if (saved.size) message.warning(`已保存 ${saved.size} 位用户的角色，其余更改仍可保存`);
       } else {
         message.success('用户角色已保存');
-        onChanged();
       }
     } finally {
       setSaving(false);
@@ -120,8 +130,8 @@ export function UserRolesWorkspace({ api, currentUser, onChanged }: { api: Api; 
       <Button icon={<ReloadOutlined />} loading={loading} disabled={saving} onClick={refresh}>刷新</Button>
       <Button type="primary" icon={<SaveOutlined />} loading={saving} disabled={!drafts.size || loading} onClick={() => void save()}>保存分配</Button>
     </div>
-    <Failure error={error} retry={drafts.size ? undefined : refresh} />
+    {visiblePage && <Failure error={error} retry={drafts.size ? undefined : refresh} />}
     <WorkspaceTable rowKey="id" size="small" bordered loading={loading} columns={columns} dataSource={visible}
-      pagination={false} scroll={{ x: 240 + roles.length * 144 }} locale={{ emptyText: '没有匹配的用户' }} />
+      pagination={false} scroll={{ x: 240 + roles.length * 144 }} locale={{ emptyText: error && !users.length ? <ListLoadFailure title="用户角色加载失败" retry={refresh} /> : '没有匹配的用户' }} />
   </div>;
 }

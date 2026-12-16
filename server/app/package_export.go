@@ -127,6 +127,7 @@ func (a *App) writePackage(ctx context.Context, out io.Writer) error {
 		records = append(records, record)
 	}
 	records = append(records, dataFileRecord{DataFile: DataFile{ID: "log", Name: "log.duckdb", Kind: "log", OwnerID: "system"}, Password: a.logPassword})
+	records = append(records, dataFileRecord{DataFile: DataFile{ID: "attachments", Name: "attachments.duckdb", Kind: "attachments", OwnerID: "system"}, Password: attachmentPassword(a.systemPassword)})
 	for i := range records {
 		if err = a.packCatalog(ctx, z, &m, &records[i]); err != nil {
 			return err
@@ -184,7 +185,9 @@ func (a *App) packCatalog(ctx context.Context, z *zip.Writer, m *packageManifest
 	source := a.DB
 	catalog, name := "vault", "system.duckdb"
 	var business *Database
-	if record.Kind == "log" {
+	if record.Kind == "attachments" {
+		catalog, name = "rdattachments", "attachments.duckdb"
+	} else if record.Kind == "log" {
 		catalog, name = "rdlog", "log.duckdb"
 	} else if record.Kind == "business" {
 		if err := requireRegularFile(record.Path); err != nil {

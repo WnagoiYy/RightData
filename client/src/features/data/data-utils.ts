@@ -174,14 +174,24 @@ export function coerceFilterValue(raw: string, field?: DataField): unknown {
   return raw
 }
 
+function importValue(value: unknown) {
+  if (!(value instanceof Date)) return value
+  if (Number.isNaN(value.getTime())) throw new Error('文件中包含无效日期')
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const day = [String(value.getFullYear()).padStart(4, '0'), pad(value.getMonth() + 1), pad(value.getDate())].join('-')
+  const time = [value.getHours(), value.getMinutes(), value.getSeconds()].map(pad).join(':')
+  const ms = value.getMilliseconds()
+  return time === '00:00:00' && !ms ? day : day + ' ' + time + (ms ? '.' + String(ms).padStart(3, '0') : '')
+}
+
 export function inferColumnType(values: unknown[]): string {
-  const nonEmpty = values.filter((value) => value !== null && value !== undefined && value !== '')
+  const nonEmpty = values.map(importValue).filter((value) => value !== null && value !== undefined && value !== '')
   if (!nonEmpty.length) return 'VARCHAR'
   if (nonEmpty.every((value) => typeof value === 'boolean' || /^(true|false)$/i.test(String(value)))) return 'BOOLEAN'
   if (nonEmpty.every((value) => Number.isInteger(typeof value === 'number' ? value : Number(value)))) return 'BIGINT'
   if (nonEmpty.every((value) => !Number.isNaN(Number(value)))) return 'DOUBLE'
-  if (nonEmpty.every((value) => value instanceof Date || /^\d{4}-\d{2}-\d{2}$/.test(String(value)))) return 'DATE'
-  if (nonEmpty.every((value) => value instanceof Date || /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(String(value)))) return 'TIMESTAMP'
+  if (nonEmpty.every((value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value)))) return 'DATE'
+  if (nonEmpty.every((value) => /^\d{4}-\d{2}-\d{2}(?:$|[T ]\d{2}:\d{2})/.test(String(value)))) return 'TIMESTAMP'
   return 'VARCHAR'
 }
 
@@ -197,19 +207,26 @@ export function normalizeParsedRows(name: string, sheetName: string, matrix: unk
   for (let i = 1; i < matrix.length; i++) {
     const row = matrix[i]
     if (row?.some(value => value !== null && value !== undefined && value !== '')) {
-      rows.push(headers.map((_header, index) => row[index] ?? null))
+      rows.push(headers.map((_header, index) => importValue(row[index] ?? null)))
     }
   }
   if (!rows.length) throw new Error('文件只有表头，没有数据行')
   const sample = rows.slice(0, 200)
-  const inferredTypes = headers.map((_header, index) => inferColumnType(sample.map((row) => row[index])))
+  const inferredTypes = headers.map((_header, index) => {
+    const type = inferColumnType(sample.map((row) => row[index]))
+    // Do not truncate times that first occur beyond the inference sample.
+    if (type === 'DATE' && rows.some((row, i) => i >= sample.length && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(String(row[index])))) {
+      return 'TIMESTAMP'
+    }
+    return type
+  })
   return { name, sheetName, headers, rows, inferredTypes }
 }
 
 function csvValue(value: unknown): string {
   if (value === null || value === undefined) return '\\N'
   let text: string
-  if (value instanceof Date) text = value.toISOString()
+  if (value instanceof Date) text = String(importValue(value))
   else if (typeof value === 'object') text = JSON.stringify(value)
   else text = String(value)
   return text === '\\N' || /[",\r\n]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text

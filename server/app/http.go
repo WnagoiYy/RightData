@@ -140,6 +140,9 @@ func (a *App) middleware() ghttp.HandlerFunc {
 		if !strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/") {
 			limit = 2 << 20
 		}
+		if (path == "/api/v1/collaboration/document" || path == "/api/v1/collaboration/todos") && r.Method == http.MethodPost {
+			limit = min(a.Config.MaxUploadBytes+(1<<20), 18<<20)
+		}
 		if path == packageRestore && r.Method == http.MethodPost {
 			limit = packageLimit + (1 << 20)
 		}

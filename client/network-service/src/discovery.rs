@@ -8,7 +8,17 @@ use crate::network::{Config, Network};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct Load {
+    pub active: u16,
+    pub capacity: u16,
+    pub kib_per_sec: u32,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub load: Option<Load>,
     pub protocol: String,
     pub endpoint_id: String,
     pub direct_addresses: Vec<String>,
@@ -58,19 +68,19 @@ fn signed(service: &Network, method: &str, path: &str, mut payload: Value) -> Re
     Ok(payload)
 }
 
-pub async fn register(service: &Network, config: &Config) -> Result<()> {
-    let Some(base) = config.discovery_url.as_ref() else { return Ok(()); };
+pub async fn register(service: &Network, config: &Config, load: Option<Load>) -> Result<bool> {
+    let base = config.discovery_url.as_ref().context("未配置节点发现地址")?;
     let endpoint = service.endpoint().await?;
     let address = endpoint.addr();
     let mut ips = address.ip_addrs().filter(|ip| internal(ip)).map(ToString::to_string).collect::<Vec<_>>(); ips.sort(); ips.dedup();
     ensure!(!ips.is_empty(), "本机尚无可登记的地址");
     
-    let node = Node { protocol: "rightdata/relay/1".into(), endpoint_id: service.device_id(), direct_addresses: ips, relay_url: None, expires_at: now_ms() + 60_000 };
+    let node = Node { load, protocol: "rightdata/relay/1".into(), endpoint_id: service.device_id(), direct_addresses: ips, relay_url: None, expires_at: now_ms() + 60_000 };
     let path = node_path(config, &node.endpoint_id)?;
     let body = signed(service, "PUT", &path, serde_json::to_value(node)?)?;
     let response = service.client.put(format!("{base}{path}")).json(&body).send().await?;
     ensure!(response.status().is_success(), "节点登记失败 ({})", response.status().as_u16());
-    Ok(())
+    Ok(response.headers().get("rightdata-load").is_some_and(|value| value == "1"))
 }
 
 pub async fn unregister(service: &Network, config: &Config) -> Result<()> {
@@ -82,10 +92,10 @@ pub async fn unregister(service: &Network, config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub async fn lookup(service: &Network, config: &Config) -> Result<Vec<Node>> {
+pub async fn lookup(client: &reqwest::Client, config: &Config) -> Result<Vec<Node>> {
     let base = config.discovery_url.as_ref().context("未配置节点发现地址")?;
     let key = config.address_key();
-    let mut response = service.client.get(format!("{base}/v1/servers/{key}/nodes")).send().await?;
+    let mut response = client.get(format!("{base}/v1/servers/{key}/nodes")).send().await?;
     ensure!(response.status().is_success(), "节点发现失败 ({})", response.status().as_u16());
     ensure!(response.content_length().is_none_or(|length| length <= 512 * 1024), "节点发现响应超限");
     let mut bytes = Vec::new();
@@ -106,7 +116,7 @@ mod tests {
     #[test]
     fn unapproved_relay_url_is_never_dialed() {
         let key = iroh::SecretKey::generate();
-        let node = Node { protocol: "rightdata/relay/1".into(), endpoint_id: key.public().to_string(), direct_addresses: vec![], relay_url: Some("https://relay.example.org".into()), expires_at: now_ms()+60_000 };
+        let node = Node { load: None, protocol: "rightdata/relay/1".into(), endpoint_id: key.public().to_string(), direct_addresses: vec![], relay_url: Some("https://relay.example.org".into()), expires_at: now_ms()+60_000 };
         assert!(node.address().is_err());
         assert!(!internal(&"203.0.113.8:443".parse().unwrap()));
         assert!(internal(&"10.231.1.3:443".parse().unwrap()));

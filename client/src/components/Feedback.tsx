@@ -47,6 +47,10 @@ export function isTransientWebviewLifecycleError(error: unknown) {
   return /current webview is not a WebviewWindow/i.test(errorMessage(error));
 }
 
+export function ListLoadFailure({ title, retry }: { title: string; retry: () => void }) {
+  return <><span>{title}</span><Button type="link" aria-label="重试" onClick={retry}>重试</Button></>;
+}
+
 export function Failure({ error, retry }: { error: unknown; retry?: () => void }) {
   if (error && isTransientWebviewLifecycleError(error)) return null;
   return <Notice type="error" title={error ? errorMessage(error) : ''} retry={retry} />;

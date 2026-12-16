@@ -257,3 +257,54 @@ func TestCollaborationReportGrantWithRole(t *testing.T) {
 	httpJSON(t, client, "PUT", base+"/api/v1/users/"+reader.User.ID+"/roles", admin.AccessToken, map[string]any{"roleIds": []string{}, "expectedRoleIds": []string{"grant-role"}}, 200)
 	check(403)
 }
+
+func TestDocumentImages(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	var id string
+	if err := a.DB.QueryRow("SELECT id FROM users WHERE username='admin'").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	admin := userContext(t, &app.User{ID: id, Permissions: []string{"*"}})
+	other := userContext(t, &app.User{ID: "other", MenuIDs: []string{"page:knowledge"}})
+	denied := userContext(t, &app.User{ID: "no-docs", MenuIDs: []string{"page:overview"}})
+	c := app.CollaborationController{App: a}
+	const key = "0123456789abcdef0123456789abcdef"
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	r := &app.DocumentSaveReq{Action: "create", Title: "文档", Content: "![图片](rd-image/" + key + ")", Images: map[string]string{key: png}}
+	doc, err := c.SaveDocument(admin, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &app.CollaborationFileReq{Kind: "knowledge", ID: doc.ID, Stage: "image:" + key}
+	if _, err := c.File(denied, f); err == nil {
+		t.Fatal("unauthorized image read")
+	}
+	r.Images = nil
+	if _, err := c.SaveDocument(admin, r); err == nil {
+		t.Fatal("cross-document reference accepted")
+	}
+	r.Action, r.ID, r.Version = "edit", doc.ID, doc.Version
+	r.Content = "修改后" + r.Content
+	if _, err := c.SaveDocument(other, r); err == nil {
+		t.Fatal("unauthorized edit")
+	}
+	if _, err = c.SaveDocument(admin, r); err != nil {
+		t.Fatal(err)
+	}
+	r.Version++
+	r.Content += "![错误图片](rd-image/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa)"
+	r.Images = map[string]string{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": "ZmFrZQ=="}
+	if _, err := c.SaveDocument(admin, r); err == nil {
+		t.Fatal("invalid image accepted")
+	}
+	if saved, err := c.File(other, f); err != nil || saved.Data != png || saved.Mime != "image/png" {
+		t.Fatal("valid image lost", err)
+	}
+	if _, err = c.Save(admin, &app.CollaborationSaveReq{Kind: "knowledge", Action: "edit", Title: r.Title, ID: doc.ID, Version: r.Version, Content: "无图"}); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err = a.DB.QueryRow("SELECT count(*) FROM rdattachments.main.document_images WHERE item_id=?", doc.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatal("obsolete attachment", n, err)
+	}
+}

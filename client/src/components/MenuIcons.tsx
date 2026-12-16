@@ -1,5 +1,5 @@
 import {
-  ApiOutlined, AppstoreOutlined, ApartmentOutlined, BookOutlined, CheckSquareOutlined,
+  CheckCircleOutlined, ApiOutlined, AppstoreOutlined, ApartmentOutlined, BookOutlined, CheckSquareOutlined,
   CloudDownloadOutlined, CodeOutlined, CommentOutlined, DatabaseOutlined, DesktopOutlined,
   ExportOutlined, FileAddOutlined, FileSearchOutlined, FileTextOutlined, FolderOpenOutlined,
   FolderOutlined, HistoryOutlined, HomeOutlined, ImportOutlined, LinkOutlined, LockOutlined,
@@ -14,6 +14,7 @@ const pageIcons: Record<PageKey, typeof HomeOutlined> = {
   'system-settings': SettingOutlined,
   overview: HomeOutlined,
   screens: DesktopOutlined,
+  todos: CheckCircleOutlined,
   knowledge: BookOutlined,
   tasks: CheckSquareOutlined,
   feedback: CommentOutlined,

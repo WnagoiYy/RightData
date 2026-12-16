@@ -91,7 +91,7 @@ test('系统菜单名称与分组驱动导航，空授权不回退，隐藏菜�
   await expect(page.getByRole('menuitem',{name:'用户管理',exact:true})).toHaveCount(0);
   control.configs.get('page:data').name='销售查询';
   control.configs.get('page:data').body.parentId='group:home';
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await page.reload();
   await expect(page.getByRole('menuitem',{name:'销售查询',exact:true})).toBeVisible();
   await expect(page.getByRole('menuitem',{name:'业务配置',exact:true})).toHaveCount(0);
   control.systemItems=[];

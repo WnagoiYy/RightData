@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
-use iroh::{Endpoint, SecretKey, endpoint::presets};
+use iroh::{Endpoint, SecretKey, endpoint::{Connection, presets}};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -14,7 +14,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -33,6 +33,17 @@ const PEER_CONNECTION_LIMIT: usize = 24;
 const PEER_CONNECTIONS_PER_DEVICE: usize = 2;
 const PEER_TUNNEL_LIMIT: usize = 48;
 const PEER_TUNNELS_PER_DEVICE: usize = 8;
+
+pub(crate) fn tunnel_capacity() -> usize {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("RIGHTDATA_TEST_CA_PEM").is_some()
+        && let Ok(value) = std::env::var("RIGHTDATA_TEST_TUNNELS")
+        && let Ok(limit @ 2..=32) = value.parse::<usize>()
+    {
+        return limit;
+    }
+    PEER_TUNNELS_PER_DEVICE
+}
 const PEER_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const PEER_ATTEMPT_LIMIT: usize = 3;
 const PEER_UNKNOWN_LATENCY_MS: f64 = 250.0;
@@ -265,6 +276,7 @@ async fn copy_with_activity(
     writer: &mut (impl AsyncWrite + Unpin),
     activity: watch::Sender<[u64; 2]>,
     direction: usize,
+    transferred: Option<&AtomicU64>,
 ) -> std::io::Result<()> {
     let mut buffer = [0u8; 16 * 1024];
     loop {
@@ -277,6 +289,9 @@ async fn copy_with_activity(
             let written = writer.write(remaining).await?;
             if written == 0 {
                 return Err(std::io::ErrorKind::WriteZero.into());
+            }
+            if let Some(total) = transferred {
+                total.fetch_add(written as u64, Ordering::Relaxed);
             }
             activity.send_modify(|bytes| {
                 bytes[direction] = bytes[direction].saturating_add(written as u64);
@@ -292,12 +307,13 @@ async fn relay_with_idle_timeout(
     downstream_reader: &mut (impl AsyncRead + Unpin),
     downstream_writer: &mut (impl AsyncWrite + Unpin),
     idle_timeout: Duration,
+    transferred: Option<&AtomicU64>,
 ) -> (Result<()>, [u64; 2]) {
     let (activity, mut observed) = watch::channel([0, 0]);
     let transfer = async {
         tokio::try_join!(
-            copy_with_activity(upstream_reader, upstream_writer, activity.clone(), 0),
-            copy_with_activity(downstream_reader, downstream_writer, activity.clone(), 1),
+            copy_with_activity(upstream_reader, upstream_writer, activity.clone(), 0, transferred),
+            copy_with_activity(downstream_reader, downstream_writer, activity.clone(), 1, transferred),
         )?;
         Ok(())
     };
@@ -330,8 +346,31 @@ impl Drop for ActiveStream {
     }
 }
 
+// One QUIC connection carries independent bidirectional TLS tunnels. Keep the
+// dial lock per peer and release it before negotiating individual streams.
+#[derive(Debug)]
+struct PeerSession {
+    connection: Mutex<Option<Connection>>,
+    slots: Arc<Semaphore>,
+}
+
+impl PeerSession {
+    async fn connection(&self, endpoint: &Endpoint, node: &discovery::Node, existing_only: bool) -> Result<Connection> {
+        let mut cached = self.connection.lock().await;
+        if let Some(connection) = cached.as_ref().filter(|c| c.close_reason().is_none()) {
+            return Ok(connection.clone());
+        }
+        ensure!(!existing_only, "节点租约已过期");
+        let connection = endpoint.connect(node.address()?, ALPN).await?;
+        *cached = Some(connection.clone());
+        Ok(connection)
+    }
+}
+
 #[derive(Debug)]
 struct PeerStats {
+    session: Arc<PeerSession>,
+    remote_penalty_ms: f64,
     latency_ewma_ms: Option<f64>,
     consecutive_failures: u32,
     backoff_until: Option<Instant>,
@@ -341,6 +380,11 @@ struct PeerStats {
 impl PeerStats {
     fn new() -> Self {
         Self {
+            session: Arc::new(PeerSession {
+                connection: Mutex::new(None),
+                slots: Arc::new(Semaphore::new(tunnel_capacity())),
+            }),
+            remote_penalty_ms: 0.0,
             latency_ewma_ms: None,
             consecutive_failures: 0,
             backoff_until: None,
@@ -352,11 +396,21 @@ impl PeerStats {
         self.backoff_until.is_none_or(|until| now >= until)
     }
 
+    fn update_load(&mut self, load: Option<&discovery::Load>) {
+        self.remote_penalty_ms = load.map_or(0.0, |load| {
+            let used = load.active as f64 / load.capacity.max(1) as f64;
+            // Occupancy dominates. Throughput alone does not imply saturation.
+            1000.0 * used.clamp(0.0, 1.0).powi(2)
+                + (load.kib_per_sec as f64 / 128.0).min(80.0)
+        });
+    }
+
     fn score(&self, now: Instant) -> f64 {
         // A dead node can remain listed for a lease. Prefer a healthy alternative
         // but allow immediate recovery after backoff when it is the only route.
         let recently_failed = self.backoff_until.is_some_and(|until| now.saturating_duration_since(until) < Duration::from_secs(60));
         self.latency_ewma_ms.unwrap_or(PEER_UNKNOWN_LATENCY_MS)
+            + self.remote_penalty_ms
             + if recently_failed { 5_000.0 } else { 0.0 }
             + self.inflight.load(Ordering::Relaxed) as f64 * PEER_INFLIGHT_PENALTY_MS
     }
@@ -399,8 +453,8 @@ impl PeerSelector {
             })?
             .0
             .clone();
-        let inflight = self.peers.get(&selected)?.inflight.clone();
-        Some((selected, PeerLoad::reserve(inflight)))
+        let stats = self.peers.get(&selected)?;
+        Some((selected, PeerLoad::reserve(stats)))
     }
 
     fn record_success(&mut self, id: &str, latency: Duration) {
@@ -434,18 +488,36 @@ impl PeerSelector {
     }
 }
 
-struct PeerLoad(Arc<AtomicUsize>);
+struct PeerLoad {
+    count: Arc<AtomicUsize>,
+    session: Arc<PeerSession>,
+}
 
 impl PeerLoad {
-    fn reserve(count: Arc<AtomicUsize>) -> Self {
-        count.fetch_add(1, Ordering::Relaxed);
-        Self(count)
+    fn reserve(stats: &PeerStats) -> Self {
+        stats.inflight.fetch_add(1, Ordering::Relaxed);
+        Self { count: stats.inflight.clone(), session: stats.session.clone() }
     }
 }
 
 impl Drop for PeerLoad {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.count.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct Directory {
+    nodes: Vec<discovery::Node>,
+    updated: Option<Instant>,
+    attempted: Option<Instant>,
+    failures: u32,
+    pending: Option<tokio::task::JoinHandle<Result<Vec<discovery::Node>>>>,
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        if let Some(task) = &self.pending { task.abort(); }
     }
 }
 
@@ -466,6 +538,9 @@ pub struct Network {
     peer_stream_limits: Mutex<HashMap<String, Weak<Semaphore>>>,
     peer_connection_limits: Mutex<HashMap<String, Weak<Semaphore>>>,
     peer_selector: Mutex<PeerSelector>,
+    discovered: Mutex<Directory>,
+    registration: Mutex<Option<(Instant, bool)>>,
+    transferred: AtomicU64,
     logs: Mutex<VecDeque<Value>>,
     logs_dirty: AtomicBool,
     config_changes: watch::Sender<()>,
@@ -575,6 +650,9 @@ impl Network {
             peer_stream_limits: Mutex::new(HashMap::new()),
             peer_connection_limits: Mutex::new(HashMap::new()),
             peer_selector: Mutex::new(PeerSelector::default()),
+            discovered: Mutex::new(Directory::default()),
+            registration: Mutex::new(None),
+            transferred: AtomicU64::new(0),
             logs: Mutex::new(existing_logs.into()),
             logs_dirty: AtomicBool::new(false),
             config_changes: watch::channel(()).0,
@@ -612,6 +690,11 @@ impl Network {
         (health.ready && !should_refresh_health_on_demand(&health))
             .then(|| (health.mode.clone(), health.peer_id.clone()))
     }
+    pub async fn can_reuse_peer(&self, id: &str) -> bool {
+        let selector = self.peer_selector.lock().await;
+        selector.peers.get(id).is_some_and(|stats| stats.backoff_until.is_none())
+    }
+
     pub fn config_changes(&self) -> watch::Receiver<()> {
         self.config_changes.subscribe()
     }
@@ -667,6 +750,7 @@ impl Network {
         self.config_changes.send_replace(());
         *self.health.write().await = Health::default();
         *self.peer_selector.lock().await = PeerSelector::default();
+        *self.discovered.lock().await = Directory::default();
         if changed {
             self.rebind().await?;
         }
@@ -917,15 +1001,96 @@ impl Network {
     pub async fn note_peer_timeout(&self, peer: &str) {
         // A stale pooled connection does not prove a fresh dial will fail.
         // Lower its priority without blocking a sole available node.
-        if let Some(stats) = self.peer_selector.lock().await.peers.get_mut(peer) {
+        let session = {
+            let mut selector = self.peer_selector.lock().await;
+            let Some(stats) = selector.peers.get_mut(peer) else { return };
             let now = Instant::now();
             if stats.available(now) { stats.backoff_until = Some(now); }
+            stats.session.clone()
+        };
+        // A silent UDP peer may not have reported a QUIC close yet.
+        session.connection.lock().await.take();
+        let mut directory = self.discovered.lock().await;
+        if !directory.nodes.iter().any(|n| n.endpoint_id != peer && n.expires_at > discovery::now_ms()) {
+            directory.updated = None;
         }
     }
 
+    async fn candidates(&self, config: &Config, force: bool) -> Result<(Vec<discovery::Node>, bool)> {
+        // The transition guard scopes this cache to one configuration.
+        // Keep at most one lookup in flight. A new list can be fetched while
+        // the existing authenticated route is serving the current request.
+        let mut cache = self.discovered.lock().await;
+        let now = discovery::now_ms();
+        let fresh = cache.updated.is_some_and(|at| at.elapsed() < Duration::from_secs(30))
+            && cache.nodes.iter().any(|node| node.expires_at > now);
+        let cooldown = match cache.failures {
+            0 if cache.nodes.is_empty() => 5,
+            0 => 2,
+            failures => (5u64 << (failures - 1).min(3)).min(30),
+        };
+        let recent = cache.attempted.is_some_and(|at| at.elapsed() < Duration::from_secs(cooldown));
+        if cache.pending.is_none() && !recent && (force || !fresh) {
+            let client = self.client.clone();
+            let config = config.clone();
+            cache.attempted = Some(Instant::now());
+            cache.pending = Some(tokio::spawn(async move {
+                discovery::lookup(&client, &config).await
+            }));
+        }
+        let can_continue = !cache.nodes.is_empty()
+            && cache.updated.is_some_and(|at| at.elapsed() < Duration::from_secs(90));
+        let mut refreshed = false;
+        if let Some(task) = cache.pending.as_mut()
+            && (force || !can_continue || task.is_finished())
+        {
+            // Await by reference: cancellation must not detach the lookup.
+            let result = task.await;
+            cache.pending = None;
+            refreshed = true;
+            match result? {
+                Ok(nodes) => {
+                    cache.nodes = nodes;
+                    cache.updated = cache.attempted;
+                    cache.failures = 0;
+                }
+                Err(error) => {
+                    cache.failures = cache.failures.saturating_add(1);
+                    if !can_continue { return Err(error); }
+                }
+            }
+        }
+        let now = discovery::now_ms();
+        // Expired records can only select an already established connection.
+        // PeerSession::connection revalidates the lease before every dial.
+        let grace = (cache.failures > 0 || cache.pending.is_some())
+            && cache.updated.is_some_and(|at| at.elapsed() < Duration::from_secs(90));
+        let nodes = cache.nodes.iter().filter(|node| node.expires_at > now || grace)
+            .cloned().collect();
+        Ok((nodes, refreshed))
+    }
+
     async fn connect_peer(&self, config: &Config) -> Result<(Tunnel, String, Option<String>)> {
+        let (nodes, refreshed) = self.candidates(config, false).await?;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut attempted = HashSet::new();
+        let result = self.try_peers(config, nodes, &mut attempted, deadline).await;
+        if result.is_ok() || refreshed || attempted.len() >= PEER_ATTEMPT_LIMIT || Instant::now() >= deadline {
+            return result;
+        }
+        // Only refresh after all cached choices failed. A concurrent caller
+        // may already have replaced the list while we were trying a peer.
+        let (nodes, _) = self.candidates(config, true).await?;
+        if !nodes.iter().any(|node| !attempted.contains(&node.endpoint_id)) {
+            return result;
+        }
+        self.try_peers(config, nodes, &mut attempted, deadline).await
+    }
+
+    async fn try_peers(&self, config: &Config, nodes: Vec<discovery::Node>,
+        attempted: &mut HashSet<String>, peer_deadline: Instant,
+    ) -> Result<(Tunnel, String, Option<String>)> {
         let key = config.address_key();
-        let nodes = discovery::lookup(self, config).await?;
         let endpoint = self.endpoint().await?;
         let candidates = nodes
             .into_iter()
@@ -935,18 +1100,20 @@ impl Network {
             .iter()
             .map(|node| node.endpoint_id.clone())
             .collect::<Vec<_>>();
-        self.peer_selector
-            .lock()
-            .await
-            .sync_candidates(&candidate_ids);
-        let candidates = candidates
-            .into_iter()
+        {
+            let mut selector = self.peer_selector.lock().await;
+            selector.sync_candidates(&candidate_ids);
+            for node in &candidates {
+                if let Some(stats) = selector.peers.get_mut(&node.endpoint_id) {
+                    stats.update_load(node.load.as_ref());
+                }
+            }
+        }
+        let candidates = candidates.into_iter()
             .map(|node| (node.endpoint_id.clone(), node))
             .collect::<HashMap<_, _>>();
-        let mut attempted = HashSet::new();
         let mut last_error = "没有可用的内网节点".to_string();
-        let peer_deadline = Instant::now() + Duration::from_secs(8);
-        for _ in 0..candidate_ids.len().min(PEER_ATTEMPT_LIMIT) {
+        for _ in 0..candidate_ids.len().min(PEER_ATTEMPT_LIMIT.saturating_sub(attempted.len())) {
             let remaining = peer_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 last_error = "节点连接超时".into();
@@ -954,7 +1121,7 @@ impl Network {
             }
             let Some((peer_id, load)) = self.peer_selector.lock().await.reserve_best(
                 &candidate_ids,
-                &attempted,
+                attempted,
                 Instant::now(),
             ) else {
                 if attempted.is_empty() && !candidate_ids.is_empty() {
@@ -967,21 +1134,28 @@ impl Network {
                 drop(load);
                 continue;
             };
+            // Saturation is local backpressure, not evidence of a dead peer.
+            let slot = tokio::time::timeout(remaining, load.session.slots.clone().acquire_owned())
+                .await.context("等待中转隧道空位超时")??;
+            let remaining = peer_deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "等待中转隧道空位超时");
             let started = Instant::now();
+            let existing_only = node.expires_at <= discovery::now_ms();
             let attempt_endpoint = endpoint.clone();
             let key = key.clone();
-            
+
             let connected = tokio::time::timeout(remaining.min(Duration::from_secs(5)), async move {
-                let connection = attempt_endpoint.connect(node.address()?, ALPN).await?;
+                let connection = load.session.connection(&attempt_endpoint, &node, existing_only).await?;
                 let (mut send, mut receive) = connection.open_bi().await?;
                 write_frame(&mut send, &json!({"v":1,"op":"backend-api-tls","addressKey":key,"targetAlias":"backend"})).await?;
                 let reply: Value = read_frame(&mut receive).await?;
                 ensure!(reply.get("ok").and_then(Value::as_bool) == Some(true), "节点拒绝后端隧道");
                 let (caller, mut pump) = tokio::io::duplex(256 * 1024);
                 tokio::spawn(async move {
+                    let _slot = slot;
                     let _load = load;
                     let (mut local_read, mut local_write) = tokio::io::split(&mut pump);
-                    let _ = relay_with_idle_timeout(&mut local_read, &mut send, &mut receive, &mut local_write, PEER_IDLE_TIMEOUT).await;
+                    let _ = relay_with_idle_timeout(&mut local_read, &mut send, &mut receive, &mut local_write, PEER_IDLE_TIMEOUT, None).await;
                     // Wait for the peer to acknowledge FIN before dropping the last
                     // connection handle. Otherwise completed transfers can appear reset.
                     let _ = tokio::time::timeout(Duration::from_secs(3), send.stopped()).await;
@@ -1064,14 +1238,17 @@ impl Network {
                     let peer_limit = limiter_for(
                         &service.peer_stream_limits,
                         &peer_id,
-                        PEER_TUNNELS_PER_DEVICE,
+                        tunnel_capacity(),
                     )
                     .await;
-                    let Ok(peer_slot) = peer_limit.try_acquire_owned() else {
-                        let _ = send.reset(1u32.into());
-                        continue;
-                    };
-                    let Ok(global_slot) = service.peer_slots.clone().try_acquire_owned() else {
+                    // FIN can arrive after the next stream opens. Wait here, before
+                    // spawning, so each connection has at most one queued stream.
+                    let permits = tokio::time::timeout(Duration::from_secs(2), async {
+                        let peer = peer_limit.acquire_owned().await?;
+                        let global = service.peer_slots.clone().acquire_owned().await?;
+                        Ok::<_, tokio::sync::AcquireError>((peer, global))
+                    }).await;
+                    let Ok(Ok((peer_slot, global_slot))) = permits else {
                         let _ = send.reset(1u32.into());
                         continue;
                     };
@@ -1136,8 +1313,11 @@ impl Network {
                             &mut tcp_read,
                             &mut send,
                             PEER_IDLE_TIMEOUT,
+                            Some(&service.transferred),
                         )
                         .await;
+                        drop(_peer_slot);
+                        drop(_global_slot);
                         let mut bytes = bytes;
                         bytes[0] += prefix.len() as u64;
                         service
@@ -1209,8 +1389,11 @@ impl Network {
         json!({"items": items})
     }
     async fn unregister(&self) {
-        let config = self.config.read().await.clone();
-        let _ = discovery::unregister(self, &config).await;
+        if self.registration.lock().await.take().is_some() {
+            self.transferred.store(0, Ordering::Relaxed);
+            let config = self.config.read().await.clone();
+            let _ = discovery::unregister(self, &config).await;
+        }
     }
     pub async fn shutdown(&self) {
         let _guard = self.transition.write().await;
@@ -1308,14 +1491,29 @@ async fn maintain_node(service: &Network) -> Option<Duration> {
             && health.direct_validated.is_some_and(|at| at.elapsed() < Duration::from_secs(5))
     };
     if !recent && service.refresh_health().await.is_err() {
-        let _ = discovery::unregister(service, &config).await;
+        service.unregister().await;
         return Some(MAINTENANCE_RETRY_INTERVAL);
     }
     if !config.server_url.starts_with("https://") { return None; }
     config.discovery_url.as_ref()?;
-    if discovery::register(service, &config).await.is_err() {
+    // Negotiate load reporting in the existing registration response. An
+    // older directory rejects unknown fields, so the first PUT stays minimal.
+    let last = *service.registration.lock().await;
+    let bytes = service.transferred.load(Ordering::Relaxed);
+    let load = last.filter(|(_, supported)| *supported).map(|(at, _)| discovery::Load {
+        active: (PEER_TUNNEL_LIMIT - service.peer_slots.available_permits()) as u16,
+        capacity: PEER_TUNNEL_LIMIT as u16,
+        kib_per_sec: (bytes as f64 / 1024.0 / at.elapsed().as_secs_f64().max(1.0)) as u32,
+    });
+    let sampled = Instant::now();
+    let Ok(supported) = discovery::register(service, &config, load).await else {
+        if let Some((_, supported)) = service.registration.lock().await.as_mut() {
+            *supported = false;
+        }
         return Some(MAINTENANCE_RETRY_INTERVAL);
-    }
+    };
+    service.transferred.fetch_sub(bytes, Ordering::Relaxed);
+    *service.registration.lock().await = Some((sampled, supported));
     #[cfg(windows)]
     {
         let preference = *service.startup_preference.read().await;
@@ -1615,6 +1813,24 @@ mod tests {
     }
 
     #[test]
+    fn advertised_load_diverts_traffic_until_the_next_sample() {
+        let mut selector = PeerSelector::default();
+        let ids = vec!["fast".to_owned(), "slow".to_owned()];
+        selector.sync_candidates(&ids);
+        selector.record_success("fast", Duration::from_millis(15));
+        selector.record_success("slow", Duration::from_millis(100));
+        let choose = |selector: &mut PeerSelector| {
+            selector.reserve_best(&ids, &HashSet::new(), Instant::now()).unwrap().0
+        };
+        assert_eq!(choose(&mut selector), "fast");
+        let busy = discovery::Load { active: 42, capacity: 48, kib_per_sec: 4096 };
+        selector.peers.get_mut("fast").unwrap().update_load(Some(&busy));
+        assert_eq!(choose(&mut selector), "slow");
+        selector.peers.get_mut("fast").unwrap().update_load(None);
+        assert_eq!(choose(&mut selector), "fast");
+    }
+
+    #[test]
     fn failed_peer_recovers_after_bounded_backoff() {
         let mut selector = PeerSelector::default();
         let ids = vec!["recovered".to_string(), "healthy".to_string()];
@@ -1702,6 +1918,7 @@ mod tests {
             &mut downstream,
             &mut downstream_sink,
             Duration::from_millis(20),
+            None,
         )
         .await;
         assert!(result.unwrap_err().to_string().contains("空闲超时"));

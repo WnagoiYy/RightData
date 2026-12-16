@@ -4,6 +4,8 @@ import type { ExecuteOptions } from './types'
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { FilterField } from '../../components/FilterField';
 import { permissionNames } from '../../lib/permissions'
+import { Failure, ListLoadFailure } from '../../components/Feedback'
+import { isAccessDenied } from '../../lib/api'
 import { ActivePage } from '../../lib/page-visibility'
 import { useIdlePreload } from '../../lib/use-idle-preload'
 import { onDemand } from '../../components/onDemand'
@@ -267,7 +269,7 @@ function EditorBody({ api, draft, items, definitions, previewParams, executePrev
 }
 
 
-export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, historyScope, className, emptyExtra }: ConfigWorkspaceProps) {
+export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScope, className, emptyExtra }: ConfigWorkspaceProps) {
   const { notification } = App.useApp()
   const active = useContext(ActivePage)
   const [items, setItems] = useState<SharedConfig[]>([])
@@ -296,17 +298,21 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
   }
   // Menu, report, screen and bulletin editors also need other kinds for bindings.
   const listPath = configListPath(kind === 'dashboard' || kind === 'role' || kind === 'query' ? kind : undefined)
+  const [listError, setListError] = useState<unknown>()
   const listRequest = useRef<AbortController | null>(null)
   const load = useCallback(async () => {
     listRequest.current?.abort()
     const request = new AbortController()
     listRequest.current = request
+    setListError(undefined)
     setLoading(true)
     try {
       const result = await api.request<ConfigListResponse>(listPath, { signal: request.signal })
       if (!request.signal.aborted) setItems((result.items ?? []).map(cleanConfig))
     } catch (cause) {
-      if (!request.signal.aborted) message.error(formatError(cause, '配置加载失败'))
+      if (request.signal.aborted) return
+      if (isAccessDenied(cause)) setItems([])
+      setListError(cause)
     } finally {
       if (!request.signal.aborted) setLoading(false)
     }
@@ -316,6 +322,11 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     queueMicrotask(() => { if (active) void load() })
     return () => { active = false; listRequest.current?.abort() }
   }, [load])
+  // A list requested before a write may still contain the previous version.
+  const finishWrite = () => {
+    listRequest.current?.abort()
+    setLoading(false)
+  }
   useEffect(() => { setActiveKind(kind) }, [kind])
   useEffect(() => { setLocalHistory(draft ? localDraftHistory(historyScope, draft.id) : []) }, [draft?.id, historyScope])
 
@@ -406,8 +417,9 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
         body: { kind: draft.kind, name: draft.name.trim(), body: cleanConfig(draft).body, version,
           seriesPrefix: draft.kind === 'report' && version === 0 ? draft.seriesPrefix || 'R' : undefined },
       })
+      finishWrite()
       setItems((current) => [saved, ...current.filter((item) => item.id !== saved.id)])
-      setDraft(clone(saved) as Draft); setLocalHistory(recordLocalDraft(historyScope, saved as Draft)); setDirty(false); setConflict(false); message.success('配置已保存'); onChanged?.(saved)
+      setDraft(clone(saved) as Draft); setLocalHistory(recordLocalDraft(historyScope, saved as Draft)); setDirty(false); setConflict(false); message.success('配置已保存')
     } catch (cause) {
       if (isConflict(cause)) setConflict(true)
       else message.error(formatError(cause, '保存失败'))
@@ -436,7 +448,8 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     if (item.kind === 'menu' && items.some(child => child.kind === 'menu' && child.body.parentId === item.id)) { message.warning('请先移除或移动子菜单'); return }
     try {
       await api.request(configPath(item.id, item.version), { method: 'DELETE' })
-      setItems((current) => current.filter((candidate) => candidate.id !== item.id)); clearLocalDraftHistory(historyScope, item.id); if (draft?.id === item.id) setDraft(undefined); message.success('已删除'); onChanged?.(null)
+      finishWrite()
+      setItems((current) => current.filter((candidate) => candidate.id !== item.id)); clearLocalDraftHistory(historyScope, item.id); if (draft?.id === item.id) setDraft(undefined); message.success('已删除')
     } catch (cause) { message.error(isConflict(cause) ? '配置已被他人更新，列表已刷新' : formatError(cause, '删除失败')); if (isConflict(cause)) void load() }
   }
   const executePreview = async (definitionId: string, params: Record<string, unknown>, options?: ExecuteOptions): Promise<QueryResult> => {
@@ -496,7 +509,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     {!isResource && <div className="rd-config-identity"><Field label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} wide><Input aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} value={draft.name} maxLength={200} onChange={(event) => changeName(event.target.value)} /></Field></div>}
     {draft.kind === 'menu' && <Field label="启用"><Switch checked={draft.body.enabled === true} onChange={enabled => changeBody({ ...draft.body, enabled })} /></Field>}
     <EditorBody bulletinPanel={bulletinPanel} onBulletinPanelChange={setBulletinPanel} api={api} draft={draft} items={items} definitions={definitions} previewParams={previewParams} executePreview={executePreview} onChange={changeBody} onSave={() => { if (!saving) void persist(draft.version) }} />
-    {draft.kind === 'screen' ? <ScreenPackageEditor api={api} resource={draft} configDirty={dirty} selectedVersion={screenVersion} onSelect={setScreenVersion} onPreview={version => { setScreenVersion(version); setPreviewOpen(true) }} onPublished={() => onChanged?.(draft)} /> : null}
+    {draft.kind === 'screen' ? <ScreenPackageEditor api={api} resource={draft} configDirty={dirty} selectedVersion={screenVersion} onSelect={setScreenVersion} onPreview={version => { setScreenVersion(version); setPreviewOpen(true) }} /> : null}
   </> : null
 
   if (draft && isResource) return <section className="rd-config-workspace rd-config-page-editor" aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}编辑`}>
@@ -522,9 +535,10 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, onChanged, 
     <div className="toolbar rd-config-toolbar">
       {kind === 'all' ? <Segmented value={activeKind} options={[{ value: 'all', label: '全部' }, ...CONFIG_KINDS.map((value) => ({ value, label: KIND_LABELS[value] }))]} onChange={(value) => setActiveKind(value as WorkspaceKind)} /> : null}
       <FilterField label={numbered ? '编号或名称' : '名称'}><Input.Search className="rd-config-search" aria-label="搜索名称或标识" allowClear value={keyword} placeholder={numbered ? '搜索编号、名称或标识' : '搜索名称或标识'} onChange={(event) => setKeyword(event.target.value)} /></FilterField><div className="toolbar-spacer" />
-      <Space size={8}><Button onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={() => create()}>{activeKind === 'menu' ? '新增一级菜单' : '新增'}{activeKind === 'menu' ? '' : activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
+      <Space size={8}><Button aria-label="刷新" onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={() => create()}>{activeKind === 'menu' ? '新增一级菜单' : '新增'}{activeKind === 'menu' ? '' : activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
     </div>
-    <div className="rd-config-table"><WorkspaceTable rowKey="id" size="small" loading={loading} columns={columns} dataSource={tableItems} expandable={activeKind === 'menu' ? { indentSize: 24, expandedRowKeys: expandedMenuKeys ?? menuTree?.expanded, onExpandedRowsChange: keys => setExpandedMenuKeys([...keys]) } : undefined} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (total) => `共 ${total} 项` }} scroll={{ x: 980 }} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无配置">{emptyExtra}</Empty> }} /></div>
+    {active && <Failure error={listError} retry={load} />}
+    <div className="rd-config-table"><WorkspaceTable rowKey="id" size="small" loading={loading} columns={columns} dataSource={tableItems} expandable={activeKind === 'menu' ? { indentSize: 24, expandedRowKeys: expandedMenuKeys ?? menuTree?.expanded, onExpandedRowsChange: keys => setExpandedMenuKeys([...keys]) } : undefined} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (total) => `共 ${total} 项` }} scroll={{ x: 980 }} locale={{ emptyText: listError ? <ListLoadFailure title={activeKind === 'role' ? '角色列表加载失败' : '配置列表加载失败'} retry={load} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无配置">{emptyExtra}</Empty> }} /></div>
     <Modal className="rd-config-modal" open={active && !!draft} width={draft?.kind === 'query' ? 900 : 720} title={draft ? `${draft.version ? '编辑' : '新增'}${KIND_LABELS[toWorkspaceKind(draft.kind)]}` : ''} onCancel={close} okText="保存" cancelText="取消" confirmLoading={saving} okButtonProps={{ 'aria-label': '保存', 'aria-busy': saving }} onOk={() => void persist(draft?.version ?? 0)} styles={{ body: { maxHeight: '70vh', overflowY: 'auto' } }}>
       {editorBody}
     </Modal>

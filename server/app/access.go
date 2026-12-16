@@ -60,6 +60,7 @@ var permissionPages = []PermissionMenu{
 	{ID: "page:tasks", Name: "任务系统", ParentID: "group:collaboration", Permissions: []string{}},
 	{ID: "page:feedback", Name: "问题反馈", ParentID: "group:collaboration", Permissions: []string{}},
 	{ID: "page:menu-requests", Name: "菜单申请", ParentID: "group:collaboration", Permissions: []string{}},
+	{ID: "page:todos", Name: "个人待办", ParentID: "group:collaboration", Permissions: []string{}},
 }
 
 // Explicit menu assignments also constrain API capabilities. Direct permissions

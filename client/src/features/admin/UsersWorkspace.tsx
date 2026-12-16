@@ -3,8 +3,8 @@ import { FilterField } from '../../components/FilterField';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Button, Input, Tag } from 'antd';
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons';
-import type { Api, User } from '../../lib/api';
-import { Failure } from '../../components/Feedback';
+import { isAccessDenied, type Api, type User } from '../../lib/api';
+import { Failure, ListLoadFailure } from '../../components/Feedback';
 
 import { UserEditor } from './UserEditor';
 import { usePageVisible } from '../../lib/page-visibility';
@@ -12,7 +12,7 @@ import { useAgentPage } from '../agent/page-actions';
 import { objectOf } from '../agent/workflow-draft';
 import { profileKeys } from './user-profile';
 
-export function UsersWorkspace({ api, currentUser, onChanged }: { api: Api; currentUser: User; onChanged(): void | Promise<void> }) {
+export function UsersWorkspace({ api, currentUser, onChanged }: { api: Api; currentUser: User; onChanged(saved: User): void | Promise<void> }) {
   const [users, setUsers] = useState<User[]>([]);
   const [search, setSearch] = useState('');
   const [busy, setBusy] = useState(false);
@@ -21,22 +21,32 @@ export function UsersWorkspace({ api, currentUser, onChanged }: { api: Api; curr
   const [prefill, setPrefill] = useState<{ fields: Record<string, string>; roleNames: string[] }>();
   const visible = usePageVisible();
   const draftVersion = useRef(0);
+  const listVersion = useRef(0);
   const pendingLoad = useRef<Promise<void> | undefined>(undefined);
   const load = useCallback(() => {
     if (pendingLoad.current) return pendingLoad.current;
     setBusy(true); setError(undefined);
+    const version = ++listVersion.current;
     const pending = (async () => {
       try {
         const list = await api.request<{ items: User[] }>('/api/v1/users');
-        setUsers(list.items);
-      } catch (cause) { setUsers([]); setError(cause); }
+        if (version === listVersion.current) setUsers(list.items);
+      } catch (cause) {
+        if (isAccessDenied(cause)) setUsers([]);
+        else if (version !== listVersion.current) return;
+        setError(cause);
+      }
       finally { setBusy(false); }
     })();
     pendingLoad.current = pending;
     void pending.finally(() => { if (pendingLoad.current === pending) pendingLoad.current = undefined; });
     return pending;
   }, [api]);
-  useEffect(() => { void load(); }, [load]);
+  const wasVisible = useRef(false);
+  useEffect(() => {
+    if (visible && !wasVisible.current && (!users.length || error)) void load();
+    wasVisible.current = visible;
+  }, [visible, load, users.length, error]);
   useEffect(() => { draftVersion.current++; }, [editing]);
   useAgentPage('users', visible && (currentUser.permissions.includes('*') || currentUser.permissions.includes('users.manage')) ? {
     snapshot: () => ({ actionsAvailable: !editing, draftVersion: draftVersion.current }),
@@ -58,9 +68,11 @@ export function UsersWorkspace({ api, currentUser, onChanged }: { api: Api; curr
     },
   } : undefined);
   return <div className="workspace-stack">
-    <div className="toolbar"><FilterField label="用户"><Input.Search allowClear placeholder="查找用户" aria-label="查找用户" value={search} onChange={event => setSearch(event.target.value)} className="search-input" /></FilterField><div className="toolbar-spacer" /><Button icon={<ReloadOutlined />} onClick={() => void load()} loading={busy}>刷新</Button><Button type="primary" icon={<PlusOutlined />} onClick={() => setEditing('new')}>新建用户</Button></div>
-    <Failure error={error} retry={() => void load()} />
-    <WorkspaceTable rowKey="id" loading={busy} dataSource={users.filter(user => [user.username, user.displayName, user.phone, user.email, user.company, user.department, user.section, user.position].some(value => value?.toLowerCase().includes(search.toLowerCase())))} size="small" scroll={{ x: 1170 }} pagination={{ pageSize: 15, showSizeChanger: false }} columns={[
+    <div className="toolbar"><FilterField label="用户"><Input.Search allowClear placeholder="查找用户" aria-label="查找用户" value={search} onChange={event => setSearch(event.target.value)} className="search-input" /></FilterField><div className="toolbar-spacer" /><Button aria-label="刷新" icon={<ReloadOutlined />} onClick={() => void load()} loading={busy}>刷新</Button><Button type="primary" icon={<PlusOutlined />} onClick={() => setEditing('new')}>新建用户</Button></div>
+    {visible && <Failure error={error} retry={() => void load()} />}
+    <WorkspaceTable rowKey="id" loading={busy}
+      locale={error && !users.length ? { emptyText: <ListLoadFailure title="用户列表加载失败" retry={load} /> } : undefined}
+      dataSource={users.filter(user => [user.username, user.displayName, user.phone, user.email, user.company, user.department, user.section, user.position].some(value => value?.toLowerCase().includes(search.toLowerCase())))} size="small" scroll={{ x: 1170 }} pagination={{ pageSize: 15, showSizeChanger: false }} columns={[
       { title: '账号', dataIndex: 'username', width: 120, render: (value: string) => value || '—' },
       { title: '姓名', dataIndex: 'displayName', width: 100, render: (value: string) => value || '—' },
       { title: '手机号', dataIndex: 'phone', width: 145, render: (value: string) => value || '—' },
@@ -75,7 +87,12 @@ export function UsersWorkspace({ api, currentUser, onChanged }: { api: Api; curr
     {editing && <UserEditor api={api} user={editing} currentUser={currentUser} prefill={prefill} onClose={() => {
       setEditing(undefined);
       setPrefill(undefined);
-    }} onSaved={async () => { await load(); await onChanged(); }} />}
+    }} onSaved={saved => {
+      listVersion.current++;
+      setUsers(rows => editing === 'new' ? [saved, ...rows.filter(row => row.id !== saved.id)]
+        : rows.map(row => row.id === saved.id ? saved : row));
+      return onChanged(saved);
+    }} />}
   </div>;
 }
 

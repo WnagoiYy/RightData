@@ -215,3 +215,20 @@ test('enforces request body and per-IP rate limits', async () => {
     assert.equal(limited.body.code, 'rate_limited');
   });
 });
+
+test('signed relay load is bounded and cannot be changed after signing', async () => {
+  await withServer({}, async base => {
+    const id = createIdentity();
+    const list = '/v1/servers/' + 'a'.repeat(64) + '/nodes';
+    const path = list + '/' + id.endpointId;
+    const load = {active: 12, capacity: 48, kibPerSec: 360};
+    const put = data => requestJson(base, path, {method:'PUT', body:data});
+    const make = value => signedBody(id, 'PUT', path, Date.now()+60000, {directAddresses:['127.0.0.1:4433'], load:value});
+    const signed = make(load);
+    assert.equal((await put(signed)).status, 200);
+    assert.deepEqual((await requestJson(base,list)).body.nodes[0].load, load);
+    assert.notEqual((await put({...signed,load:{...load,active:0}})).status, 200);
+    assert.equal((await put(make({...load,active:49}))).status, 400);
+    assert.equal((await put(make({...load,kibPerSec:-1}))).status, 400);
+  });
+});

@@ -2,6 +2,14 @@
 
 支持 Windows x64、macOS Apple Silicon 和 macOS Intel。Mac 各架构同时发布首次安装用的 `.dmg` 和自动更新用的 `.app.tar.gz`。客户端按平台与架构选包，稳定版本采用三段 SemVer。
 
+## Windows 后台升级
+
+客户端先按版本查找本地完整安装包。文件大小、SHA-256 和发布签名全部符合当前清单才复用。安装前客户端和系统服务还会分别验签。
+
+系统服务验签后，客户端在当前桌面会话中启动随程序编译的 Rust 重启助手。助手从进程句柄取得客户端路径并发出就绪信号，客户端才确认安装并退出。就绪等待每次最多 7 秒，最多两次，安装确认只发送一次。助手等待目标版本和 RightDataNetwork 服务就绪，再以原用户身份启动客户端。安装器仍使用 service-lifecycle.ps1 管理系统服务。
+
+排查时对照 `%APPDATA%\com.rightdata.client\updates\update.log` 和 `%ProgramData%\RightData\network\upgrade.log`。客户端依次记录 `cache_verified`（命中缓存时）、`service_verified`、`native_restart_ready`、`install_handoff` 和 `service_update_restarted`。服务端的 `verified` 仅代表验签通过，`install` 表示安装器已启动。
+
 ## 更新源与回退
 
 正式客户端在登录前检查公网镜像，镜像不可用时回退到 GitHub Releases，发现新版后下载、验签并自动安装。登录后的手动检查顺序为 `https://39.106.128.14/rightdata-updates/current/`、当前业务服务、GitHub Releases。Mac 自动更新清单名为 `latest-auto-macos-arm64.json` 和 `latest-auto-macos-x64.json`。来源明确返回 `204` 或不高于当前版本的有效清单时结束检查。连接失败、超时、404/408/410/429/5xx 会进入下一来源。默认镜像路径尚未上线时，OpenResty 回传的 HTML 也视为镜像不可用。401/403、普通 400、错误 JSON 清单、目标不符、摘要和签名失败均不回退。

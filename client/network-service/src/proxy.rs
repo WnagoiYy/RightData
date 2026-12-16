@@ -183,9 +183,13 @@ use tokio::sync::{Mutex, watch};
 type Sender = http1::SendRequest<Full<Bytes>>;
 type Route = (String, Option<String>);
 
-// Keep one idle upstream connection per service. Local callers still authenticate
-// separately, and a busy connection never serializes other requests.
-type Pool = Arc<Mutex<Option<Idle>>>;
+// Bound the number of small requests dialing a peer simultaneously. Waiting
+// callers can pick up a just-returned TLS session instead of opening another.
+type Pool = Arc<Upstreams>;
+struct Upstreams {
+    idle: Mutex<Vec<Idle>>,
+    requests: tokio::sync::Semaphore,
+}
 struct Idle {
     route: Route,
     sender: Sender,
@@ -239,15 +243,26 @@ async fn open(service: &Network, config: &Config, target: &Url) -> Result<(Tunne
 }
 
 async fn take_idle(pool: &Pool, service: &Network, config: &Config) -> Option<Idle> {
-    let idle = pool.lock().await.take()?;
-    if service.reusable_route(config).await.as_ref() == Some(&idle.route)
-        && idle.changes.has_changed().ok() == Some(false)
-        && idle.since.elapsed() < IDLE
-        && idle.sender.is_ready()
-    {
-        Some(idle)
-    } else {
-        None
+    let route = service.reusable_route(config).await?;
+    // The last opened peer is not the only usable peer. Rotate established
+    // tunnels without crossing a route mode or configuration change.
+    loop {
+        let idle = {
+            let mut entries = pool.idle.lock().await;
+            if entries.is_empty() { return None; }
+            entries.remove(0)
+        };
+        if idle.route.0 != route.0 || idle.changes.has_changed().ok() != Some(false)
+            || idle.since.elapsed() >= IDLE || !idle.sender.is_ready()
+        {
+            continue;
+        }
+        if let Some(peer) = &idle.route.1
+            && !service.can_reuse_peer(peer).await
+        {
+            continue;
+        }
+        return Some(idle);
     }
 }
 
@@ -256,7 +271,13 @@ async fn put_idle(pool: &Pool, mut idle: Idle) {
         return;
     }
     idle.since = tokio::time::Instant::now();
-    *pool.lock().await = Some(idle);
+    // Leave room for streaming uploads and uncached requests.
+    let limit = if idle.route.1.is_some() { crate::network::tunnel_capacity() / 2 } else { 1 };
+    let mut entries = pool.idle.lock().await;
+    if entries.len() >= limit {
+        entries.remove(0);
+    }
+    entries.push(idle);
 }
 
 async fn send_small(
@@ -275,6 +296,7 @@ async fn send_small(
             && matches!(
                 request.uri().path(),
                 "/api/probe" | "/api/v1/datasets" | "/api/v1/auth/me" | "/api/v1/menus"
+                    | "/api/v1/users" | "/api/v1/configs" | "/api/v1/permission-menus"
             ))
         .then(|| request.clone());
         let sending = idle.sender.try_send_request(request);
@@ -292,6 +314,7 @@ async fn send_small(
             failure => {
                 if failure.is_none() && let Some(peer) = &idle.route.1 {
                     service.note_peer_timeout(peer).await;
+                    pool.idle.lock().await.retain(|other| other.route != idle.route);
                 }
                 request = failure
                     .and_then(|r| r.err()?.take_message())
@@ -434,6 +457,23 @@ async fn handle(service: Arc<Network>, mut client: TcpStream, pool: Pool) -> Res
             }
         }
         let upstream = builder.body(Full::new(Bytes::from(body)))?;
+        let _permit = if service.reusable_route(&config).await.is_some_and(|route| route.1.is_some()) {
+            match tokio::time::timeout(Duration::from_secs(8), pool.requests.acquire()).await {
+                Ok(permit) => Some(permit?),
+                Err(_) => {
+                    // Nothing was sent upstream. Do not replay a delayed write.
+                    let body = r#"{"code":"relay_busy","message":"中转请求排队超时，请稍后重试","data":null}"#;
+                    let response = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    client.write_all(response.as_bytes()).await?;
+                    return Ok(());
+                }
+            }
+        } else {
+            None
+        };
         let (idle, response) = match send_small(&service, &pool, &config, &target, upstream).await {
             Ok(value) => value,
             Err(error) => return unavailable(&mut client, error, false).await,
@@ -480,27 +520,27 @@ async fn unavailable(client: &mut TcpStream, error: anyhow::Error, head: bool) -
 }
 
 pub async fn serve(service: Arc<Network>, listener: TcpListener) -> Result<()> {
-    let pool = Pool::default();
+    let pool = Arc::new(Upstreams {
+        idle: Mutex::new(Vec::new()),
+        requests: tokio::sync::Semaphore::new(crate::network::tunnel_capacity()),
+    });
     let mut changes = service.config_changes();
     let mut cleanup = tokio::time::interval(IDLE);
     loop {
         let pool = pool.clone();
+        // Backpressure stays in the bounded TCP backlog. Never accept a
+        // connection only to reset it because all local workers are busy.
+        let permit = service.local_slots.clone().acquire_owned().await?;
         let (client, _) = tokio::select! {
             accepted = listener.accept() => accepted?,
             _ = changes.changed() => {
-                pool.lock().await.take();
+                pool.idle.lock().await.clear();
                 continue;
             }
             _ = cleanup.tick() => {
-                let mut slot = pool.lock().await;
-                if slot.as_ref().is_some_and(|entry| entry.since.elapsed() >= IDLE) {
-                    slot.take();
-                }
+                pool.idle.lock().await.retain(|entry| entry.since.elapsed() < IDLE);
                 continue;
             }
-        };
-        let Ok(permit) = service.local_slots.clone().try_acquire_owned() else {
-            continue;
         };
         let service = service.clone();
         tokio::spawn(async move {

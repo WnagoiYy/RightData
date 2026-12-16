@@ -41,7 +41,7 @@ function InitialPassword({ id, value = '', onChange }: {
   </Space.Compact>;
 }
 
-export function UserEditor({ api, user, currentUser, onClose, onSaved, prefill }: { api: Api; user: User | 'new'; currentUser: User; onClose(): void; onSaved(): void | Promise<void>; prefill?: { fields: Record<string, string>; roleNames: string[] } }) {
+export function UserEditor({ api, user, currentUser, onClose, onSaved, prefill }: { api: Api; user: User | 'new'; currentUser: User; onClose(): void; onSaved(saved: User): void | Promise<void>; prefill?: { fields: Record<string, string>; roleNames: string[] } }) {
   const { message } = App.useApp();
   const [form] = Form.useForm();
   const [original, setOriginal] = useState<User>();
@@ -94,8 +94,8 @@ export function UserEditor({ api, user, currentUser, onClose, onSaved, prefill }
     if (!Object.keys(body).length) { onClose(); return; }
     setSaving(true); setError(undefined);
     try {
-      await api.request(isNew ? '/api/v1/users' : `/api/v1/users/${encodeURIComponent(original!.id)}`, { method: isNew ? 'POST' : 'PATCH', body });
-      message.success('用户资料已保存'); await onSaved(); onClose();
+      const saved = await api.request<User>(isNew ? '/api/v1/users' : `/api/v1/users/${encodeURIComponent(original!.id)}`, { method: isNew ? 'POST' : 'PATCH', body });
+      message.success('用户资料已保存'); await onSaved(saved); onClose();
     } catch (cause) { setError(cause); }
     finally { setSaving(false); }
   };

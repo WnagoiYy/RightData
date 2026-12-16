@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -269,6 +270,10 @@ type CollaborationSaveReq struct {
 }
 
 func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSaveReq) (*CollaborationItem, error) {
+	return c.save(ctx, r, nil)
+}
+
+func (c *CollaborationController) save(ctx context.Context, r *CollaborationSaveReq, images map[string]string) (*CollaborationItem, error) {
 	u, err := collaborationUser(ctx, r.Kind)
 	if err != nil {
 		return nil, err
@@ -355,6 +360,12 @@ func (c *CollaborationController) Save(ctx context.Context, r *CollaborationSave
 			item.Content = r.Content
 			if item.Title == "" || strings.TrimSpace(item.Content) == "" {
 				return nil, invalid
+			}
+			if len(images) > 0 || strings.Contains(item.Content, "rd-image/") || !create {
+				defer c.App.pruneDocumentImages(item.ID)
+				if err = c.App.stageDocumentImages(ctx, &item, images); err != nil {
+					return nil, err
+				}
 			}
 		case "transfer":
 			if !person(r.Assignee) || r.Assignee == u.ID {
@@ -532,6 +543,7 @@ type CollaborationFileReq struct {
 	Stage  string `json:"stage" in:"query"`
 }
 type CollaborationFileRes struct {
+	Mime string `json:"mime,omitempty"`
 	Data string `json:"data"`
 }
 
@@ -547,10 +559,17 @@ func (c *CollaborationController) File(ctx context.Context, r *CollaborationFile
 		return nil, Error(403, "forbidden", "无权读取附件")
 	}
 	var data []byte
-	if err = c.App.DB.QueryRowContext(ctx, "SELECT content FROM collaboration_files WHERE item_id=? AND stage=?", r.ID, r.Stage).Scan(&data); err != nil {
+	query := "SELECT content FROM collaboration_files WHERE item_id=? AND stage=?"
+	if r.Kind == "knowledge" {
+		if !strings.HasPrefix(r.Stage, "image:") || !strings.Contains(res.Items[0].Content, "rd-image/"+strings.TrimPrefix(r.Stage, "image:")) {
+			return nil, Error(404, "not_found", "图片不存在")
+		}
+		query = "SELECT content FROM rdattachments.main.document_images WHERE item_id=? AND stage=?"
+	}
+	if err = c.App.DB.QueryRowContext(ctx, query, r.ID, r.Stage).Scan(&data); err != nil {
 		return nil, err
 	}
-	return &CollaborationFileRes{Data: base64.StdEncoding.EncodeToString(data)}, nil
+	return &CollaborationFileRes{Data: base64.StdEncoding.EncodeToString(data), Mime: http.DetectContentType(data)}, nil
 }
 
 func writeCollaborationItem(ctx context.Context, tx *sql.Tx, item *CollaborationItem, kind, folder string, now time.Time) error {

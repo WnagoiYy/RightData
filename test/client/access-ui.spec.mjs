@@ -14,6 +14,67 @@ async function setup(page) {
   return control;
 }
 
+test('首次登录菜单加载失败可重试，成功后不再读取权限', async ({ page }) => {
+  const control = await setup(page);
+  control.pathErrors = new Map([['/api/v1/auth/me', { status: 502, message: '连接失败' }]]);
+  await page.goto('/#users');
+  await expect(page.getByText('暂时无法加载登录信息')).toBeVisible();
+  expect(control.requests.some(r => r.path === '/api/v1/users')).toBe(false);
+  control.pathErrors.clear();
+  await page.getByRole('button', { name: '重试', exact: true }).click();
+  await expect(page.getByRole('row').filter({ hasText: '业务用户' })).toBeVisible();
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect.poll(() => control.requests.filter(r => r.path === '/api/v1/users').length).toBe(2);
+  expect(control.requests.filter(r => r.path === '/api/v1/auth/me')).toHaveLength(2);
+});
+
+test('保存菜单权限不重载已打开的页面，重新登录才更新权限', async ({ page }) => {
+  const control = await setup(page);
+  await page.goto('/#users');
+  await expect(page.getByRole('row').filter({ hasText: '业务用户' })).toBeVisible();
+  await page.getByRole('menuitem', { name: '菜单权限', exact: true }).click();
+  await page.getByRole('checkbox', { name: '接口管理：业务查看员', exact: true }).check();
+  const count = () => control.requests.filter(r => r.path === '/api/v1/users').length;
+  const initial = count();
+  control.user.authzRevision = 'changed';
+  control.pathErrors = new Map([['/api/v1/users', { message: '中转连接暂不可用' }]]);
+  await page.getByRole('button', { name: '保存权限' }).click();
+  await expect(page.getByText('菜单权限已保存')).toBeVisible();
+  expect(control.requests.filter(r => r.path === '/api/v1/permission-menus')).toHaveLength(1);
+  expect(control.requests.filter(r => r.path === '/api/v1/auth/me')).toHaveLength(1);
+  await expect(page.getByRole('button', { name: '刷新权限和菜单' })).toHaveCount(0);
+  expect(count()).toBe(initial);
+  control.pathErrors.clear();
+  await page.getByRole('menuitem', { name: '用户管理', exact: true }).click();
+  await expect(page.getByRole('row').filter({ hasText: '业务用户' })).toBeVisible();
+  expect(count()).toBe(initial);
+  control.user.permissions = ['data.read'];
+  control.user.menuIds = ['page:data'];
+  await expect(page.getByRole('menuitem', { name: '用户管理', exact: true })).toBeVisible();
+  await page.locator('.user-button').hover();
+  await page.getByRole('menuitem', { name: /退出登录$/ }).click();
+  await page.getByLabel('账号或手机号', { exact: true }).fill('admin');
+  await page.getByLabel('密码', { exact: true }).fill('test-only');
+  await page.getByRole('button', { name: '登录', exact: true }).click();
+  await expect.poll(() => control.requests.filter(r => r.path === '/api/v1/auth/me').length).toBe(2);
+  await expect(page.getByRole('menuitem', { name: '用户管理', exact: true })).toHaveCount(0);
+});
+
+test('用户加载失败时可原位重试，刷新失败不误报空表', async ({ page }) => {
+  const control = await setup(page);
+  control.pathErrors = new Map([['/api/v1/users', { message: '中转连接暂不可用' }]]);
+  await page.goto('/#users');
+  await expect(page.getByText('用户列表加载失败')).toBeVisible();
+  control.pathErrors.clear();
+  await page.locator('.workspace-table').getByRole('button', { name: '重试' }).click();
+  const row = page.getByRole('row').filter({ hasText: '业务用户' });
+  await expect(row).toBeVisible();
+  control.pathErrors.set('/api/v1/users', { message: '刷新连接失败' });
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.getByText('刷新连接失败')).toBeVisible();
+  await expect(row).toBeVisible();
+});
+
 test('five admin entries and dedicated role assignment persist without changing account fields', async ({ page }) => {
   const control = await setup(page);
   Object.assign(control.users[1], { displayName: '陈文', position: '数据分析' });
@@ -193,7 +254,7 @@ test('动态目录继承授权，取消单个子项保留其他授权，不提�
   await expect.poll(() => control.configs.get('reader-role').body.menuIds).toEqual(['menu:b']);
 });
 
-test('explicit menu scope hides entries and refuses direct routes after live revocation', async ({ page }) => {
+test('explicit menu scope hides entries and refuses direct routes on next session', async ({ page }) => {
   const control = await installNativeMock(page,{permissions:['users.manage']});
   control.user.menuIds=['page:user-roles'];
   await page.goto('/#user-roles');
@@ -205,7 +266,52 @@ test('explicit menu scope hides entries and refuses direct routes after live rev
   await page.goto('/#user-roles');
   control.user.menuIds=[];
   control.user.authzRevision='revoked';
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await expect(page.getByRole('menuitem',{name:'用户角色',exact:true})).toBeVisible();
+  await page.reload();
   await expect(page.locator('.keep-alive-page:visible').getByText('无权访问此页面')).toBeVisible();
   await expect(page.getByRole('menuitem',{name:'用户角色',exact:true})).toHaveCount(0);
 });
+
+test('新增角色只写一次，不重读权限和后台列表，手动刷新失败保留角色', async ({ page }) => {
+  const control = await setup(page);
+  await page.goto('/#users');
+  await expect(page.getByRole('row').filter({ hasText: '业务用户' })).toBeVisible();
+  await page.getByRole('menuitem', { name: '角色管理', exact: true }).click();
+  await expect(page.getByText('业务查看员', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: '新增角色' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel('角色名称', { exact: true }).fill('新增测试角色');
+  control.user.authzRevision = 'changed';
+  control.pathErrors = new Map(['/api/v1/configs', '/api/v1/users'].map(path => [path, { status: 502, message: '中转连接失败' }]));
+  const before = control.requests.length;
+  await dialog.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.getByText('配置已保存')).toBeVisible();
+  await dialog.getByRole('button', { name: '取消', exact: true }).click();
+  const row = page.getByRole('row').filter({ hasText: '新增测试角色' });
+  await expect(row).toBeVisible();
+  expect(control.requests.slice(before).filter(r => r.path?.startsWith('/api/v1/configs') || r.path === '/api/v1/users').map(r => r.method)).toEqual(['PUT']);
+  expect(control.requests.filter(r => r.path === '/api/v1/auth/me')).toHaveLength(1);
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.getByText('中转连接失败')).toHaveCount(1);
+  await expect(row).toBeVisible();
+  control.pathErrors.set('/api/v1/configs', { status: 403, message: '无权访问' });
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.getByText('角色列表加载失败')).toBeVisible();
+  await expect(row).toHaveCount(0);
+  control.pathErrors.clear();
+  await page.locator('.workspace-table').getByRole('button', { name: '重试' }).click();
+  await expect(row).toBeVisible();
+});
+
+for (const [route, title] of [['menu-permissions','菜单权限'], ['user-roles','用户角色']]) {
+  test(title + '读取失败不显示空数据，可原位重试', async ({ page }) => {
+    const control = await setup(page);
+    control.pathErrors = new Map([['/api/v1/configs', { status: 502, message: '中转失败' }]]);
+    await page.goto('/#' + route);
+    await expect(page.getByText(title + '加载失败')).toBeVisible();
+    await expect(page.getByText('暂无角色，请先在角色管理中创建')).toHaveCount(0);
+    control.pathErrors.clear();
+    await page.locator('.workspace-table').getByRole('button', { name: '重试' }).click();
+    await expect(page.getByRole('columnheader').filter({ hasText: '业务查看员' }).first()).toBeVisible();
+  });
+}

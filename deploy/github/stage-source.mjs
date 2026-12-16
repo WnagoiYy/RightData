@@ -4,7 +4,7 @@ import { resolve, join, dirname } from 'node:path';
 const root = resolve('.');
 const destination = join(root, 'deploy/github/repository');
 const excludedNames = new Set(['node_modules', 'target', 'dist', 'dist-ssr', '__pycache__', '.git', '.idea', '.vscode', '.staging', '.playwright-cli']);
-const excludedPaths = ['client/test/results', 'deploy/artifacts', 'deploy/examples/dacp-daily', 'server/data', 'server/bin', 'server/runtime', 'server/manifest/output', 'client/src-tauri/gen', 'client/design', 'test/cache', 'test/plan', 'test/smoke/audit-snapshot', 'test/smoke/audit-snapshot-20261030', 'test/runtime', 'test/results', 'test/build', 'test/artifacts', 'test/doc', 'test/client/config-results', 'deploy/github/repository'];
+const excludedPaths = ['client/test/results', 'deploy/artifacts', 'deploy/examples/dacp-daily', 'server/data', 'server/bin', 'server/runtime', 'server/manifest/output', 'client/src-tauri/gen', 'client/design', 'test/cache', 'test/browser-cache', 'test/plan', 'test/smoke/audit-snapshot', 'test/smoke/audit-snapshot-20261030', 'test/runtime', 'test/results', 'test/build', 'test/artifacts', 'test/doc', 'test/client/config-results', 'deploy/github/repository'];
 const files = [];
 async function collect(relative) {
   for (const entry of await readdir(join(root, relative), { withFileTypes: true })) {

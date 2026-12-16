@@ -1,3 +1,4 @@
+import { TodoProvider } from './features/collaboration/TodoStore';
 import { ResourceSearch } from './components/ResourceSearch';
 import { CollaborationSettings } from './features/collaboration/Settings';
 import { onDemand } from './components/onDemand';
@@ -7,10 +8,10 @@ import { App as AntApp, Avatar, Input, Modal, Badge, Breadcrumb, Button, ConfigP
 import type { MenuProps, ThemeConfig } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
 import { groupIcon, pageIcon, resourceIcon } from './components/MenuIcons';
-import { SearchOutlined, NumberOutlined, TeamOutlined, ApiOutlined, LockOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined, ReloadOutlined, SettingOutlined, SyncOutlined, UserOutlined } from '@ant-design/icons';
+import { SearchOutlined, NumberOutlined, TeamOutlined, ApiOutlined, LockOutlined, LogoutOutlined, MenuFoldOutlined, MenuUnfoldOutlined, SettingOutlined, SyncOutlined, UserOutlined } from '@ant-design/icons';
 import { isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import { api, ApiError, errorMessage, hasPermission, native, type TransportState, type User } from './lib/api';
+import { api, errorMessage, hasPermission, native, type TransportState, type User } from './lib/api';
 import { beginStartup } from './lib/startup';
 import { ActivePage, AccountOverlay } from './lib/page-visibility';
 import { resourceLabel, groupDynamicMenus, allowedPages, isPrimaryPage, navGroups, pages, primaryPages, systemPageLabel, systemSettingsLabel, type DynamicMenu, type MenuResponse, type SystemMenu, type PageKey } from './lib/navigation';
@@ -41,6 +42,7 @@ const SystemSettingsPage = onDemand(async () => (await import('./features/config
 const ConfigWorkspace = onDemand(async () => (await import('./features/config/ConfigWorkspace')).ConfigWorkspace, pageLoading);
 const ResourceView = onDemand(async () => (await import('./features/config/ResourceView')).ResourceView, pageLoading);
 const ResourceSeries = lazy(async () => ({ default: (await import('./features/config/ResourceSeries')).ResourceSeries }));
+const PersonalTodos = onDemand(async () => (await import('./features/collaboration/PersonalTodos')).PersonalTodos, pageLoading);
 const Collaboration = onDemand(async () => (await import('./features/collaboration/Workspace')).Collaboration, pageLoading);
 const ScreenGallery = onDemand(async () => (await import('./features/config/ScreenGallery')).ScreenGallery, pageLoading);
 const UserEditor = onDemand(async () => (await import('./features/admin/UserEditor')).UserEditor, pageLoading);
@@ -59,7 +61,7 @@ const UpdateDialog = lazy(() => import('./components/UpdateDialog').then(module 
 // Only prepare local page code. Permission checks, API calls and workspace
 // state still belong to the mounted route.
 const pageModules: Record<PageKey, { preload: () => Promise<unknown> } | undefined> = {
-  'system-settings': SystemSettingsPage, knowledge: Collaboration, tasks: Collaboration, feedback: Collaboration, 'menu-requests': Collaboration, overview: undefined, screens: ScreenGallery, development: Development, 'collection-log': Development, collector: CollectorWorkspace, 'collector-log': WorkflowLogs,
+  'system-settings': SystemSettingsPage, todos: PersonalTodos, knowledge: Collaboration, tasks: Collaboration, feedback: Collaboration, 'menu-requests': Collaboration, overview: undefined, screens: ScreenGallery, development: Development, 'collection-log': Development, collector: CollectorWorkspace, 'collector-log': WorkflowLogs,
   data: DataWorkspace, 'table-info': TableInfoWorkspace, dacp: DacpWorkspace, import: ImportWorkspace,
   databases: DatabaseWorkspace, users: UsersWorkspace,
   'user-roles': UserRolesWorkspace, 'menu-permissions': MenuPermissionsWorkspace, connections: ConnectionsWorkspace,
@@ -156,7 +158,6 @@ function Application() {
   const [updating, setUpdating] = useState(startupUpdate);
   const [menus, setMenus] = useState<DynamicMenu[]>([]);
   const [systemMenus, setSystemMenus] = useState<SystemMenu[]>();
-  const [refreshingContext, setRefreshingContext] = useState(false);
   const [menusLoaded, setMenusLoaded] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [runtimeOpen, setRuntimeOpen] = useState(false);
@@ -179,12 +180,11 @@ function Application() {
   const contextRequest = useRef(0);
   const contextPending = useRef<Promise<void> | undefined>(undefined);
   const userRef = useRef(user); userRef.current = user;
-  const supportsSystemMenus = useRef(false);
   const navigate = useCallback((next: string) => {
     const proceed = () => { preparePage(next); window.location.hash = encodeURIComponent(next); setRoute(next); setDrawer(false); };
     if (next === readRoute() || window.dispatchEvent(new CustomEvent('rightdata:before-navigate', { cancelable: true, detail: { proceed } }))) proceed();
   }, []);
-  const clearSession = useCallback(() => { requestedScreen.current = undefined; contextRequest.current++; contextPending.current = undefined; setRefreshingContext(false); userRef.current = undefined; setUser(undefined); setMenus([]); setSystemMenus(undefined); supportsSystemMenus.current = false; setMenusLoaded(false); setKeptRoutes([]); setSearchOpen(false); setProfileOpen(false); setContextError(undefined); setRevision(value => value + 1); setPasswordOpen(false); navigate('overview'); }, [navigate]);
+  const clearSession = useCallback(() => { requestedScreen.current = undefined; contextRequest.current++; contextPending.current = undefined; userRef.current = undefined; setUser(undefined); setMenus([]); setSystemMenus(undefined); setMenusLoaded(false); setKeptRoutes([]); setSearchOpen(false); setProfileOpen(false); setContextError(undefined); setRevision(value => value + 1); setPasswordOpen(false); navigate('overview'); }, [navigate]);
   useEffect(() => {
     const resize = () => setMobile(window.innerWidth < 900);
     const change = () => setRoute(readRoute());
@@ -255,43 +255,39 @@ function Application() {
     try { await pending; }
     finally { if (warmConnection.current === pending) warmConnection.current = undefined; }
   }, []);
-  const refreshContext = useCallback(() => {
-    if (contextPending.current) return contextPending.current;
-    const pending = (async () => {
-    const before = userRef.current;
-    if (!before) return;
+  // Keep the navigation and permissions returned at sign-in for this session.
+  // Only a failed initial load can be retried. API authorization stays server-side.
+  const loadLoginContext = useCallback(() => {
+    const id = userRef.current?.id;
+    if (!id || contextPending.current) return;
+    setContextError(undefined);
     const request = ++contextRequest.current;
-    try {
-      const { navigation, ...current } = await api.request<User & { navigation?: MenuResponse }>(
-        '/api/v1/auth/me', { query: { includeMenus: 'true' } },
-      );
-      if (request !== contextRequest.current || userRef.current?.id !== before.id) return;
-      if (JSON.stringify(current.permissions) !== JSON.stringify(before.permissions) || current.authzRevision !== before.authzRevision || JSON.stringify(current.menuIds) !== JSON.stringify(before.menuIds)) {
-        setRevision(value => value + 1); setMenus([]); setSystemMenus([]); setMenusLoaded(false);
-      }
-      userRef.current = current; setUser(previous => JSON.stringify(previous) === JSON.stringify(current) ? previous : current);
-      const [transportState, nav] = await Promise.all([
-        native<TransportState>('transport_get_state'),
-        navigation ?? api.request<MenuResponse>('/api/v1/menus').catch(cause => {
-          if (cause instanceof ApiError && cause.status === 403 && !hasPermission(current.permissions, 'resources.read') && !supportsSystemMenus.current) return { items: [] } as MenuResponse;
-          throw cause;
-        }),
-      ]);
-      if (request !== contextRequest.current || userRef.current?.id !== before.id) return;
-      setState(transportState);
-      if (nav.systemItems !== undefined) supportsSystemMenus.current = true;
-      setMenus(previous => JSON.stringify(previous) === JSON.stringify(nav.items) ? previous : nav.items); setSystemMenus(previous => JSON.stringify(previous) === JSON.stringify(nav.systemItems) ? previous : nav.systemItems); setMenusLoaded(true); setContextError(undefined);
-    } catch (cause) { if (request === contextRequest.current && userRef.current?.id === before.id) { if (cause instanceof ApiError && cause.status === 403) { setMenus([]); setSystemMenus([]); setMenusLoaded(true); } setContextError(cause); } }
-    })();
-    setRefreshingContext(true);
+    const active = () => request === contextRequest.current && userRef.current?.id === id;
+    const pending = api.request<User & { navigation: MenuResponse }>(
+      '/api/v1/auth/me', { query: { includeMenus: 'true' } },
+    ).then(({ navigation, ...current }) => {
+      if (!active()) return;
+      if (current.id !== id || !Array.isArray(navigation?.items)) throw new Error('登录信息加载失败，请重试');
+      setMenus(navigation.items);
+      setSystemMenus(navigation.systemItems);
+      setUser(current);
+      setMenusLoaded(true);
+      setContextError(undefined);
+    }).catch(cause => {
+      if (!active()) return;
+      setContextError(cause);
+      if (contextPending.current === pending) contextPending.current = undefined;
+    });
     contextPending.current = pending;
-    void pending.finally(() => { if (contextPending.current === pending) { contextPending.current = undefined; setRefreshingContext(false); } });
-    return pending;
   }, []);
-  useEffect(() => {
-    if (!user) return;
-    void refreshContext();
-  }, [user?.id, refreshContext]);
+  useEffect(() => { if (user) loadLoginContext(); }, [user?.id, loadLoginContext]);
+
+  const updateProfile = useCallback((saved: User) => {
+    const { displayName, phone, email, company, department, section, position } = saved;
+    setUser(current => current?.id === saved.id
+      ? { ...current, displayName, phone, email, company, department, section, position }
+      : current);
+  }, []);
   useEffect(() => {
     setKeptRoutes(current => current.includes(route) ? current : [...current, route]);
   }, [route]);
@@ -314,7 +310,7 @@ function Application() {
       }).catch(cause => { if (version === startupVersion.current) { setUser(undefined); setBootError(cause); setBooting(false); } });
     } else {
       setBooting(false);
-      if (!next.session.authenticated) clearSession(); else if (next.session.user) setUser(next.session.user);
+      if (!next.session.authenticated) clearSession(); else if (!user && next.session.user) setUser(next.session.user);
     }
   };
   const openConnectionSettings = () => {
@@ -448,7 +444,9 @@ function Application() {
     }, 0);
     return () => { active = false; window.clearTimeout(start); };
   }, [startupUpdate, notification]);
-  const contextBlocked = contextError instanceof ApiError && contextError.status === 403;
+  const contextBlocked = !!contextError;
+  const loginFailure = contextBlocked && <Result status="warning" title="暂时无法加载登录信息"
+    subTitle={errorMessage(contextError)} extra={<Button onClick={loadLoginContext} aria-label="重试">重试</Button>} />;
   const renderRoute = useCallback<RouteRenderer>((pageRoute, active) => {
     if (!user) return null;
     const props = { api, permissions: user.permissions, taskScope: state?.settings.serverUrl ? `${state.settings.serverUrl.replace(/\/+$/, '')}:${user.id}` : undefined };
@@ -459,9 +457,10 @@ function Application() {
     if (isAdmin && pageRoute === 'collaboration-settings') return <CollaborationSettings api={api} />;
     if (!accessible.has(pageRoute as PageKey)) return <Result status="403" title="无权访问此页面" extra={accessible.size ? <Button onClick={() => navigate([...accessible][0])}>返回工作台</Button> : undefined} />;
     switch (pageRoute) {
+      case 'todos': return <PersonalTodos active={active} />;
       case 'knowledge': case 'tasks': case 'feedback': case 'menu-requests': return <Collaboration api={api} page={pageRoute} user={user} />;
       case 'system-settings': return <SystemSettingsPage />;
-      case 'overview': return <Overview api={api} menus={menus} preparePage={preparePage} reserveAssistantSpace={agentAllowed} refreshContext={refreshContext} navigate={navigate} openScreen={id => { requestedScreen.current = id; navigate('screens'); }} />;
+      case 'overview': return <Overview api={api} menus={menus} preparePage={preparePage} reserveAssistantSpace={agentAllowed} navigate={navigate} openScreen={id => { requestedScreen.current = id; navigate('screens'); }} />;
       case 'screens': return <ScreenGallery api={api} permissions={user.permissions} requestedScreen={requestedScreen} />;
       case 'data': return <DataWorkspace {...props} />;
       case 'table-info': return <TableInfoWorkspace api={api} />;
@@ -471,9 +470,9 @@ function Application() {
       case 'development': case 'collection-log': return <Development key={pageRoute} api={api} logsOnly={pageRoute === 'collection-log'} />;
       case 'collector': return <CollectorWorkspace api={api} permissions={user.permissions} />;
       case 'collector-log': return <WorkflowLogs />;
-      case 'users': return <UsersWorkspace api={api} currentUser={user} onChanged={refreshContext} />;
-      case 'user-roles': return <UserRolesWorkspace api={api} currentUser={user} onChanged={() => void refreshContext()} />;
-      case 'menu-permissions': return <MenuPermissionsWorkspace api={api} systemMenus={systemMenus} onChanged={() => void refreshContext()} />;
+      case 'users': return <UsersWorkspace api={api} currentUser={user} onChanged={updateProfile} />;
+      case 'user-roles': return <UserRolesWorkspace api={api} currentUser={user} />;
+      case 'menu-permissions': return <MenuPermissionsWorkspace api={api} systemMenus={systemMenus} />;
       case 'connections': return <ConnectionsWorkspace api={api} />;
       case 'files': return <FilesWorkspace {...props} user={user} />;
       case 'mcp': return <McpWorkspace revision={revision} />;
@@ -481,7 +480,7 @@ function Application() {
       case 'online-links': return <OnlineLinksWorkspace api={api} user={user} permissions={user.permissions} active={active} />;
       case 'reports': case 'dashboards': case 'bulletins': case 'menus': case 'queries': case 'roles': case 'screen-resources': {
         const kinds = { reports: 'report', dashboards: 'dashboard', bulletins: 'bulletin', menus: 'menu', queries: 'query', roles: 'role', 'screen-resources': 'screen' } as const;
-        return <ConfigWorkspace api={api} kind={kinds[pageRoute]} historyScope={state?.settings.serverUrl ? `${state.settings.serverUrl.replace(/\/+$/, '')}:${user.id}` : undefined} onChanged={() => void refreshContext()} onOpenResource={(resource, previewParams) => {
+        return <ConfigWorkspace api={api} kind={kinds[pageRoute]} historyScope={state?.settings.serverUrl ? `${state.settings.serverUrl.replace(/\/+$/, '')}:${user.id}` : undefined} onOpenResource={(resource, previewParams) => {
           void native('preview_open', { request: { resourceId: resource.id, title: resource.name, draft: resource, params: previewParams } })
             .catch(cause => notification.error({ title: `无法打开「${resource.name}」`, description: errorMessage(cause) }));
         }} />;
@@ -489,7 +488,7 @@ function Application() {
       case 'access-log': case 'relay-log': case 'query-log': case 'import-log': case 'export-log': return <LogsWorkspace api={api} permissions={user.permissions} category={pageRoute.replace('-log', '') as 'access' | 'relay' | 'query' | 'import' | 'export' | 'collector'} />;
       default: return null;
     }
-  }, [isAdmin, user, state, resourceForRoute, menusLoaded, resourceHeader, agentAllowed, accessible, navigate, menus, refreshContext, systemMenus, revision, notification]);
+  }, [isAdmin, user, state, resourceForRoute, menusLoaded, resourceHeader, agentAllowed, accessible, navigate, menus, updateProfile, systemMenus, revision, notification]);
   const content = previewId
     ? user && (hasPermission(user.permissions, 'config.write') ? <PreviewWindow api={api} /> : <Result status="403" title="无权预览此资源" />)
     : null;
@@ -513,8 +512,8 @@ function Application() {
   const menu = <Menu mode="inline" inlineIndent={12} items={menuItems} selectedKeys={[route]} openKeys={openMenus} onOpenChange={changeOpenMenus} onClick={({ key }) => navigate(key)} className="side-menu" />;
   return <>
     {updating ? <div className="app-loading" role="status"><Spin size="large" /><span>正在处理客户端更新…</span></div> : booting ? <div className="app-loading" role="status"><Spin size="large" /><span>{slowBoot ? '连接耗时较长，正在恢复登录…' : '正在恢复登录…'}</span></div> : !user ? <Login onLogin={current => void loggedIn(current).catch(cause => message.error(errorMessage(cause)))} initialError={bootError} beforeLogin={beforeLogin} /> : previewId ? <ConfigProvider theme={contentTheme}>
-      <main className="preview-main" style={contentTypography}><Suspense fallback={<Spin />}><PageBoundary key={`preview:${revision}`}>{contextBlocked ? <Failure error={contextError} retry={() => void refreshContext()} /> : content}</PageBoundary></Suspense></main>
-    </ConfigProvider> : <AgentPageProvider key={`${state?.settings.serverUrl.replace(/\/+$/, '') || ''}:${user.id}`}><Layout hasSider={showSidebar} className="app-shell">
+      <main className="preview-main" style={contentTypography}><Suspense fallback={<Spin />}><PageBoundary key={`preview:${revision}`}>{contextBlocked ? loginFailure : menusLoaded ? content : <Spin />}</PageBoundary></Suspense></main>
+    </ConfigProvider> : <AgentPageProvider key={`${state?.settings.serverUrl.replace(/\/+$/, '') || ''}:${user.id}`}><TodoProvider enabled={!contextBlocked && accessible.has('todos')} userId={user.id} open={() => navigate('todos')}><Layout hasSider={showSidebar} className="app-shell">
       <McpExports key={user.id} />
       {showSidebar && <Layout.Sider theme="light" width={212} collapsedWidth={64} collapsed={collapsed && !embedded} className="app-sider"><button type="button" className="brand" aria-label="返回系统概览" disabled={!accessible.has('overview')} onClick={() => navigate('overview')}><img src={logo} alt="" />{(!collapsed || embedded) && <span>贵州权益数据平台</span>}</button>{menu}</Layout.Sider>}
       <Drawer className="mobile-menu-drawer" title="贵州权益数据平台" placement="left" size={260} open={drawer} onClose={() => setDrawer(false)} styles={{ body: { padding: 0 } }}>{menu}</Drawer>
@@ -522,7 +521,6 @@ function Application() {
       {!embedded && <Layout.Header className="app-header"><Space size={12}>{menuToggle}<div className="app-header-location"><Breadcrumb items={[{ title: '工作台' }, { title: pageTitle }]} /></div></Space><div ref={setResourceHeader} className="resource-header-slot" /><Space size={14}>
         {agentAllowed && route === 'menu-permissions' && <span ref={setAgentLaunchTarget} />}
         {(resources.size > 0 || accessible.has('screens')) && <Button type="text" icon={<SearchOutlined />} title="搜索资源" aria-label="搜索资源" onClick={() => setSearchOpen(true)} />}
-        <Button type="text" icon={<ReloadOutlined />} title="刷新权限和菜单" aria-label="刷新权限和菜单" loading={refreshingContext} onClick={() => void refreshContext()} />
         <Button className="connection-button" type="text" onClick={openConnectionSettings}><Badge status={state?.connection.ready ? 'success' : 'default'} />{state?.connection.ready ? state.connection.mode === 'peer' ? '节点中转' : '内网直连' : '连接设置'}</Button>
         <Dropdown trigger={['hover', 'click']} menu={{
           items: [
@@ -548,14 +546,14 @@ function Application() {
       </Space></Layout.Header>}
       <ConfigProvider theme={contentTheme}>
         <Layout.Content className={`app-content${route === 'dacp' ? ' dacp-content' : ''}`} style={contentTypography}>
-          <Failure error={contextError} retry={() => void refreshContext()} />
+          {loginFailure}
           <AccountOverlay.Provider value={drawer || searchOpen || runtimeOpen || profileOpen || settingsOpen || passwordOpen || updatesOpen}>
             {!contextBlocked && visibleRoutes.map(pageRoute => <WorkspacePage key={pageRoute} pageRoute={pageRoute} active={pageRoute === route} revision={revision} renderRoute={renderRoute} />)}
           </AccountOverlay.Provider>
         </Layout.Content>
       </ConfigProvider></Layout>
-      {agentAllowed && !contextBlocked && <Suspense fallback={null}><AgentEntry hideLauncher={embedded} route={route} title={pageTitle} launchTarget={agentLaunchTarget} enabled onAccessChanged={refreshContext} onOpenWorkflow={accessible.has('collector') && hasPermission(user.permissions, 'data.write') ? () => navigate('collector') : undefined} /></Suspense>}
-    </Layout></AgentPageProvider>}
+      {agentAllowed && !contextBlocked && <Suspense fallback={null}><AgentEntry hideLauncher={embedded} route={route} title={pageTitle} launchTarget={agentLaunchTarget} enabled onOpenWorkflow={accessible.has('collector') && hasPermission(user.permissions, 'data.write') ? () => navigate('collector') : undefined} /></Suspense>}
+    </Layout></TodoProvider></AgentPageProvider>}
     {searchOpen && user && !contextBlocked && <ResourceSearch menus={menus} screens={accessible.has('screens')} onClose={() => setSearchOpen(false)}
       onSelect={item => {
         setSearchOpen(false);
@@ -569,7 +567,7 @@ function Application() {
       {runtime.error ? <Space>{runtime.error}<Button onClick={loadRuntime}>重试</Button></Space> : !runtime.version ? <span>正在准备 DuckDB 和扩展…</span> :
         <div style={{display:'grid',gap:12}}><strong>DuckDB　v{runtime.version}</strong>{runtime.loaded?.map(file => <span key={file}>{file}　已加载</span>)}<Input readOnly value={runtime.path} aria-label="组件目录" /><Button onClick={loadRuntime}>重新加载</Button></div>}
     </Modal>}
-    {profileOpen && user && <Suspense fallback={null}><UserEditor api={api} user={user} currentUser={user} onClose={() => setProfileOpen(false)} onSaved={refreshContext} /></Suspense>}
+    {profileOpen && user && <Suspense fallback={null}><UserEditor api={api} user={user} currentUser={user} onClose={() => setProfileOpen(false)} onSaved={updateProfile} /></Suspense>}
     {settingsOpen && <Suspense fallback={null}><ConnectionDialog open state={state} onClose={() => setSettingsOpen(false)} onChange={connectionChanged} beforeChange={booting ? () => beginStartup().then(() => {}, () => {}) : undefined} /></Suspense>}
     {updatesOpen && <Suspense fallback={null}><UpdateDialog open onClose={() => setUpdatesOpen(false)} /></Suspense>}
     {passwordOpen && <PasswordDialog busy={passwordBusy} onCancel={() => setPasswordOpen(false)} onSubmit={changePassword} />}

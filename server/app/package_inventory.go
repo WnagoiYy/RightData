@@ -59,7 +59,7 @@ func writeInventory(out io.Writer, records []dataFileRecord) error {
 		if !r.CreatedAt.IsZero() {
 			created = r.CreatedAt.Format(time.RFC3339)
 		}
-		kind := map[string]string{"system": "系统库", "business": "业务库", "log": "日志库"}[r.Kind]
+		kind := map[string]string{"system": "系统库", "business": "业务库", "log": "日志库", "attachments": "附件库"}[r.Kind]
 		if err = row(r.Name, r.DatabaseName, kind, r.Password, strings.Join(names, "、"), r.Remark, strconv.FormatInt(r.Size, 10), created, r.ID, r.Path, r.OwnerID); err != nil {
 			return err
 		}

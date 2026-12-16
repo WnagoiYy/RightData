@@ -147,6 +147,16 @@ pub struct UpdateManager {
 
 impl UpdateManager {
     pub fn from_build(staging_dir: PathBuf) -> Self {
+        #[cfg(windows)]
+        if let Ok(files) = std::fs::read_dir(&staging_dir) {
+            for file in files.flatten() {
+                if file.file_name().to_str().and_then(|s| s.strip_prefix("restart-")?.strip_suffix(".exe"))
+                    .is_some_and(|s| uuid::Uuid::parse_str(s).is_ok()) {
+                    // Running watchers are locked by Windows until the next launch.
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+        }
         let default_url =
             format!("{DEFAULT_PUBLIC_UPDATE_ROOT}/latest-{MANIFEST_VARIANT}{PLATFORM}-{ARCH}.json");
         Self::new_with_github(
@@ -313,6 +323,28 @@ impl UpdateManager {
         ))
     }
 
+    async fn cached_package(&self, manifest: &UpdateManifest, key: &PublicKey) -> Option<PathBuf> {
+        let mut entries = tokio::fs::read_dir(&self.staging_dir).await.ok()?;
+        let prefix = format!("rightdata-update-{}-", manifest.version);
+        let suffix = format!(".{INSTALLER_EXTENSION}");
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name();
+            let Some(id) = name.to_str().and_then(|s| s.strip_prefix(&prefix))
+                .and_then(|s| s.strip_suffix(&suffix)) else { continue };
+            if uuid::Uuid::parse_str(id).is_err()
+                || !entry.file_type().await.is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            if entry.metadata().await.is_ok_and(|m| m.len() == manifest.size)
+                && verify_file(key, manifest, &path).await.is_ok() {
+                return Some(path);
+            }
+            self.record("cache_rejected", format_args!("version={}", manifest.version));
+        }
+        None
+    }
+
     pub async fn download(
         &self,
         internal_context: impl Future<Output = Result<InternalUpdateContext>>,
@@ -334,6 +366,12 @@ impl UpdateManager {
                 "未配置可信更新发布公钥，不能下载或安装更新",
             )
         })?;
+        if let Some(path) = self.cached_package(&pending.manifest, trusted_key).await {
+            self.state.lock().await.verified = Some(VerifiedUpdate { pending, path });
+            self.record("cache_verified", format_args!("version={version}"));
+            on_progress(100);
+            return Ok(UpdateDownloadResult { verified: true, version: version.to_owned() });
+        }
         let internal = if pending.source == UpdateSource::Internal {
             let (client, _, token) = internal_context.await?;
             let token = token.filter(|value| !value.is_empty()).ok_or_else(|| {
@@ -485,7 +523,7 @@ impl UpdateManager {
                 let m = &verified.pending.manifest;
                 let mut pipe = crate::network_service::install_signed_update(&verified.path, &m.version, m.size, &m.signature, &m.sha256).await?;
                 self.record("service_verified", format_args!("version={version}"));
-                let mut watcher = launch_restart_watcher(version, &self.staging_dir.join("update.log")).await?;
+                let mut watcher = launch_restart_watcher(version, self).await?;
                 let pid = watcher.id().ok_or_else(|| update_install_error("update_restart_failed", "重启程序已退出"))?;
                 if pipe.write_u8(1).await.is_err() {
                     let _ = watcher.kill().await;
@@ -659,28 +697,59 @@ impl UpdateManager {
 }
 
 #[cfg(windows)]
-async fn launch_restart_watcher(version: &str, log: &Path) -> Result<tokio::process::Child> {
+async fn launch_restart_watcher(version: &str, manager: &UpdateManager) -> Result<tokio::process::Child> {
+    use std::{io::{Read, Write}, os::windows::fs::OpenOptionsExt, process::Stdio};
     use tokio::io::{AsyncBufReadExt, BufReader};
-    use std::process::Stdio;
-    let failure = || update_install_error("update_restart_failed", "无法启动更新重启程序");
-    let exe = std::env::current_exe().map_err(|_| failure())?;
-    let shell = PathBuf::from(std::env::var_os("SystemRoot").ok_or_else(failure)?)
-        .join("System32/WindowsPowerShell/v1.0/powershell.exe");
-    let mut child = tokio::process::Command::new(shell)
-        .args(["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-            include_str!("../../../deploy/windows/restart-after-update.ps1")])
-        .env("RIGHTDATA_RESTART_PARENT", std::process::id().to_string())
-        .env("RIGHTDATA_RESTART_VERSION", version)
-        .env("RIGHTDATA_RESTART_EXE", exe)
-        .env("RIGHTDATA_RESTART_LOG", log)
-        .creation_flags(0x08000000)
-        .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|_| failure())?;
-    let mut output = BufReader::new(child.stdout.take().ok_or_else(failure)?).lines();
-    match tokio::time::timeout(Duration::from_secs(12), output.next_line()).await {
-        Ok(Ok(Some(line))) if line == "ready" => Ok(child),
-        _ => { let _ = child.kill().await; Err(failure()) }
+    const IMAGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/restart.exe"));
+    let path = manager.staging_dir.join(format!("restart-{}.exe", uuid::Uuid::new_v4()));
+    let failure = |stage: &str, e: std::io::Error| {
+        manager.record("restart_failed", format_args!("version={version} stage={stage} error={e}"));
+        update_install_error("update_restart_failed", "更新重启程序未就绪，请查看更新日志")
+    };
+    let _guard = (|| -> std::io::Result<_> {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&path)?;
+        file.write_all(IMAGE)?;
+        drop(file);
+        // Prevent replacement while Windows opens the verified embedded image.
+        let mut file = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path)?;
+        let mut bytes = vec![0; IMAGE.len()];
+        file.read_exact(&mut bytes)?;
+        if bytes != IMAGE || file.metadata()?.len() != IMAGE.len() as u64 {
+            return Err(std::io::Error::other("helper image mismatch"));
+        }
+        Ok(file)
+    })().map_err(|e| failure("prepare", e))?;
+    // The existing service waits up to 20 seconds for commit. Never retry the commit.
+    for attempt in 1..=2 {
+        let mut child = match tokio::process::Command::new(&path)
+            .arg(std::process::id().to_string()).arg(version)
+            .current_dir(&manager.staging_dir)
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null())
+            .spawn() {
+            Ok(child) => child,
+            Err(e) if attempt == 1 && e.raw_os_error() == Some(32) => {
+                manager.record("restart_retry", "sharing violation");
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            Err(e) => return Err(failure("spawn", e)),
+        };
+        let mut output = BufReader::new(child.stdout.take().unwrap()).lines();
+        let reason = match tokio::time::timeout(Duration::from_secs(7), output.next_line()).await {
+            Ok(Ok(Some(line))) if line == "ready" => {
+                manager.record("native_restart_ready", format_args!("version={version} attempt={attempt}"));
+                return Ok(child);
+            }
+            Ok(Ok(_)) => std::io::Error::other("no ready signal"),
+            Ok(Err(e)) => e,
+            Err(_) => std::io::ErrorKind::TimedOut.into(),
+        };
+        let _ = child.kill().await;
+        if attempt == 2 { return Err(failure("handshake", reason)); }
+        manager.record("restart_retry", format_args!("version={version} error={reason}"));
     }
+    unreachable!()
 }
 
 #[cfg(windows)]
@@ -1430,6 +1499,36 @@ mod tests {
             download_url: download_url.into(),
             notes: None,
         }
+    }
+
+    #[tokio::test]
+    async fn reuse_signed_package_after_restart_and_reject_invalid_cache() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target")
+            .join(format!("update-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(format!("rightdata-update-1.2.3-{}.{INSTALLER_EXTENSION}", uuid::Uuid::new_v4()));
+        std::fs::write(dir.join(".download-test.part"), b"test").unwrap();
+        let manager = UpdateManager::new(dir.clone(), Some(TEST_KEY), None);
+        let key = manager.trusted_key.as_ref().unwrap();
+        let mut manifest = test_manifest("https://example.invalid/package");
+        assert!(manager.cached_package(&manifest, key).await.is_none());
+        for data in [b"tes".as_slice(), b"Test"] {
+            std::fs::write(&path, data).unwrap();
+            assert!(manager.cached_package(&manifest, key).await.is_none());
+        }
+        std::fs::write(&path, b"test").unwrap();
+        manifest.signature.clear();
+        assert!(manager.cached_package(&manifest, key).await.is_none());
+        manifest.signature = TEST_SIGNATURE.into();
+        manager.state.lock().await.pending = Some(PendingUpdate {
+            download_url: Url::parse(&manifest.download_url).unwrap(),
+            manifest, source: UpdateSource::Internal, current_version: "1.2.2".into(),
+        });
+        let result = manager.download(async { panic!("unexpected network access") },
+            "1.2.3", |progress| assert_eq!(progress, 100)).await.unwrap();
+        assert!(result.verified);
+        assert_eq!(manager.state.lock().await.verified.as_ref().unwrap().path, path);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -1,7 +1,7 @@
 import type { User } from './api';
 import { hasPermission } from './api';
 
-export type PageKey = 'system-settings' | 'knowledge' | 'tasks' | 'feedback' | 'menu-requests' | 'overview' | 'screens' | 'screen-resources' | 'users' | 'roles' | 'user-roles' | 'menu-permissions' | 'connections' | 'reports' | 'dashboards' | 'menus' | 'bulletins' | 'queries' | 'files' | 'mcp' | 'docs' | 'online-links' | 'data' | 'table-info' | 'dacp' | 'import' | 'databases' | 'development' | 'collection-log' | 'collector' | 'access-log' | 'relay-log' | 'query-log' | 'import-log' | 'export-log' | 'collector-log';
+export type PageKey = 'system-settings' | 'todos' | 'knowledge' | 'tasks' | 'feedback' | 'menu-requests' | 'overview' | 'screens' | 'screen-resources' | 'users' | 'roles' | 'user-roles' | 'menu-permissions' | 'connections' | 'reports' | 'dashboards' | 'menus' | 'bulletins' | 'queries' | 'files' | 'mcp' | 'docs' | 'online-links' | 'data' | 'table-info' | 'dacp' | 'import' | 'databases' | 'development' | 'collection-log' | 'collector' | 'access-log' | 'relay-log' | 'query-log' | 'import-log' | 'export-log' | 'collector-log';
 export type NavEntry = { key: PageKey; label: string; permission?: string };
 export const primaryPages: NavEntry[] = [
   { key: 'overview', label: '系统概览' },
@@ -11,7 +11,7 @@ export const isPrimaryPage = (key: string | undefined) => primaryPages.some(page
 
 export const navGroups: { key: string; label: string; groups: { key: string; label: string; entries: NavEntry[] }[] }[] = [
   { key: 'system', label: '权限与系统', groups: [
-    { key: 'collaboration', label: '协作事务', entries: [{ key: 'knowledge', label: '系统文档' }, { key: 'tasks', label: '任务系统' }, { key: 'feedback', label: '问题反馈' }, { key: 'menu-requests', label: '菜单申请' }] },
+    { key: 'collaboration', label: '协作事务', entries: [{ key: 'todos', label: '个人待办' }, { key: 'knowledge', label: '系统文档' }, { key: 'tasks', label: '任务系统' }, { key: 'feedback', label: '问题反馈' }, { key: 'menu-requests', label: '菜单申请' }] },
     { key: 'admin', label: '权限管理', entries: [{ key: 'users', label: '用户管理', permission: 'users.manage' }, { key: 'roles', label: '角色管理', permission: 'users.manage' }, { key: 'user-roles', label: '用户角色', permission: 'users.manage' }, { key: 'menus', label: '菜单管理', permission: 'config.write' }, { key: 'menu-permissions', label: '菜单权限', permission: 'users.manage' }] },
     { key: 'config', label: '应用配置', entries: [
       { key: 'screen-resources', label: '大屏配置', permission: 'config.write' },

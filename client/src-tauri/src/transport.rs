@@ -25,6 +25,7 @@ const MAX_AUTH_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 #[derive(Debug)]
 struct RuntimeState {
     login_generation: u64,
+    login_navigation: Option<ApiResponse>,
     settings: ConnectionSettings,
     connection: ConnectionStatus,
     session: Option<StoredSession>,
@@ -36,6 +37,7 @@ pub struct AppState {
     settings_explicit: AtomicBool,
     network_service_initialized: OnceCell<()>,
     inner: Mutex<RuntimeState>,
+    navigation_lock: Mutex<()>,
     probe_lock: Mutex<()>,
     refresh_lock: Mutex<()>,
 }
@@ -160,10 +162,12 @@ impl AppState {
             network_service_initialized: OnceCell::new(),
             inner: Mutex::new(RuntimeState {
                 login_generation: 0,
+                login_navigation: None,
                 settings,
                 connection: ConnectionStatus::default(),
                 session,
             }),
+            navigation_lock: Mutex::new(()),
             probe_lock: Mutex::new(()),
             refresh_lock: Mutex::new(()),
         })
@@ -415,6 +419,7 @@ impl AppState {
             self.storage.delete_session()?;
         }
         state.login_generation += 1;
+        state.login_navigation = None;
         state.session = Some(session);
         Ok(AuthResult {
             authenticated: true,
@@ -499,6 +504,39 @@ impl AppState {
             logged_out: true,
             remote_revoked,
         })
+    }
+
+    // All WebViews share one navigation snapshot until sign-out. Never use
+    // this snapshot to authorize API calls or persist it in session storage.
+    pub async fn webview_request(&self, input: ApiRequestInput) -> Result<ApiResponse> {
+        if input.method != "GET" || input.path != "/api/v1/auth/me"
+            || input.query.len() != 1 || !input.query.get("includeMenus").is_some_and(|v| v == "true")
+        {
+            return self.api_request(input).await;
+        }
+        let generation = self.inner.lock().await.login_generation;
+        let _guard = self.navigation_lock.lock().await;
+        {
+            let state = self.inner.lock().await;
+            if state.session.is_none() || state.login_generation != generation {
+                return Err(unauthenticated());
+            }
+            if let Some(snapshot) = &state.login_navigation {
+                return Ok(snapshot.clone());
+            }
+        }
+        let response = self.api_request(input).await?;
+        let mut state = self.inner.lock().await;
+        if state.login_generation != generation {
+            return Err(unauthenticated());
+        }
+        if response.data.pointer("/data/navigation/items").is_some_and(Value::is_array)
+            && response.data["code"] == "ok"
+            && state.session.as_ref().is_some_and(|s| s.user["id"].is_string() && s.user["id"] == response.data["data"]["id"])
+        {
+            state.login_navigation = Some(response.clone());
+        }
+        Ok(response)
     }
 
     pub async fn api_request(&self, input: ApiRequestInput) -> Result<ApiResponse> {
@@ -813,6 +851,7 @@ fn state_to_view(state: &RuntimeState) -> TransportStateView {
 
 fn clear_session_locked(storage: &Storage, state: &mut RuntimeState) -> Result<()> {
     state.login_generation += 1;
+    state.login_navigation = None;
     if let Some(mut session) = state.session.take() {
         session.clear_secrets();
     }
@@ -1282,6 +1321,49 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn login_navigation_is_shared_until_logout() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/runtime").join(uuid::Uuid::new_v4().to_string());
+        let state = AppState::new(root.clone()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let make_session = || StoredSession {
+            server_url: url.clone(), access_token: "test".into(), refresh_token: "test".into(),
+            access_expires_at_ms: now_ms() + 600_000, user: serde_json::json!({"id":"a"}), remember: false,
+        };
+        {
+            let mut runtime = state.inner.lock().await;
+            runtime.settings.server_url = url.clone();
+            runtime.connection.mode = ConnectionMode::Direct;
+            runtime.connection.ready = true;
+        }
+        state.set_test_session(make_session()).await;
+        let serve = tokio::spawn(async move {
+            for version in [1, 2] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = read_request_headers(&mut socket).await;
+                let body = serde_json::json!({"code":"ok","data":{"id":"a","authzRevision":version,"navigation":{"items":[]}}}).to_string();
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let read = || state.webview_request(ApiRequestInput {
+            method: "GET".into(), path: "/api/v1/auth/me".into(),
+            query: BTreeMap::from([("includeMenus".into(), "true".into())]),
+            headers: BTreeMap::new(), body: None, timeout_ms: Some(3000), idempotency_key: None,
+        });
+        let (a,b) = tokio::join!(read(), read());
+        assert_eq!(a.unwrap().data["data"]["authzRevision"], 1);
+        assert_eq!(b.unwrap().data["data"]["authzRevision"], 1);
+        state.clear_session().await.unwrap();
+        assert!(read().await.is_err());
+        state.set_test_session(make_session()).await;
+        assert_eq!(read().await.unwrap().data["data"]["authzRevision"], 2);
+        serve.await.unwrap();
+        drop(state);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn gateway_errors_keep_http_status_even_with_empty_or_html_bodies() {

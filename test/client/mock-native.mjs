@@ -278,12 +278,11 @@ export async function installNativeMock(page, options = {}) {
       if (control.requestHandlers?.has(path)) data = await control.requestHandlers.get(path)(input);
       else if (path === '/api/v1/overview') data = { counts: { connections: 0, reports: 0, users: 1, dashboards: 0, bulletins: 0, screens: 0 }, days: Array.from({ length: 7 }, (_, i) => ({ date: '2026-12-0' + (i + 1), users: 0, reports: 0 })), items: [] };
       else if (control.docsAssets?.has(path)) data = control.docsAssets.get(path);
-      else if (path === '/api/v1/auth/me') data = input.query?.includeMenus === 'true' && control.navigation
-        ? { ...user, navigation: control.navigation } : user;
-      else if (path === '/api/v1/menus') {
+      else if (path === '/api/v1/auth/me' || path === '/api/v1/menus') {
         const items = [...control.configs.values()].filter(config => config.kind === 'menu' && !config.body.system).map(config => ({ id: config.id, name: config.name, ...config.body }));
         const system = [...control.configs.values()].filter(config => config.kind === 'menu' && config.body.system && config.body.enabled !== false).map(config => ({ id: config.id, name: config.name, ...config.body }));
         data = { items, ...(Object.hasOwn(control, 'systemItems') ? { systemItems: control.systemItems } : control.systemNavigation ? { systemItems: system } : {}) };
+        if (path === '/api/v1/auth/me') data = input.query?.includeMenus === 'true' ? { ...user, navigation: control.navigation || data } : user;
       }
       else if (path === '/api/v1/screens') {
         const items = [...control.configs.values()].filter(item => item.kind === 'screen' && item.body.enabled).map(({id,name}) => ({id,name}));

@@ -37,6 +37,7 @@ type App struct {
 	tableCatalogMu      sync.Mutex
 	tableCatalogPending sync.Map
 	folderMu            sync.Mutex
+	todoMu              sync.Mutex
 	authMu              sync.RWMutex
 	profileLocks        [32]sync.Mutex
 	grants              grantMemo

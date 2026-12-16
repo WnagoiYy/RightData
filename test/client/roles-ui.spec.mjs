@@ -20,6 +20,8 @@ test('role assignments stay separate from inherited permissions and menu restric
   await page.getByRole('dialog').getByRole('button', { name: '保存', exact: true }).click();
   await expect.poll(() => control.requests.find(request => request.path === '/api/v1/users/analyst' && request.method === 'PATCH')?.body).toEqual({ displayName: '分析员甲' });
   expect(control.users.find(user => user.id === 'analyst')).toMatchObject({ directPermissions: ['data.read'], roleIds: [role.id] });
+  await expect(row).toContainText('分析员甲');
+  expect(control.requests.filter(request => request.path === '/api/v1/users' && request.method === 'GET')).toHaveLength(1);
   await page.goto('/#menus');
   await page.locator('.rd-config-name-button').filter({ hasText: '权益日常明细' }).click();
   const roles = page.locator('.rd-config-field').filter({ has: page.locator('span').filter({ hasText: /^允许访问的角色$/ }) });
@@ -34,3 +36,29 @@ test('role assignments stay separate from inherited permissions and menu restric
 });
 
 
+
+test('连接重命名和解绑使用写入结果，刷新失败保留已有连接', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const path = '/api/v1/connections/rights-db';
+  control.requestHandlers = new Map([[path, input => input.method === 'DELETE' ? {} :
+    { id: 'rights-db', name: input.body.name, fileId: 'db-file', createdAt: '2026-10-23T00:00:00Z' }]]);
+  await page.goto('/#connections');
+  const row = page.getByRole('row').filter({ hasText: '权益业务库' });
+  await row.getByRole('button', { name: '重命名' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('textbox').fill('改名测试库');
+  control.pathErrors = new Map([['/api/v1/data-files', { status: 502, message: '连接读取失败' }]]);
+  const before = control.requests.length;
+  await dialog.locator('.ant-btn-primary').click();
+  const updated = page.getByRole('row').filter({ hasText: '改名测试库' });
+  await expect(updated).toBeVisible();
+  expect(control.requests.slice(before).filter(r => r.path?.startsWith('/api/v1/connections') || r.path === '/api/v1/data-files').map(r => r.method)).toEqual(['PATCH']);
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.getByText('连接读取失败')).toBeVisible();
+  await expect(updated).toBeVisible();
+  const start = control.requests.length;
+  await updated.getByRole('button', { name: '解绑' }).click();
+  await page.locator('.ant-popconfirm .ant-btn-primary').click();
+  await expect(updated).toHaveCount(0);
+  expect(control.requests.slice(start).filter(r => r.path?.startsWith('/api/v1/connections') || r.path === '/api/v1/data-files').map(r => r.method)).toEqual(['DELETE']);
+});

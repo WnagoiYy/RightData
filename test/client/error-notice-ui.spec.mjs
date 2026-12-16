@@ -1,7 +1,7 @@
 import { test, expect } from '../../client/node_modules/@playwright/test/index.mjs';
 import { installNativeMock } from './mock-native.mjs';
 
-test('global and page failures share one notification without changing the table layout', async ({ page }) => {
+test('page failure shows one notification without changing the table layout', async ({ page }) => {
   const control = await installNativeMock(page);
   const failure = { status: 502, code: 'backend_unavailable', message: '暂时无法连接服务，请稍后重试' };
   control.logs = [{ id: 'log', actorName: '管理员', targetName: '业务库 / 明细', category: 'job', action: 'submit_import', outcome: 'success' }];
@@ -9,7 +9,6 @@ test('global and page failures share one notification without changing the table
   await expect(page.getByRole('cell', { name: '业务库 / 明细', exact: true })).toBeVisible();
   const before = await page.locator('.workspace-table').boundingBox();
   control.pathErrors = new Map([['/api/v1/auth/me', failure], ['/api/v1/logs', failure]]);
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
   await page.getByRole('button', { name: /刷新$/ }).click();
   const notices = page.locator('.ant-notification-notice');
   await expect(notices).toHaveCount(1);
@@ -23,7 +22,7 @@ test('global and page failures share one notification without changing the table
   await notices.getByRole('button', { name: '重试', exact: true }).click();
   await expect(notices).toHaveCount(0);
   await expect(page.getByRole('cell', { name: '业务库 / 明细', exact: true })).toBeVisible();
-  expect(control.requests.filter(item => item.path === '/api/v1/auth/me').length).toBeGreaterThan(oldContextReads);
+  expect(control.requests.filter(item => item.path === '/api/v1/auth/me').length).toBe(oldContextReads);
   expect(control.requests.filter(item => item.path?.startsWith('/api/v1/logs?')).length).toBeGreaterThan(oldLogReads);
 });
 

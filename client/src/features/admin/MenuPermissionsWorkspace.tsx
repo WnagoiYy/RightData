@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App, Button, Checkbox, Grid, Input, Tag, Tooltip, type TableProps } from 'antd';
 import { CaretDownOutlined, CaretRightOutlined, InfoCircleOutlined, LockOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
-import { errorMessage, type Api } from '../../lib/api';
+import { isAccessDenied, errorMessage, type Api } from '../../lib/api';
 import type { SystemMenu } from '../../lib/navigation';
-import { Failure } from '../../components/Feedback';
+import { Failure, ListLoadFailure } from '../../components/Feedback';
+import { usePageVisible } from '../../lib/page-visibility';
 import { FilterField } from '../../components/FilterField';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import type { RoleBody, SharedConfig } from '../config/types';
@@ -17,7 +18,7 @@ function expandedIds(rows: MenuRow[]): string[] {
   return rows.flatMap(row => row.children ? [row.id, ...expandedIds(row.children)] : []);
 }
 
-export function MenuPermissionsWorkspace({ api, onChanged, systemMenus }: { api: Api; onChanged: () => void; systemMenus?: SystemMenu[] }) {
+export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; systemMenus?: SystemMenu[] }) {
   const { notification, modal } = App.useApp();
   const narrow = Grid.useBreakpoint().xs;
   const menuWidth = narrow ? 142 : 220;
@@ -30,6 +31,7 @@ export function MenuPermissionsWorkspace({ api, onChanged, systemMenus }: { api:
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<unknown>();
+  const visiblePage = usePageVisible();
   const pending = useRef<Promise<void> | undefined>(undefined);
   const load = useCallback(() => {
     if (pending.current) return pending.current;
@@ -42,7 +44,14 @@ export function MenuPermissionsWorkspace({ api, onChanged, systemMenus }: { api:
       setRoles(roleList.items);
       setCatalog(menus);
       setDrafts(new Map());
-    }).catch(setError).finally(() => { setLoading(false); pending.current = undefined; });
+    }).catch(cause => {
+      if (isAccessDenied(cause)) {
+        setRoles([]);
+        setCatalog({ items: [] });
+        setDrafts(new Map());
+      }
+      setError(cause);
+    }).finally(() => { setLoading(false); pending.current = undefined; });
     pending.current = request;
     return request;
   }, [api]);
@@ -103,7 +112,6 @@ export function MenuPermissionsWorkspace({ api, onChanged, systemMenus }: { api:
         });
       } else {
         notification.success({ title: '菜单权限已保存', placement: 'bottomRight' });
-        onChanged();
       }
     } finally { setSaving(false); }
   };
@@ -156,10 +164,10 @@ export function MenuPermissionsWorkspace({ api, onChanged, systemMenus }: { api:
       <Button aria-label="刷新" icon={<ReloadOutlined />} loading={loading} disabled={saving} onClick={refresh}>刷新</Button>
       <Button type="primary" aria-label="保存权限" icon={<SaveOutlined />} loading={saving} disabled={loading || !drafts.size} onClick={() => void save()}>保存权限</Button>
     </div>
-    <Failure error={error} retry={refresh} />
+    {visiblePage && <Failure error={error} retry={refresh} />}
     <WorkspaceTable<MenuRow> rowKey="id" size="small" bordered loading={loading} columns={columns}
       dataSource={roles.length ? visible : []} pagination={false} scroll={{ x: menuWidth + roles.length * roleWidth }}
-      locale={{ emptyText: roles.length ? '没有匹配的菜单' : '暂无角色，请先在角色管理中创建' }}
+      locale={{ emptyText: error && !roles.length ? <ListLoadFailure title="菜单权限加载失败" retry={refresh} /> : roles.length ? '没有匹配的菜单' : '暂无角色，请先在角色管理中创建' }}
       expandable={{
         expandedRowKeys: expanded, indentSize: narrow ? 12 : 18,
         onExpand: (open, row) => setCollapsed(previous => {

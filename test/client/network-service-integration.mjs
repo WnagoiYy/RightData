@@ -14,25 +14,59 @@ const root = fileURLToPath(new URL('../../', import.meta.url));
 const runId = randomUUID();
 const directory = fileURLToPath(new URL(`../runtime/client-network-${runId}/`, import.meta.url));
 await mkdir(directory, { recursive: true });
-const backend = JSON.parse((await readFile(process.env.COLLAB_SESSION || new URL('../runtime/client-integration-session.json', import.meta.url), 'utf8')).replace(/^\uFEFF/, ''));
+const balance = process.argv.includes('--balance');
+const capacity = process.argv.includes('--capacity');
+const backend = capacity ? null : JSON.parse((await readFile(process.env.COLLAB_SESSION || new URL('../runtime/client-integration-session.json', import.meta.url), 'utf8')).replace(/^\uFEFF/, ''));
 const binary = process.env.RIGHTDATA_NETWORK_BINARY || `${root}/test/build/network-service-check/x86_64-pc-windows-msvc/debug/rightdata-network-service.exe`;
 const certPath = `${directory}/localhost.pem`;
 const keyPath = `${directory}/localhost.key`;
 execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1', '-keyout', keyPath, '-out', certPath, '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-addext', 'basicConstraints=critical,CA:FALSE'], { stdio: 'ignore', windowsHide: true });
 const certificate = await readFile(certPath);
 let loginSocket, reusedForDataset = false;
-const tlsBackend = createHttpsServer({ key: await readFile(keyPath), cert: certificate }, (req, res) => {
+let active = 0, peak = 0, lookups = 0, writes = 0;
+const held = [];
+const tlsOptions = { key: await readFile(keyPath), cert: certificate };
+const serveBackend = (req, res) => {
+  if (capacity) {
+    const probe = req.url === '/api/probe';
+    if (!probe) peak = Math.max(peak, ++active);
+    const complete = () => {
+      if (!probe) active--;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({code:'ok', data: probe
+        ? {service:'rightdata', ready:true, apiVersion:'1'} : {path:req.url}}));
+    };
+    if (req.method === 'POST') writes++;
+    if (req.url.startsWith('/api/v1/users?hold=')) held.push(complete);
+    else if (probe) complete();
+    else setTimeout(complete, 40);
+    return;
+  }
   if (req.url === '/api/v1/auth/login') loginSocket = req.socket;
   if (req.url === '/api/v1/datasets') reusedForDataset = !!loginSocket && req.socket === loginSocket;
   const forward = httpRequest(new URL(req.url, backend.address), { method: req.method, headers: { ...req.headers, host: new URL(backend.address).host } }, upstream => {
+    // Close measured sockets so the forwarding nodes flush per-tunnel logs.
+    if (balance && req.url.startsWith('/api/v1/users')) upstream.headers.connection = 'close';
     res.writeHead(upstream.statusCode, upstream.headers); upstream.pipe(res);
   });
   forward.on('error', () => { res.writeHead(502); res.end(); });
   req.pipe(forward);
-});
+};
+const tlsBackend = createHttpsServer(tlsOptions, serveBackend);
 const listen = server => new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => resolve(server.address().port)); });
 const tlsPort = await listen(tlsBackend);
+// Avoid measuring the Windows IPv6 refusal timeout for localhost.
+const ipv6Backend = createHttpsServer(tlsOptions, serveBackend);
+await new Promise((resolve, reject) => {
+  ipv6Backend.once('error', err => ['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(err.code) ? resolve() : reject(err));
+  ipv6Backend.listen(tlsPort, '::1', resolve);
+});
 const discovery = createDiscoveryServer({ rateLimitMax: 1000 });
+let deletes = 0;
+discovery.on('request', req => {
+  if (req.method === 'GET') lookups++;
+  if (req.method === 'DELETE') deletes++;
+});
 const discoveryPort = await listen(discovery);
 const discoveryUrl = `http://127.0.0.1:${discoveryPort}`;
 const reserved = createTcpServer();
@@ -100,6 +134,7 @@ function request(status, logicalUrl, path, { method = 'GET', body, token, tls = 
     const req = httpRequest({host:proxy.hostname,port:proxy.port,method,path:'http://'+target.host+path,agent:false,
       headers: {Host:target.host, 'Proxy-Authorization':'Basic '+Buffer.from('rightdata:'+status.proxyToken).toString('base64'),
         ...(tls?{'X-RightData-TLS':'1'}:{}), ...(encoded ? { 'Content-Type': 'application/json', 'Content-Length': encoded.length } : {}), ...(token ? { Authorization: 'Bearer '+token } : {}), Connection:'close'}}, response => {
+      response.on('error', reject);
       const chunks = []; response.on('data', part => chunks.push(part));
       response.on('end', () => {
         try { resolve({ status: response.statusCode, body: path.startsWith('/api/swagger/') ? Buffer.concat(chunks).length : JSON.parse(Buffer.concat(chunks).toString() || 'null') }); }
@@ -112,7 +147,7 @@ function request(status, logicalUrl, path, { method = 'GET', body, token, tls = 
   });
 }
 
-try {
+async function run() {
   const internalUrl = `https://localhost:${tlsPort}`;
   const localNode = await startNode('internal', internalUrl);
   const internal = await until(async () => { const status = await pipeCall(localNode.pipe, 'status'); if (!status.ready && status.lastError) throw new Error(status.lastError); return status.ready ? status : false; });
@@ -121,6 +156,13 @@ try {
   assert.deepEqual((await pipeCall(localNode.pipe, 'logs')).items, []);
   await until(async () => { const nodes = await fetch(`${discoveryUrl}/v1/servers/${key}/nodes`).then(response => response.json()); return nodes.nodes?.some(node => node.endpointId === internal.deviceId); });
   checks.push('internal node automatically registers without business login');
+  let nodes;
+  const list = async () => (await fetch(`${discoveryUrl}/v1/servers/${key}/nodes`)).json();
+  if (balance) {
+    nodes = [localNode, await startNode('second', internalUrl)];
+    await until(async () => (await list()).nodes.length === 2);
+    lookups = 0;
+  }
   const externalUrl = internalUrl;
   const externalNode = await startNode('external', externalUrl);
   const status = externalNode.status;
@@ -128,6 +170,100 @@ try {
   assert.equal(probe.status, 200); assert.equal(probe.body.data.ready, true);
   assert.equal((await pipeCall(externalNode.pipe, 'status')).mode, 'peer');
   checks.push('unreachable direct endpoint falls back to iroh peer with end-to-end verified TLS');
+  if (balance) {
+    const login = await request(status, externalUrl, '/api/v1/auth/login', {method:'POST',body:{username:backend.username,password:backend.password}});
+    assert.equal(login.status, 200);
+    const token = login.body.data.accessToken;
+    const counts = () => Promise.all(nodes.map(async node => (await pipeCall(node.pipe, 'logs', {limit:100})).items
+      .filter(x => x.peerId === status.deviceId && x.bytesSent && x.bytesReceived).length));
+    for (let batch=0; batch<4; batch++) {
+      if (batch) await new Promise(resolve => setTimeout(resolve, 2300));
+      await Promise.all(Array.from({length:8}, async () => {
+        const r = await request(status, externalUrl, '/api/v1/users', {token});
+        assert.equal(r.status, 200);
+        assert.ok(r.body.data.items.length);
+      }));
+    }
+    const split = await until(async () => {
+      const rows = await counts();
+      return rows[0]+rows[1] >= 32 && rows;
+    }, 5000);
+    console.log('32 authenticated reads',split,'directory GET',lookups);
+    assert.ok(split.every(n => n > 0));
+    assert.equal(lookups, 1);
+    await new Promise(resolve => setTimeout(resolve, 24000));
+    const advertised = await until(async () => {
+      const rows = (await list()).nodes;
+      return rows.length === 2 && rows.every(row => row.load?.capacity === 48) && rows;
+    }, 45000);
+    console.log('renewal load', advertised.map(n => n.load), 'unnecessary DELETE',deletes);
+    assert.equal(deletes, 0);
+    const warm = await request(status, externalUrl, '/api/v1/datasets', {token});
+    assert.equal(warm.status, 200);
+    const selected = (await pipeCall(externalNode.pipe,'status')).peerId;
+    const victim = nodes.find(n => n.status.deviceId === selected);
+    assert.ok(victim);
+    const before = lookups;
+    victim.process.kill();
+    await until(() => victim.process.exitCode !== null || victim.process.signalCode !== null);
+    const started = Date.now();
+    const recovered = await request(status, externalUrl, '/api/v1/datasets', {token});
+    assert.equal(recovered.status, 200);
+    const route = await pipeCall(externalNode.pipe, 'status');
+    assert.equal(route.mode, 'peer');
+    assert.notEqual(route.peerId, selected);
+    console.log('failover ms', Date.now()-started, 'additional GET',lookups-before);
+    assert.equal(lookups, before);
+    if (process.argv.includes('--offline')) {
+      discovery.closeAllConnections();
+      await new Promise(resolve => discovery.close(resolve));
+      const offline = Date.now();
+      for (let i=0; i<8; i++) {
+        await new Promise(resolve => setTimeout(resolve, 8000));
+        const result = await request(status, externalUrl, '/api/v1/users', {token});
+        assert.equal(result.status, 200);
+        assert.ok(result.body.data.items.length);
+        console.log('directory down ms', Date.now()-offline, 'authenticated read', result.status);
+      }
+    }
+    await request(status,externalUrl,'/api/v1/auth/logout',{method:'POST',token,body:{}});
+    return;
+  }
+  if (capacity) {
+    const cap = Number(process.env.RIGHTDATA_TEST_TUNNELS || 8);
+    for (const n of [8, 32, 64, 96, 128]) {
+      peak = 0;
+      const initialLookups = lookups, start = performance.now();
+      const elapsed = await Promise.all(Array.from({length:n}, async (_, i) => {
+        const path = '/api/v1/users?batch=' + n + '&seq=' + i;
+        const result = await request(status, externalUrl, path);
+        assert.equal(result.status, 200);
+        assert.equal(result.body.data.path, path);
+        return Math.round(performance.now() - start);
+      }));
+      elapsed.sort((a,b) => a-b);
+      console.log(JSON.stringify({ cap, n, peak, p95:elapsed[Math.ceil(n * .95)-1], max:elapsed.at(-1), lookups:lookups-initialLookups }));
+      assert.ok(peak > 1 && peak <= cap);
+      assert.ok(lookups - initialLookups < n);
+    }
+    if (process.argv.includes('--queue-timeout')) {
+      const busy = Promise.all(Array.from({length:cap}, (_, i) =>
+        request(status, externalUrl, '/api/v1/users?hold=' + i)));
+      try {
+        await until(() => held.length === cap, 6000);
+        const rejected = await request(status, externalUrl, '/api/v1/users', { method:'POST', body:{test:true} });
+        assert.equal(rejected.status, 503);
+        assert.equal(rejected.body.code, 'relay_busy');
+      } finally {
+        held.splice(0).forEach(finish => finish());
+        await busy;
+      }
+      assert.equal((await request(status, externalUrl, '/api/probe')).status, 200);
+      assert.equal(writes, 0);
+      console.log('Queue timeout returned 503, no write forwarded, probe recovered');
+    }
+    return;
+  }
   assert.equal((await request(status,externalUrl,'/private')).status,403);
   assert.equal((await request(status,externalUrl,'/api/probe',{tls:false})).status,403);
   assert.equal((await request(status,'https://localhost:'+closedPort,'/api/probe')).status,403);
@@ -227,7 +363,11 @@ try {
   await request(resumed, externalUrl, '/api/v1/auth/logout', { method: 'POST', token, body: {} });
   await writeFile(new URL('../results/client-network-integration.json', import.meta.url), JSON.stringify({ passed: true, time: new Date().toISOString(), checks }, null, 2));
   console.log(JSON.stringify({ passed: true, checks }, null, 2));
+}
+try {
+  await run();
 } catch (error) {
+  if (capacity || balance) throw error;
   await writeFile(new URL('../results/client-network-integration.json', import.meta.url), JSON.stringify({ passed: false, time: new Date().toISOString(), checks, error: String(error) }, null, 2));
   throw error;
 } finally {
@@ -235,6 +375,7 @@ try {
   for (const child of processes) child.kill();
   for (const socket of directSockets) socket.destroy();
   if (restoredDirect) await new Promise(resolve => restoredDirect.close(resolve));
-  discovery.closeAllConnections(); await new Promise(resolve => discovery.close(resolve));
+  if (discovery.listening) { discovery.closeAllConnections(); await new Promise(resolve => discovery.close(resolve)); }
+  if (ipv6Backend.listening) { ipv6Backend.closeAllConnections(); await new Promise(resolve => ipv6Backend.close(resolve)); }
   tlsBackend.closeAllConnections(); await new Promise(resolve => tlsBackend.close(resolve));
 }

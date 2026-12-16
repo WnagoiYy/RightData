@@ -18,7 +18,7 @@ import (
 	"github.com/gogf/gf/v2/net/ghttp"
 )
 
-var packageEntry = regexp.MustCompile(`^(system\.duckdb|log\.duckdb|databases/[0-9a-f]{48}\.duckdb|(files|updates)/[0-9a-f]{48}\.bin|screens/[0-9a-f]{48}\.zip)$`)
+var packageEntry = regexp.MustCompile(`^(system\.duckdb|log\.duckdb|attachments\.duckdb|databases/[0-9a-f]{48}\.duckdb|(files|updates)/[0-9a-f]{48}\.bin|screens/[0-9a-f]{48}\.zip)$`)
 
 const readyDir = ".restore-ready"
 
@@ -126,7 +126,7 @@ func stageFiles(ctx context.Context, root string, source fs.FS, m packageManifes
 	if err = validatePackage(ctx, stage, root, m); err != nil {
 		return Error(422, "restore_validation", "数据库、密码或关联文件校验失败")
 	}
-	if err = saveBoot(filepath.Join(stage, "startup.credential"), bootRecord{Password: m.System, LogPassword: m.Log, Initialized: true, LogInitialized: true}); err != nil {
+	if err = saveBoot(filepath.Join(stage, "startup.credential"), bootRecord{Password: m.System, LogPassword: m.Log, Initialized: true, LogInitialized: true, AttachmentsInitialized: true}); err != nil {
 		return err
 	}
 	if err = os.WriteFile(filepath.Join(stage, "generation"), []byte(NewID()), 0600); err != nil {
@@ -179,6 +179,10 @@ func validatePackage(ctx context.Context, stage, root string, m packageManifest)
 	if _, err = db.ExecContext(ctx, "SELECT id FROM rdlog.main.audit LIMIT 1"); err != nil {
 		return err
 	}
+	if err = prepareAttachments(ctx, db, m.Sums["attachments.duckdb"] != ""); err != nil {
+		return err
+	}
+	delete(m.Sums, "attachments.duckdb")
 	delete(m.Sums, "system.duckdb")
 	delete(m.Sums, "log.duckdb")
 	tx, err := db.BeginTx(ctx, nil)
@@ -349,7 +353,7 @@ func activatePackage(ctx context.Context, root string) error {
 	}
 	marker := filepath.Join(stage, "retired")
 	if _, err = os.Stat(marker); errors.Is(err, os.ErrNotExist) {
-		for _, name := range []string{"system.duckdb.wal", "log.duckdb.wal", "admin.credential", "test.credential", "results", "databases", "files", "screens", "updates", "system.duckdb", "log.duckdb", "startup.credential"} {
+		for _, name := range []string{"system.duckdb.wal", "log.duckdb.wal", "attachments.duckdb.wal", "admin.credential", "test.credential", "results", "databases", "files", "screens", "updates", "system.duckdb", "log.duckdb", "attachments.duckdb", "startup.credential"} {
 			if err = os.Rename(filepath.Join(root, name), filepath.Join(previous, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return err
 			}
@@ -360,12 +364,12 @@ func activatePackage(ctx context.Context, root string) error {
 	} else if err != nil {
 		return err
 	}
-	for _, name := range []string{"databases", "files", "screens", "updates", "system.duckdb", "log.duckdb", "startup.credential"} {
+	for _, name := range []string{"databases", "files", "screens", "updates", "system.duckdb", "log.duckdb", "attachments.duckdb", "startup.credential"} {
 		if err = os.Rename(filepath.Join(stage, name), filepath.Join(root, name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 	}
-	for _, name := range []string{"system.duckdb", "log.duckdb", "startup.credential"} {
+	for _, name := range []string{"system.duckdb", "log.duckdb", "attachments.duckdb", "startup.credential"} {
 		if err = requireRegularFile(filepath.Join(root, name)); err != nil {
 			return err
 		}

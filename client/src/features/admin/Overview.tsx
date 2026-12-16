@@ -1,6 +1,6 @@
 import { resourceLabel } from '../../lib/navigation';
 import { useEffect, useId, useRef, useState } from 'react';
-import { Button, Empty, Spin } from 'antd';
+import { App, Button, Empty, Spin } from 'antd';
 import { AppstoreOutlined, DatabaseOutlined, DesktopOutlined, FileTextOutlined, LockOutlined, NotificationOutlined, ReloadOutlined, TeamOutlined } from '@ant-design/icons';
 import type { Api } from '../../lib/api';
 import type { DynamicMenu } from '../../lib/navigation';
@@ -20,7 +20,7 @@ const types = {
 type Day = { date: string; users: number; reports: number };
 type Release = { resourceCode?: string; kind: keyof typeof types; name: string; publishedAt: string; menuId?: string; screenId?: string };
 type Snapshot = { counts: Record<typeof metrics[number][0], number>; days: Day[]; items: Release[] };
-type Props = { api: Api; menus: DynamicMenu[]; preparePage: (route: string) => void; reserveAssistantSpace?: boolean; refreshContext: () => Promise<void>; navigate: (route: string) => void; openScreen: (id: string) => void };
+type Props = { api: Api; menus: DynamicMenu[]; preparePage: (route: string) => void; reserveAssistantSpace?: boolean; navigate: (route: string) => void; openScreen: (id: string) => void };
 
 function Trend({ days, metric }: { days: Day[]; metric: 'users' | 'reports' }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -75,7 +75,8 @@ function Trend({ days, metric }: { days: Day[]; metric: 'users' | 'reports' }) {
   </div>;
 }
 
-export function Overview({ api, menus, navigate, preparePage, openScreen, reserveAssistantSpace, refreshContext }: Props) {
+export function Overview({ api, menus, navigate, preparePage, openScreen, reserveAssistantSpace }: Props) {
+  const { message } = App.useApp();
   const visible = usePageVisible();
   const [revision, setRevision] = useState(0);
   const [data, setData] = useState<Snapshot>();
@@ -105,7 +106,7 @@ export function Overview({ api, menus, navigate, preparePage, openScreen, reserv
     if (item.screenId) return openScreen(item.screenId);
     const menuId = item.menuId;
     if (!menuId) return;
-    if (!menus.some(menu => menu.id === menuId)) await refreshContext();
+    if (!menus.some(menu => menu.id === menuId)) { message.info('当前登录菜单中没有此资源，请重新登录后查看'); return; }
     navigate('resource:' + menuId);
   }
 

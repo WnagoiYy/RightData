@@ -5,7 +5,7 @@ import { CopyOutlined, FolderOpenOutlined, HistoryOutlined, MinusOutlined, PlusO
 import { Bubble, Conversations, Sender } from '@ant-design/x';
 import XMarkdown from '@ant-design/x-markdown';
 import { Channel } from '@tauri-apps/api/core';
-import { ApiError, errorMessage, native } from '../../lib/api';
+import { errorMessage, native } from '../../lib/api';
 import { useAgentPages } from './page-actions';
 import { AgentActivities, type Activity, type ReportArtifact, type ReportDrill } from './activity';
 import { SaveReportFlow } from './SaveReportFlow';
@@ -33,9 +33,9 @@ const ChatMessage = memo(function ChatMessage({ item, route, onDrill, onSave, on
   </div>;
 });
 
-export type AgentPanelProps = { route: string; title: string; enabled: boolean; onAccessChanged: () => void | Promise<void>; onOpenWorkflow?: () => void }
+export type AgentPanelProps = { route: string; title: string; enabled: boolean; onOpenWorkflow?: () => void }
 
-export default function AgentPanel({ route, title, enabled, open, onClose, onAccessChanged, onOpenWorkflow }: AgentPanelProps & { open: boolean; onClose: () => void }) {
+export default function AgentPanel({ route, title, enabled, open, onClose, onOpenWorkflow }: AgentPanelProps & { open: boolean; onClose: () => void }) {
   const { notification, message } = App.useApp();
   const pages = useAgentPages();
   const [threads, setThreads] = useState<Thread[]>([]);
@@ -73,9 +73,8 @@ export default function AgentPanel({ route, title, enabled, open, onClose, onAcc
   }, [chat, stream, pending, activities, open]);
 
   const failed = useCallback((title: string, error: unknown) => {
-    if (error instanceof ApiError && error.code === 'agent_forbidden') void onAccessChanged();
     notification.error({ title, description: errorMessage(error), placement: 'bottomRight' });
-  }, [notification, onAccessChanged]);
+  }, [notification]);
   useEffect(() => {
     if (!open) return;
     let active = true;

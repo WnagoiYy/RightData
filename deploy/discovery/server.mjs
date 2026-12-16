@@ -213,6 +213,7 @@ export function createDiscoveryServer(options = {}) {
           endpointId: node.endpointId,
           directAddresses: [...node.directAddresses],
           expiresAt: node.expiresAt,
+          ...(node.load && { load: node.load }),
         }));
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, addressKey: route.addressKey, generatedAt: time, nodes: result });
         return;
@@ -221,9 +222,20 @@ export function createDiscoveryServer(options = {}) {
       if (request.method === 'PUT' && route.endpointId) {
         const body = await readJson(request, maxBodyBytes);
         assertObject(body);
-        assertExactKeys(body, ['protocol', 'endpointId', 'directAddresses', 'expiresAt', 'signature']);
+        assertExactKeys(body, ['protocol', 'endpointId', 'directAddresses', 'expiresAt', 'signature'], ['load']);
         const directAddresses = validateDirectAddresses(body.directAddresses);
         const payload = { protocol: body.protocol, endpointId: body.endpointId, directAddresses, expiresAt: body.expiresAt };
+        if (body.load !== undefined) {
+          assertObject(body.load);
+          assertExactKeys(body.load, ['active', 'capacity', 'kibPerSec']);
+          const { active, capacity, kibPerSec } = body.load;
+          if (![active, capacity, kibPerSec].every(Number.isSafeInteger) ||
+              active < 0 || active > capacity || capacity < 1 || capacity > 65535 ||
+              kibPerSec < 0 || kibPerSec > 4294967295) {
+            throw new HttpError(400, 'invalid_load', '节点负载无效');
+          }
+          payload.load = body.load;
+        }
         verifySignedRequest('PUT', route.path, route.endpointId, body, payload, time);
         let group = nodes.get(route.addressKey);
         const isNewEndpoint = !group?.has(route.endpointId);
@@ -232,7 +244,8 @@ export function createDiscoveryServer(options = {}) {
         if (!group) { group = new Map(); nodes.set(route.addressKey, group); }
         if (isNewEndpoint) totalNodes += 1;
         const effectiveExpiry = Math.min(body.expiresAt, time + 60_000);
-        group.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, expiresAt: effectiveExpiry });
+        group.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, expiresAt: effectiveExpiry, load: payload.load });
+        response.setHeader('RightData-Load', '1');
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, registered: true, expiresAt: effectiveExpiry });
         return;
       }

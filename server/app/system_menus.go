@@ -24,13 +24,13 @@ var systemMenuCatalog = func() []menuRecord {
 		groups[index].MenuPolicy = MenuPolicy{Enabled: true, System: true, Order: (index + 2) * 100, RoleIDs: []string{}}
 	}
 	items := append([]menuRecord{}, groups...)
-	dataOrder := map[string]int{
-		"page:development": 1, "page:import": 2, "page:data": 3, "page:collector": 4,
+	builtinOrder := map[string]int{
+		"page:todos": 1, "page:development": 1, "page:import": 2, "page:data": 3, "page:collector": 4,
 		"page:dacp": 5, "page:databases": 6, "page:table-info": 7,
 	}
 	for index, page := range permissionPages {
 		order := (index + 1) * 10
-		if n, ok := dataOrder[page.ID]; ok {
+		if n, ok := builtinOrder[page.ID]; ok {
 			order = n
 		}
 		items = append(items, menuRecord{ID: page.ID, Name: page.Name, MenuPolicy: MenuPolicy{

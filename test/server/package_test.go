@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -24,6 +25,18 @@ func TestPortableDatabasePackage(t *testing.T) {
 	a, base, client := screenStartServer(t)
 	token := screenLogin(t, client, base, "admin", screenAdminPassword).AccessToken
 	const route = "/api/v1/data-files/package/"
+	const imageID = "1234567890abcdef1234567890abcdef"
+	const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	resultDoc := httpJSON(t, client, "POST", base+"/api/v1/collaboration/document", token, map[string]any{"action": "create", "title": "图片备份", "content": "![图片](rd-image/" + imageID + ")", "images": map[string]string{imageID: png}}, 200)
+	var doc app.CollaborationItem
+	if err := json.Unmarshal(resultDoc.Data, &doc); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := a.DB.QueryRow("SELECT count(*) FROM collaboration_files WHERE item_id=?", doc.ID).Scan(&count); err != nil || count != 0 {
+		t.Fatal("image leaked into system database", err)
+	}
+
 	screenJSON(t, client, "GET", base+route+"download", "", nil, nil, 401)
 	var id string
 	if err := a.DB.QueryRow("SELECT id FROM data_files WHERE kind='business' LIMIT 1").Scan(&id); err != nil {
@@ -74,7 +87,7 @@ func TestPortableDatabasePackage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"manifest.json", "system.duckdb", "log.duckdb", "databases/" + id + ".duckdb", "数据库运维.xlsx"} {
+	for _, name := range []string{"manifest.json", "attachments.duckdb", "system.duckdb", "log.duckdb", "databases/" + id + ".duckdb", "数据库运维.xlsx"} {
 		entry, e := z.Open(name)
 		if e != nil {
 			t.Fatal(e)
@@ -112,7 +125,7 @@ func TestPortableDatabasePackage(t *testing.T) {
 		t.Fatal(e)
 	}
 	sheet.Close()
-	if len(cells.Rows) != 4 {
+	if len(cells.Rows) != 5 {
 		t.Fatal("unexpected inventory row count")
 	}
 	var key string
@@ -168,6 +181,10 @@ func TestPortableDatabasePackage(t *testing.T) {
 			t.Fatal(e)
 		}
 		defer b.Close()
+		var saved []byte
+		if e = b.DB.QueryRow("SELECT content FROM rdattachments.main.document_images WHERE item_id=? AND stage=?", doc.ID, "image:"+imageID).Scan(&saved); e != nil || base64.StdEncoding.EncodeToString(saved) != png {
+			t.Fatal("document image missing after restore", e)
+		}
 		var n int
 		if e = b.DB.QueryRow("SELECT count(*) FROM data_files WHERE kind='backup'").Scan(&n); e != nil || n != 0 {
 			t.Fatal("backup entry retained")

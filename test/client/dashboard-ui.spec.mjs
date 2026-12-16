@@ -59,7 +59,7 @@ test('同表指标一次刷新只提交一个请求，保留各自的值和版�
   expect(control.requests.filter(request => request.path === '/api/v1/resources/daily-board/execute')).toHaveLength(0);
 });
 
-test('新版服务一次返回当前用户和菜单，手动刷新仍会更新菜单', async ({ page }) => {
+test('新版服务一次返回当前用户和菜单，会话内不再更新菜单', async ({ page }) => {
   const record = control.configs.get('board-menu');
   control.navigation = { items: [{ id: record.id, name: record.name, ...record.body }] };
   await page.goto('/#resource:board-menu');
@@ -68,7 +68,9 @@ test('新版服务一次返回当前用户和菜单，手动刷新仍会更新�
   expect(identity()).toHaveLength(1);
   expect(identity()[0].query).toEqual({ includeMenus: 'true' });
   control.navigation = { items: [] };
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await expect(page.getByRole('button', { name: '刷新权限和菜单' })).toHaveCount(0);
+  await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toBeVisible();
+  await page.reload();
   await expect.poll(() => identity().length).toBe(2);
   await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toBeHidden();
   expect(control.requests.filter(item => item.path === '/api/v1/menus')).toHaveLength(0);
@@ -90,8 +92,6 @@ test('缓存的看板暂停自动取数，返回页面后恢复', async ({ page 
   await page.clock.fastForward(60000);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   expect([users(), menus()]).toEqual(before);
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
-  await expect.poll(() => [users(), menus()]).toEqual(before.map(value => value + 1));
   expect(queries()).toBe(count);
   await page.evaluate(() => { window.location.hash = 'resource:board-menu'; });
   await expect(widget).toBeVisible();

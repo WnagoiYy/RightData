@@ -149,7 +149,7 @@ test('dynamic resource reads use resource endpoints and revocation clears displa
   expect(control.requests.some(request => request.path?.startsWith('/api/v1/configs'))).toBe(false);
   await expect(page.getByText('用户管理', { exact: true })).toHaveCount(0);
   control.unauthorized = true;
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await page.goto('/#data');
   await expect(page.getByRole('heading', { name: '用户登录' })).toBeVisible();
   await expect(page.getByText('9007199254740993', { exact: true })).toHaveCount(0);
 });
@@ -173,7 +173,7 @@ test('row grant revision clears old rows even when function permissions are unch
   await expect(page.getByText('9007199254740993', { exact: true })).toBeVisible();
   control.user.authzRevision = 'grant-revision-2';
   control.rows = control.rows.slice(1);
-  await page.getByRole('button', { name: '刷新权限和菜单', exact: true }).click();
+  await page.reload();
   await expect(page.getByText('9007199254740993', { exact: true })).toHaveCount(0);
   await page.getByRole('button', { name: /查询$/ }).click();
   await expect(page.getByText('9007199254740994', { exact: true })).toBeVisible();

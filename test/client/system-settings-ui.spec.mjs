@@ -54,7 +54,7 @@ test('直接打开设置页，菜单授权撤销后入口和页面同时消失',
   await expect(page.locator('.side-menu')).not.toContainText('应用配置');
 
   control.systemItems.pop();
-  await page.getByRole('button', { name: '刷新权限和菜单' }).dispatchEvent('click');
+  await page.reload();
   await expect(page.locator('.rd-system-settings')).toHaveCount(0);
   await page.locator('.user-button').hover();
   await expect(page.getByRole('menuitem', { name: /个人资料$/ })).toBeVisible();

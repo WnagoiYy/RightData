@@ -64,3 +64,14 @@ test('job log paging retains the next page when category filtering reduces visib
   await page.getByRole('button', { name: '下一页' }).click();
   await expect.poll(() => control.requests.some(item => item.path?.includes('category=job&limit=50&offset=50'))).toBe(true);
 });
+
+test('日志同页刷新失败保留记录', async ({ page }) => {
+  const control = await installNativeMock(page);
+  await page.goto('/#access-log');
+  const cell = page.getByRole('cell', { name: '权益业务库 / 权益明细', exact: true });
+  await expect(cell).toBeVisible();
+  control.pathErrors = new Map([['/api/v1/logs', { status: 502, message: '日志读取失败' }]]);
+  await page.getByRole('button', { name: '刷新', exact: true }).click();
+  await expect(page.getByText('日志读取失败')).toBeVisible();
+  await expect(cell).toBeVisible();
+});

@@ -10,14 +10,13 @@ import { DefaultScreenControl } from './DefaultScreenControl'
 type VersionList = { items: ScreenVersion[]; publishedVersion: ScreenVersion | null; publishRevision: number; publishedAt: string | null }
 type PublishResult = Omit<VersionList, 'items'>
 
-export function ScreenPackageEditor({ api, resource, selectedVersion, configDirty, onSelect, onPreview, onPublished }: {
+export function ScreenPackageEditor({ api, resource, selectedVersion, configDirty, onSelect, onPreview }: {
   api: ConfigApi
   resource: SharedConfig
   selectedVersion?: string
   configDirty: boolean
   onSelect(version: string): void
   onPreview(version: string): void
-  onPublished(): void
 }) {
   const [versions, setVersions] = useState<VersionList>({ items: [], publishedVersion: null, publishRevision: 0, publishedAt: null })
   const [loading, setLoading] = useState(false)
@@ -115,7 +114,7 @@ export function ScreenPackageEditor({ api, resource, selectedVersion, configDirt
       if (!active()) return
       publishIntent.current = undefined
       setVersions(current => ({ ...current, ...result }))
-      onSelect(version); onPublished()
+      onSelect(version)
       message.success(`已发布 ${version}`)
     } catch (cause) {
       if (!active()) return

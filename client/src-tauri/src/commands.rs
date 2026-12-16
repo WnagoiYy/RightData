@@ -481,7 +481,7 @@ pub async fn api_request(
     request: ApiRequestInput,
 ) -> Result<ApiResponse> {
     require_trusted_window(&window)?;
-    let result = state.api_request(request).await;
+    let result = state.webview_request(request).await;
     state.refresh_service_status().await;
     if result
         .as_ref()

@@ -270,7 +270,6 @@ export type ConfigWorkspaceProps = {
   api: ConfigApi
   kind?: WorkspaceKind
   onOpenResource?: (resource: SharedConfig, previewParams: Record<string, unknown>) => void
-  onChanged?: (resource: SharedConfig | null) => void
   historyScope?: string
   className?: string
   emptyExtra?: ReactNode
