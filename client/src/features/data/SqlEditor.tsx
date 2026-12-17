@@ -2,7 +2,8 @@ import { useRef } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { monaco } from '../../lib/monaco'
 
-export default function SqlEditor({ value, onChange, onExecute, label = 'SQL 查询编辑器' }: {
+export default function SqlEditor({ value, onChange, onExecute, insertRef, label = 'SQL 查询编辑器' }: {
+  insertRef?: { current?: (text: string) => void }
   label?: string
   value: string
   onChange: (value: string) => void
@@ -11,6 +12,17 @@ export default function SqlEditor({ value, onChange, onExecute, label = 'SQL 查
   const executeRef = useRef(onExecute)
   executeRef.current = onExecute
   const mount: OnMount = editor => {
+    if (insertRef) {
+      insertRef.current = text => {
+        const range = editor.getSelection()
+        if (!range) return
+        editor.pushUndoStop()
+        editor.executeEdits('catalog', [{ range, text, forceMoveMarkers: true }])
+        editor.pushUndoStop()
+        editor.focus()
+      }
+      editor.onDidDispose(() => { insertRef.current = undefined })
+    }
     editor.addAction({
       id: 'rightdata.execute-sql',
       label: '执行查询',

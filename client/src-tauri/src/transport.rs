@@ -506,11 +506,14 @@ impl AppState {
         })
     }
 
-    // All WebViews share one navigation snapshot until sign-out. Never use
-    // this snapshot to authorize API calls or persist it in session storage.
-    pub async fn webview_request(&self, input: ApiRequestInput) -> Result<ApiResponse> {
-        if input.method != "GET" || input.path != "/api/v1/auth/me"
-            || input.query.len() != 1 || !input.query.get("includeMenus").is_some_and(|v| v == "true")
+    // A main-window reload replaces the shared snapshot. Never use this
+    // snapshot to authorize API calls or persist it in session storage.
+    pub async fn webview_request(&self, mut input: ApiRequestInput) -> Result<ApiResponse> {
+        if input.method != "GET" || input.path != "/api/v1/auth/me" {
+            return self.api_request(input).await;
+        }
+        let refresh = input.query.remove("refreshNavigation").as_deref() == Some("true");
+        if input.query.len() != 1 || !input.query.get("includeMenus").is_some_and(|v| v == "true")
         {
             return self.api_request(input).await;
         }
@@ -521,7 +524,7 @@ impl AppState {
             if state.session.is_none() || state.login_generation != generation {
                 return Err(unauthenticated());
             }
-            if let Some(snapshot) = &state.login_navigation {
+            if let Some(snapshot) = state.login_navigation.as_ref().filter(|_| !refresh) {
                 return Ok(snapshot.clone());
             }
         }
@@ -1323,7 +1326,7 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[tokio::test]
-    async fn login_navigation_is_shared_until_logout() {
+    async fn login_navigation_is_shared_until_reload_or_logout() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/runtime").join(uuid::Uuid::new_v4().to_string());
         let state = AppState::new(root.clone()).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1340,26 +1343,34 @@ mod tests {
         }
         state.set_test_session(make_session()).await;
         let serve = tokio::spawn(async move {
-            for version in [1, 2] {
+            for version in [1, 2, 3] {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let _ = read_request_headers(&mut socket).await;
+                let headers = read_request_headers(&mut socket).await;
+                assert!(!String::from_utf8_lossy(&headers).contains("refreshNavigation"));
                 let body = serde_json::json!({"code":"ok","data":{"id":"a","authzRevision":version,"navigation":{"items":[]}}}).to_string();
                 let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
                 socket.write_all(reply.as_bytes()).await.unwrap();
             }
         });
-        let read = || state.webview_request(ApiRequestInput {
-            method: "GET".into(), path: "/api/v1/auth/me".into(),
-            query: BTreeMap::from([("includeMenus".into(), "true".into())]),
-            headers: BTreeMap::new(), body: None, timeout_ms: Some(3000), idempotency_key: None,
-        });
-        let (a,b) = tokio::join!(read(), read());
+        let read = |refresh: bool| {
+            let mut query = BTreeMap::from([("includeMenus".into(), "true".into())]);
+            if refresh {
+                query.insert("refreshNavigation".into(), "true".into());
+            }
+            state.webview_request(ApiRequestInput {
+                method: "GET".into(), path: "/api/v1/auth/me".into(), query,
+                headers: BTreeMap::new(), body: None, timeout_ms: Some(3000), idempotency_key: None,
+            })
+        };
+        let (a,b) = tokio::join!(read(false), read(false));
         assert_eq!(a.unwrap().data["data"]["authzRevision"], 1);
         assert_eq!(b.unwrap().data["data"]["authzRevision"], 1);
+        assert_eq!(read(true).await.unwrap().data["data"]["authzRevision"], 2);
+        assert_eq!(read(false).await.unwrap().data["data"]["authzRevision"], 2);
         state.clear_session().await.unwrap();
-        assert!(read().await.is_err());
+        assert!(read(false).await.is_err());
         state.set_test_session(make_session()).await;
-        assert_eq!(read().await.unwrap().data["data"]["authzRevision"], 2);
+        assert_eq!(read(false).await.unwrap().data["data"]["authzRevision"], 3);
         serve.await.unwrap();
         drop(state);
         std::fs::remove_dir_all(root).unwrap();

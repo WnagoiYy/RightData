@@ -97,14 +97,14 @@ func TestEditorDashboardIndependentSourcesAndDateAnalysis(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.DB.ExecContext(testContext(t), `CREATE TABLE vault.main.daily(day DATE, region VARCHAR, amount DOUBLE); INSERT INTO vault.main.daily VALUES ('2026-02-01','north',5),('2026-02-02','north',15),('2026-03-01','north',10),('2026-03-02','north',20),('2026-03-31','south',1000)`); err != nil {
+	if _, err = db.DB.ExecContext(testContext(t), `CREATE TABLE main.daily(day DATE, region VARCHAR, amount DOUBLE); INSERT INTO main.daily VALUES ('2026-02-01','north',5),('2026-02-02','north',15),('2026-03-01','north',10),('2026-03-02','north',20),('2026-03-31','south',1000)`); err != nil {
 		t.Fatal(err)
 	}
 	other, err := a.DatasetDB(userContext(t, editorAdmin()), "second-db")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = other.DB.ExecContext(testContext(t), `UPDATE vault.main.sales SET amount=100`); err != nil {
+	if _, err = other.DB.ExecContext(testContext(t), `UPDATE main.sales SET amount=100`); err != nil {
 		t.Fatal(err)
 	}
 	analysis := &app.DashboardAnalysis{Version: 2, Encoding: app.DashboardEncoding{Axis: app.DashboardAxis{Field: "day", Transform: "date", Grain: "day"}, Metric: app.DashboardMetric{Field: "amount", Aggregation: "sum"}}, Time: app.DashboardTimeWindow{Field: "day", Range: "relative", Unit: "month", Count: 1, Anchor: "latest", Compare: true, CompareUnit: "month", Offset: 1}, Calculation: app.DashboardCalculation{Type: "difference"}}

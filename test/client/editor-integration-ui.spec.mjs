@@ -42,7 +42,9 @@ test('迁移编辑器与真实服务联调：报表维护和全量导出、看�
     await page.getByRole('button', { name: '新增报表', exact: true }).click();
     const editor = page.getByRole('region', { name: '报表编辑', exact: true });
     await editor.getByLabel('报表名称', { exact: true }).fill(`${prefix}-report`);
-    await editor.getByRole('switch', { name: '启用', exact: true }).click();
+    await expect(editor.getByRole('switch', { name: '启用', exact: true })).toBeChecked();
+    await editor.getByLabel('编号系列').click();
+    await page.locator('.ant-select-item-option-content').filter({ hasText: 'R · 通用报表' }).click();
     await editor.getByLabel('数据库连接', { exact: true }).click();
     await page.locator('.ant-select-item-option-content').filter({ hasText: prefix }).click();
     await editor.getByLabel('数据表', { exact: true }).click();

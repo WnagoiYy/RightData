@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { encodePath, errorMessage } from './data-utils'
 import type { DataApi, DataField, DatasetSummary } from './types'
 
-type Tables = { tables: string[] | null; selected?: string; fields?: DataField[] }
+type Tables = { views?: string[]; tables: string[] | null; selected?: string; fields?: DataField[] }
 type Directory = { datasets: DatasetSummary[] | null; first?: Tables }
 type Selection =
   | { kind: 'initial' }
@@ -16,6 +16,7 @@ export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true
   const { message } = App.useApp()
   const [datasets, setDatasets] = useState<DatasetSummary[]>([])
   const [datasetId, setDataset] = useState('')
+  const [views, setViews] = useState<string[]>([])
   const [tables, setTables] = useState<string[]>([])
   const [tableName, setTable] = useState('')
   const [fields, setFields] = useState<DataField[]>([])
@@ -46,6 +47,7 @@ export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true
       if (id !== active.current.datasetId) {
         setDataset(id)
         setTables([])
+        setViews([])
         setTable('')
         setFields([])
       }
@@ -62,6 +64,7 @@ export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true
         if (signal.aborted) return
         const names = listing.tables ?? []
         setTables(names)
+        setViews(listing.views ?? [])
         table = preferred && names.includes(preferred) ? preferred : names[0] ?? ''
       }
       setTable(table)
@@ -93,7 +96,7 @@ export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true
   }, [enabled, withFields, datasetId, tableName, load])
 
   return {
-    datasets, datasetId, tables, tableName, fields, metaLoading,
+    datasets, datasetId, tables, views, tableName, fields, metaLoading,
     setDatasetId: (id: string) => { if (id !== datasetId) void load({ kind: 'tables', datasetId: id }) },
     setTableName: (table: string) => { if (table !== tableName) void load({ kind: 'schema', datasetId, table }) },
     refreshTables: (preferred = tableName) => {

@@ -258,6 +258,10 @@ fn child_view(app: &AppHandle, manager: &DacpManager, online: bool) -> Result<We
     } else {
         build_child(app, &main, &profile, extensions)?
     };
+    if crate::webview_zoom::attach(&view, manager.root.join("zoom"), online).is_err() {
+        let _ = view.close();
+        return Err(native_error("无法初始化网页缩放"));
+    }
     if view.hide().is_err() {
         let _ = view.close();
         return Err(native_error("无法隐藏嵌入页面"));
@@ -838,6 +842,7 @@ fn build_child(
     .extensions_path(extensions)
     .disable_drag_drop_handler()
     .focused(false)
+    .zoom_hotkeys_enabled(true)
     .auto_resize()
     .on_navigation(allowed_url)
     .initialization_script_for_all_frames(DISABLE_NATIVE_CONTEXT_MENU)
@@ -901,6 +906,7 @@ fn build_online_child(
     .extensions_path(extensions)
     .disable_drag_drop_handler()
     .focused(false)
+    .zoom_hotkeys_enabled(true)
     .auto_resize()
     .initialization_script_for_all_frames(DISABLE_NATIVE_CONTEXT_MENU)
     .initialization_script_for_all_frames(include_str!("online-link-navigation.js"))

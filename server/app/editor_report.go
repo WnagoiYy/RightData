@@ -151,12 +151,13 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 	if err != nil {
 		return nil, err
 	}
-	if err = lockDatabase(ctx, database); err != nil {
+	database, release, err := a.borrowReader(ctx, source.DatasetID, source.Table, database, true)
+	if err != nil {
 		return nil, err
 	}
 	var started int64
 	var query string
-	unlock := sync.OnceFunc(database.Mu.Unlock)
+	unlock := sync.OnceFunc(release)
 	defer func() {
 		unlock()
 		if started != 0 {

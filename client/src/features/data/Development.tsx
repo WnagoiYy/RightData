@@ -185,6 +185,7 @@ function formatsFor(field?: DataField) {
   return periodFormats;
 }
 const today = () => dayjs(Date.now() + 8 * 3600000).subtract(-new Date().getTimezoneOffset(), 'minute');
+const isMonthly = (job?: Job) => job?.mode === 'partition' && job.periodFormat === 'month';
 const stamp = (log: Log) => new Date(log.at * 1000).toLocaleString('zh-CN', { hour12: false });
 const badge = (log?: Log) =>
   !log ? (
@@ -794,6 +795,11 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                       onClick={() => {
                         setBackfill(j);
                         setForce(false);
+                        if (isMonthly(j)) {
+                          const lastMonth = today().subtract(1, 'month').endOf('month');
+                          setRange([lastMonth, lastMonth]);
+                          return;
+                        }
                         const end = today().add(j.schedule.dateOffsetDays, 'day');
                         setRange([end.subtract(j.days - 1, 'day'), end]);
                       }}
@@ -857,10 +863,15 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         >
           <Space orientation="vertical">
             <DatePicker.RangePicker
+              picker={isMonthly(backfill) ? 'month' : 'date'}
+              format={isMonthly(backfill) ? 'YYYY-MM' : 'YYYY-MM-DD'}
               separator="-"
               allowClear={false}
               value={range}
-              onChange={(v) => v?.[0] && v[1] && setRange([v[0], v[1]])}
+              onChange={(v) => {
+                if (!v?.[0] || !v[1]) return;
+                setRange(isMonthly(backfill) ? [v[0].endOf('month'), v[1].endOf('month')] : [v[0], v[1]]);
+              }}
             />
             {backfill?.mode === 'partition' && (
               <Space>

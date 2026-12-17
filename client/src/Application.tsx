@@ -256,16 +256,30 @@ function Application() {
     try { await pending; }
     finally { if (warmConnection.current === pending) warmConnection.current = undefined; }
   }, []);
-  // Keep the navigation and permissions returned at sign-in for this session.
-  // Only a failed initial load can be retried. API authorization stays server-side.
+  useEffect(() => {
+    if (!user?.id || previewId) return;
+    const reload = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey || event.shiftKey || event.isComposing) return;
+      if (event.key !== 'F5' && !((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'r')) return;
+      event.preventDefault();
+      if (!event.repeat) window.location.reload();
+    };
+    window.addEventListener('keydown', reload);
+    return () => window.removeEventListener('keydown', reload);
+  }, [user?.id, previewId]);
+
+  // Only a full main-window reload bypasses the native session snapshot.
   const loadLoginContext = useCallback(() => {
     const id = userRef.current?.id;
     if (!id || contextPending.current) return;
     setContextError(undefined);
     const request = ++contextRequest.current;
     const active = () => request === contextRequest.current && userRef.current?.id === id;
+    const navigationEntry = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    const query: Record<string, string> = { includeMenus: 'true' };
+    if (!previewId && navigationEntry?.type === 'reload') query.refreshNavigation = 'true';
     const pending = api.request<User & { navigation: MenuResponse }>(
-      '/api/v1/auth/me', { query: { includeMenus: 'true' } },
+      '/api/v1/auth/me', { query },
     ).then(({ navigation, ...current }) => {
       if (!active()) return;
       if (current.id !== id || !Array.isArray(navigation?.items)) throw new Error('登录信息加载失败，请重试');
@@ -280,7 +294,7 @@ function Application() {
       if (contextPending.current === pending) contextPending.current = undefined;
     });
     contextPending.current = pending;
-  }, []);
+  }, [previewId]);
   useEffect(() => { if (user) loadLoginContext(); }, [user?.id, loadLoginContext]);
 
   const updateProfile = useCallback((saved: User) => {

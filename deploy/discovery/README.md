@@ -8,9 +8,9 @@ This stateless Node.js service publishes short-lived Iroh endpoint records. It s
 
 服务部署在该主机的 `/opt/rightdata/discovery`，由 `rightdata-discovery.service` 管理单个只读、非 root Node 容器，监听 `127.0.0.1:18090`。运行镜像固定为 `node@sha256:de170b39439eb0e5a3444ad7d60b015614a381e10fecae2e30ec9e735122f38d`（Node 22.23.4），限额为每 IP 每分钟 600 次、每个 JSON 请求 16 KiB。
 
-升级时，OpenResty 443 站点需通过 `nginx-locations.inc` 只转发 `/v1/servers/` 和 `/rightdata-discovery/healthz`，覆盖 X-Forwarded-For 为真实来源 IP。使用既有 Let's Encrypt IP 证书、`snap.certbot.renew.timer` 和续期重载脚本，不新增公网监听端口。内部签名路径保持原样。
+OpenResty 在 TCP 443 转发节点发现、健康检查、/relay、/ping 和 /v1/phone/。后两类隧道使用 HTTPS Upgrade。/relay-auth 仅供本机中转服务调用。无需开放公网 UDP 443。
 
-部署时上传 `server.mjs`、`rightdata-discovery-container.service`、`nginx-locations.inc` 和 `install-container.sh` 到 `/opt/rightdata/discovery/`，确认固定镜像已拉取，再运行 `bash /opt/rightdata/discovery/install-container.sh`。脚本会保存部署前站点配置、验证 nginx 配置后重载，并校验公网健康响应确为 JSON。
+部署时上传 `server.mjs`、`rightdata-discovery-container.service`、`nginx-locations.inc` 、`relay.toml`、`rightdata-relay.service` 和 `install-container.sh` 到 `/opt/rightdata/discovery/`，确认固定镜像已拉取，再运行 `bash /opt/rightdata/discovery/install-container.sh`。脚本会保存部署前站点配置、验证 nginx 配置后重载，并校验公网健康响应确为 JSON。
 
 验证命令：`node test/client/discovery-live.mjs https://39.106.128.14`。它使用临时身份和随机地址摘要检查可信 TLS、注册、查询、续租、重放拒绝、无效签名拒绝及注销，并把结果保存到 `test/results/discovery-live.json`。临时登记在结束时删除。
 
@@ -18,7 +18,7 @@ This stateless Node.js service publishes short-lived Iroh endpoint records. It s
 
 ## 升级顺序
 
-先部署目录服务和 OpenResty 路由，再更新内网中转节点与外网客户端的网络服务。新旧目录路径和隧道协议不兼容，切换时需要协调升级。升级业务服务前备份数据目录，升级后确认 /api/probe 返回 RightData、API 主版本 1 和就绪状态。
+先部署公网目录、中转和 OpenResty 路由，配置手机出站连接，再升级内外网客户端的网络服务。内网电脑全部关机时，手机的出站连接可独立提供访问。
 
 内外网客户端应使用相同的服务地址。相同 IP 上的不同端口分开登记，同一服务的域名和 IP 也分开登记。多个内网使用相同私网地址时，应通过独立域名或不同发现目录区分。地址摘要仅用于查找节点，不能替代证书验证和业务登录。
 
@@ -42,7 +42,7 @@ Registration uses `PUT /v1/servers/{addressKey}/nodes/{endpointId}`:
 
 Successful registration returns the response header `RightData-Load: 1`. On subsequent renewals the node may include a signed `load` object, for example `{"active":3,"capacity":48,"kibPerSec":215}`. It carries the number of occupied forwarding slots, the node's total forwarding capacity and the combined KiB/s since the last sample. The directory returns this object with the node until the lease expires. No user, request path or business content is included. Clients without this header continue using the minimal registration above.
 
-Direct addresses must be sorted, unique numeric IP socket strings. Loopback and private addresses are valid. Hostnames are rejected and the service never resolves DNS for direct addresses. The registry rejects `relayUrl` and does not relay business traffic.
+Direct addresses must be sorted, unique numeric IP socket strings. Loopback and private addresses are valid. Hostnames are rejected and the service never resolves DNS for direct addresses. Only the built-in HTTPS relay URL is accepted in the signed relayUrl field. It is returned only for address hashes listed in DISCOVERY_RELAY_KEYS.
 
 Unregister with `DELETE` on the same endpoint path and body:
 
@@ -85,11 +85,26 @@ Nodes are sorted by endpoint ID. Signatures are never returned. `GET /healthz` i
 
 ## 客户端节点选择
 
-发现服务只返回短租约节点，不发布健康度或负载。客户端网络服务在本机内存中维护每个节点的连接质量：成功建立后端隧道会更新连接延迟 EWMA，活动隧道计入当前 in-flight 负载，连接失败会触发从 250 毫秒开始、最长 8 秒的指数退避。
+发现服务随短租约返回节点上报的负载。客户端网络服务在本机内存中维护每个节点的连接质量：成功建立后端隧道会更新连接延迟 EWMA，活动隧道计入当前 in-flight 负载，连接失败会触发从 250 毫秒开始、最长 8 秒的指数退避。
 
-每次需要 peer 路径时，客户端从未处于退避期的节点中选择“延迟 EWMA + in-flight 负载惩罚”最低者；同分时按 endpoint ID 稳定排序。单次请求最多尝试 3 个不同节点，并继续受 8 秒总连接截止时间约束。失败节点在退避期结束后会重新参与选择，成功后清除连续失败状态。统计不写入发现协议，也不跨进程持久化。客户端只连接发现结果中的内网节点，旧配置中的 `allowPublicRelay` 不再生效。
+每次需要 peer 路径时，客户端从未处于退避期的节点中选择“延迟 EWMA + in-flight 负载惩罚”最低者；同分时按 endpoint ID 稳定排序。每组最多尝试 3 个节点，客户端节点共用 8 秒预算，手机兜底另有 3 秒建链预算。失败节点在退避期结束后会重新参与选择，成功后清除连续失败状态。延迟统计仅保留在本机内存中。内置中转不使用第三方公共节点。
 
-桌面客户端发往本机代理的业务请求使用 HTTP/1，并且不保留空闲连接。单个请求及流式响应在同一条隧道上完成；下一个独立请求会新建代理隧道，让网络服务重新按当前健康、延迟和负载评分选择节点。
+按顺序尝试直连手机、通过目录中的可达地址直连客户端、经公网中转到客户端、经公网中转到手机。客户端直连端点只使用 IP，公网端点只使用指定的 HTTPS 中转，不进行公网打洞。内网节点按 30 秒租约周期上报负载。外网客户端在查询中附带签名。手机主动建立一条 TLS 长连接，通过 HTTP/2 CONNECT 复用，只转发到 127.0.0.1:8003。内层 HTTPS 始终由请求方验证手机证书。
+
+## 手机兜底部署
+
+在 server 目录设置 GOOS=linux、GOARCH=arm64、CGO_ENABLED=0，执行 go build -trimpath -o ../test/build/phone-relay ./hack/phone-relay。将二进制部署到 Termux 的 ~/rightdata-mobile/phone-relay/agent，将 deploy/server/linux/phone-relay.sh 以 LF 换行安装为 ~/.termux/boot/rightdata-relay，两个文件权限均为 0700。手机端依赖已有的 Debian 环境和本地 TLS 网关，独立于业务版本目录。
+
+在 Termux 执行以下命令创建或读取设备身份。仅复制输出的公钥，保留手机端 identity 文件。
+
+```sh
+umask 077
+proot-distro login --bind "$HOME/rightdata-mobile/phone-relay:/mnt/phone-relay" rightdata-debian -- env PRINT_PHONE_ID=1 /mnt/phone-relay/agent /mnt/phone-relay/identity
+```
+
+将 RIGHTDATA_PHONE_KEY=公钥 写入公网主机 /opt/rightdata/discovery/phone.env，核对 RIGHTDATA_PHONE_GROUP 为正式服务地址的 SHA-256，并包含在 DISCOVERY_RELAY_KEYS 中。重启 rightdata-discovery 后执行手机端 ~/.termux/boot/rightdata-relay。监督进程用文件锁防止重复启动，网络中断会自动重连。手机换机后需重新绑定公钥。
+
+测试环境运行 node test/client/network-service-integration.mjs --live-relay，临时允许 https://localhost:18445 的地址摘要。加 --phone 时使用 https://10.231.1.3:8003 的独立测试组，需同时配置测试环境的 RIGHTDATA_PHONE_GROUP，从环境变量 RIGHTDATA_RELAY_TEST_PASSWORD 读取测试密码。脚本启动两台临时节点，验证直连、加密中转、节点下线后的手机接管及恢复。测试结束撤销临时配置。
 
 本机代理连接预算为 15 秒，经代理执行的服务探测总预算为 20 秒，覆盖网络服务最长 8 秒的 peer 建链与节点重试截止时间。仅在调试构建且网络服务不存在时使用的直接请求仍保持 4 秒探测预算。
 

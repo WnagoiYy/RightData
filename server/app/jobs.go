@@ -352,10 +352,10 @@ func (a *App) resolveCommittedImport(job Job) bool {
 	if err != nil {
 		return false
 	}
-	if lockDatabase(ctx, database) != nil {
+	if database.share(ctx) != nil {
 		return false
 	}
-	defer database.Mu.Unlock()
+	defer database.unshare()
 	var actor, fingerprint, raw string
 	if err = database.DB.QueryRowContext(ctx, `SELECT actor,fingerprint,result FROM _rd_operations WHERE key=?`, job.IdempotencyKey).Scan(&actor, &fingerprint, &raw); err != nil || actor != job.ActorID || fingerprint != job.Fingerprint {
 		return false
@@ -467,7 +467,7 @@ func jobQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `
 
 func readImportColumns(ctx context.Context, tx *sql.Tx, table string) ([]importColumn, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT column_name,data_type FROM duckdb_columns()
-		WHERE database_name='vault' AND schema_name='main' AND table_name=? ORDER BY column_index`, table)
+		WHERE database_name=current_database() AND schema_name='main' AND table_name=? ORDER BY column_index`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -555,10 +555,10 @@ func (a *App) runImportJob(ctx context.Context, job Job, spec ImportJobSpec, exp
 	if err != nil {
 		return jobArtifact{}, err
 	}
-	if err := lockDatabase(ctx, database); err != nil {
+	if err := database.lockWrite(ctx); err != nil {
 		return jobArtifact{}, err
 	}
-	defer database.Mu.Unlock()
+	defer database.unlockWrite()
 	// A constraint or conversion error aborts a DuckDB transaction. Replay only
 	// a rolled-back batch under the same dataset lock to report the exact row.
 	return a.writeImport(ctx, database, job, spec, mode, authzRevision, rows, rows.height)

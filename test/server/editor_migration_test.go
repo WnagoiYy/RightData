@@ -113,7 +113,7 @@ func TestEditorReportScopeSummaryMaintenanceAndTokens(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.DB.ExecContext(testContext(t), `INSERT INTO vault.main.sales VALUES(9007199254740995,'north',30.00,'third')`); err != nil {
+	if _, err = db.DB.ExecContext(testContext(t), `INSERT INTO main.sales VALUES(9007199254740995,'north',30.00,'third')`); err != nil {
 		t.Fatal(err)
 	}
 	report := editorReport()
@@ -220,7 +220,7 @@ func TestEditorReportNoPrimaryKeyAndDrilldown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.DB.ExecContext(testContext(t), `CREATE TABLE vault.main.notes(region VARCHAR, amount DOUBLE); INSERT INTO vault.main.notes VALUES('north',1),('north',1),('south',2)`); err != nil {
+	if _, err = db.DB.ExecContext(testContext(t), `CREATE TABLE main.notes(region VARCHAR, amount DOUBLE); INSERT INTO main.notes VALUES('north',1),('north',1),('south',2)`); err != nil {
 		t.Fatal(err)
 	}
 	target := editorReport()

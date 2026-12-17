@@ -10,6 +10,8 @@ mod commands;
 #[path = "../../platform/connection_address.rs"]
 mod connection_address;
 mod dacp;
+#[cfg(windows)]
+mod webview_zoom;
 mod environment;
 mod error;
 #[path = "../../platform/launch_agent.rs"]
@@ -180,6 +182,10 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let root = app_data_root(app)?;
+            #[cfg(windows)]
+            if let Some(main) = app.get_webview("main") {
+                main.set_zoom(1.0)?;
+            }
             let updater = updater::UpdateManager::from_build(root.join("updates"));
             #[cfg(target_os = "macos")]
             let relaunch = macos_update::relaunch_id();

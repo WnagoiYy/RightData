@@ -1,13 +1,38 @@
+import { useEffect, useState } from 'react'
 import { Button, Empty, Radio, Select, Space, Switch, Tooltip } from 'antd'
 import { DeleteOutlined, InfoCircleOutlined, PlusOutlined } from '@ant-design/icons'
 import { profileGroups } from '../admin/user-profile'
-import type { ReportBody } from './types'
+import type { ConfigApi, ReportBody } from './types'
 
 const userFields = [{ value: 'username', label: '账号' }, ...profileGroups.flatMap(group => group.fields.map(({ key, label }) => ({ value: key, label })))]
 type Policy = NonNullable<ReportBody['dataPermission']>
-type Props = { value: ReportBody; onChange: (next: ReportBody) => void }
+type Props = { api: ConfigApi; value: ReportBody; onChange: (next: ReportBody) => void }
 
-export function ReportDataPermissionEditor({ value, onChange }: Props) {
+function ExemptionValues({ api, field, index, values, onChange }: {
+  api: ConfigApi; field: string; index: number; values: string[]; onChange: (values: string[]) => void
+}) {
+  const [open, setOpen] = useState(false)
+  const [options, setOptions] = useState<string[]>([])
+  const [loading, setLoading] = useState(false)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (!open) return
+    let current = true
+    setLoading(true)
+    setFailed(false)
+    api.request<{ values: string[] }>('/api/v1/report-profile-options', { query: { field } })
+      .then(result => { if (current) setOptions(result.values) })
+      .catch(() => { if (current) setFailed(true) })
+      .finally(() => { if (current) setLoading(false) })
+    return () => { current = false }
+  }, [api, field, open])
+  return <Select mode="tags" aria-label={`免过滤固定值 ${index + 1}`} placeholder="选择或输入，回车添加"
+    value={values} loading={loading} onOpenChange={setOpen} options={options.map(value => ({ value, label: value }))}
+    notFoundContent={loading ? '加载中…' : failed ? '加载失败，可手动输入' : '暂无可选值，可手动输入'}
+    onChange={(next: string[]) => onChange([...new Set(next.map(v => v.trim()).filter(Boolean))])} />
+}
+
+export function ReportDataPermissionEditor({ api, value, onChange }: Props) {
   const fields = value.fields ?? []
   const policy: Policy = value.dataPermission ?? { enabled: false, logic: 'and', rules: [] }
   const { rules = [], exemptions = [] } = policy
@@ -43,7 +68,7 @@ export function ReportDataPermissionEditor({ value, onChange }: Props) {
           return <div className="rd-binding-row" key={i}>
             <Select aria-label={`免过滤用户字段 ${i+1}`} value={item.userField} options={userFields} onChange={userField => patch({ userField, values: [] })} />
             <span>属于</span>
-            <Select mode="tags" aria-label={`免过滤固定值 ${i+1}`} placeholder="输入固定值后回车，可填多个" value={item.values} onChange={(values: string[]) => patch({ values: [...new Set(values.map(v => v.trim()).filter(Boolean))] })} />
+            <ExemptionValues key={item.userField} api={api} field={item.userField} index={i} values={item.values} onChange={values => patch({ values })} />
             <Button type="text" danger aria-label={`删除免过滤条件 ${i+1}`} icon={<DeleteOutlined />} onClick={() => update({ exemptions: exemptions.filter((_, j) => i !== j) })} />
           </div>
         })}

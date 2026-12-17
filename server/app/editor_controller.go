@@ -148,10 +148,11 @@ func (a *App) readEditorTokenRow(ctx context.Context, source EditorSource, repor
 	if err != nil {
 		return nil, err
 	}
-	if err = lockDatabase(ctx, database); err != nil {
+	database, release, err := a.borrowReader(ctx, source.DatasetID, source.Table, database, true)
+	if err != nil {
 		return nil, err
 	}
-	defer database.Mu.Unlock()
+	defer release()
 	schema, err := a.rawSchema(ctx, database, source.Table)
 	if err != nil {
 		return nil, err

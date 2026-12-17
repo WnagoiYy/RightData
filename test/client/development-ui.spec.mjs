@@ -193,3 +193,35 @@ test('账期从目标表选列，日期自动匹配，整数可以选月', async
       schedule: { enabled: true },
     });
 });
+
+test('月账期手动补数按月选择并提交月末日期', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2024-03-15T04:00:00Z'));
+  const control = await installNativeMock(page);
+  const runs = [];
+  control.development = (q) => {
+    if (q.action === 'list')
+      return [{
+        id: 'monthly', name: '月度订单', mode: 'partition', periodFormat: 'month',
+        schedule: { enabled: false, dateOffsetDays: -1 }, sources: [], table: 'orders', days: 10, sql: 'select 1',
+      }];
+    if (q.action === 'run') runs.push(q);
+    return [];
+  };
+  await page.goto('/#development');
+  const open = page.getByRole('button', { name: '补数', exact: true });
+  const dialog = page.getByRole('dialog');
+  const submit = dialog.getByRole('button', { name: '开始补数' });
+  await open.click();
+  await expect(dialog.locator('input').first()).toHaveValue('2024-02');
+  await expect(dialog.locator('input').last()).toHaveValue('2024-02');
+  await submit.click();
+  await expect.poll(() => runs[0]).toMatchObject({ manual: true, force: false, start: '20240229', end: '20240229' });
+  await expect(dialog).toBeHidden();
+  await open.click();
+  await dialog.locator('input').first().click();
+  const month = (date) => page.locator('.ant-picker-month-panel:visible td[title="' + date + '"]').first();
+  await month('2024-01').click({timeout:5000});
+  await month('2024-04').click({timeout:5000});
+  await submit.click();
+  await expect.poll(() => runs[1]).toMatchObject({ start: '20240131', end: '20240430' });
+});

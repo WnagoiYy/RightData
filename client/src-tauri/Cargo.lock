@@ -641,7 +641,7 @@ dependencies = [
 
 [[package]]
 name = "client"
-version = "0.1.21"
+version = "0.1.22"
 dependencies = [
  "aes-gcm",
  "axum",
@@ -674,6 +674,8 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "webview2-com",
+ "windows-core",
  "windows-sys 0.61.2",
  "zeroize",
  "zip",

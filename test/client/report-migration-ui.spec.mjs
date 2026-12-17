@@ -10,11 +10,21 @@ test('主内容区报表配置读取字段、保存能力并预览精确整数',
   await expect(editor).toBeVisible();
   await expect(page.locator('.ant-drawer')).toHaveCount(0);
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  await editor.getByLabel('报表名称', { exact: true }).fill('迁移报表');
+  const name = editor.getByLabel('报表名称', { exact: true });
+  await expect(name).toHaveValue('');
+  await expect(editor.getByRole('switch', { name: '启用', exact: true })).toBeChecked();
+  await expect(editor.getByText('请选择编号系列')).toBeVisible();
   await editor.getByLabel('数据库连接', { exact: true }).click();
   await page.getByText('权益业务库', { exact: true }).click();
   await editor.getByLabel('数据表', { exact: true }).click();
   await page.locator('.ant-select-item-option-content').filter({ hasText: '权益明细' }).click();
+  await expect(name).toHaveValue('权益明细');
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(page.locator('.ant-message').getByText('请选择编号系列')).toBeVisible();
+  expect([...control.configs.values()].some(c => c.name === '权益明细')).toBe(false);
+  await editor.getByLabel('编号系列').click();
+  await page.locator('.ant-select-item-option-content').filter({ hasText: 'R · 通用报表' }).click();
+  await name.fill('迁移报表');
   await editor.getByRole('tab', { name: '字段显示', exact: true }).click();
   await expect(editor.getByLabel('编号 显示名称', { exact: true })).toHaveValue('编号');
   await editor.getByLabel('编号 显示名称', { exact: true }).fill('流水编号');
@@ -80,3 +90,62 @@ test('资源维护使用记录令牌和字段白名单，分页向服务端读�
   await expect.poll(() => control.requests.filter(item => item.path === '/api/v1/resources/daily-report/execute').at(-1)?.body.offset).toBe(20);
 });
 
+
+test('同步表结构保留草稿、字段顺序、嵌套过滤、排序及数据权限', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const field = name => ({ fieldName: name, labelName: name, isShow: true, dataType: 'VARCHAR', showType: '文本', width: 164, align: 'left', searchType: '文本精确匹配', canEdit: true });
+  const rules = {
+    sortRules: ['地市 desc'],
+    fixedFilters: [{ logic: 'or', rules: [{ field: '地市', op: 'eq', value: '贵阳' }] }],
+    dataPermission: { enabled: true, logic: 'and', rules: [{ field: '地市', userField: 'company' }], exemptions: [{ userField: 'department', values: ['管理部'] }] },
+  };
+  const report = control.configs.get('daily-report');
+  report.body = { enabled: true, source: { datasetId: 'rights-db', table: '权益明细' }, fields: [field('产品'), field('地市')], ...rules };
+  control.reportSchema = [{ name: '地市', dataType: 'VARCHAR' }, { name: '产品', dataType: 'VARCHAR' }, { name: '数量', dataType: 'INTEGER' }];
+  await page.goto('/#reports');
+  await page.locator('.rd-config-name-button').filter({hasText:report.name}).click();
+  const editor = page.getByRole('region', { name: '报表编辑' });
+  const sync = editor.getByRole('button', { name: '同步表结构' });
+  await editor.getByRole('tab', { name: '字段显示' }).click();
+  await editor.getByLabel('产品 显示名称', {exact:true}).fill('业务产品');
+  await sync.click();
+  await expect(editor.getByLabel('数量 显示', {exact:true})).not.toBeChecked();
+  await sync.click();
+  await expect(page.getByText('表结构已是最新')).toBeVisible();
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  const saved = () => control.configs.get('daily-report');
+  await expect.poll(() => saved().body.fields.length).toBe(3);
+  expect(saved().body).toMatchObject({ ...rules, fields: [{ ...field('产品'), labelName: '业务产品' }, field('地市'), { fieldName: '数量', isShow: false, dataType: 'INTEGER' }] });
+  control.reportSchema = [{ name: '产品', dataType: 'VARCHAR' }, { name: '数量', dataType: 'BIGINT' }];
+  await sync.click();
+  const dialog = page.getByRole('dialog', { name: '确认同步表结构' });
+  await expect(dialog).toContainText('INTEGER → BIGINT');
+  await expect(dialog).toContainText('数据权限「地市」');
+  await dialog.getByRole('button', { name: '取消' }).click();
+  await expect(editor.getByLabel('地市 显示名称', {exact:true})).toBeVisible();
+  await sync.click();
+  await dialog.getByRole('button', { name: '应用到草稿' }).click();
+  await expect(editor.getByLabel('启用数据权限')).toBeChecked();
+  await editor.locator('.rd-editor-toolbar button').filter({hasText:/^保存$/}).click();
+  await expect(page.getByText(/请先修正.*固定过滤.*默认排序.*数据权限/)).toBeVisible();
+  expect(saved().body.fields.length).toBe(3);
+});
+
+test('新建报表切换数据表时只更新自动填写的名称', async ({ page }) => {
+  const control = await installNativeMock(page);
+  control.sqlTables = ['权益明细', '权益汇总'];
+  await page.goto('/#reports');
+  await page.getByRole('button', { name: '新增报表', exact: true }).click();
+  const editor = page.getByRole('region', { name: '报表编辑' });
+  const name = editor.getByLabel('报表名称');
+  await editor.getByLabel('数据库连接', { exact: true }).click();
+  await page.getByText('权益业务库', { exact: true }).click();
+  for (const [index, table] of ['权益明细', '权益汇总', '权益明细'].entries()) {
+    if (index === 2) await name.fill('手动命名');
+    await editor.getByLabel('数据表', { exact: true }).click();
+    await page.locator('.ant-select-item-option-content:visible').filter({ hasText: table }).click();
+    if (index) await page.getByRole('dialog').getByRole('button', { name: /切\s*换/ }).click();
+    await expect(page.getByRole('dialog')).toHaveCount(0);
+    await expect(name).toHaveValue(index === 2 ? '手动命名' : table);
+  }
+});

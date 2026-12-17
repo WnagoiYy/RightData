@@ -191,7 +191,7 @@ test('rejects identity mismatches, unsafe endpoint data, and unknown secret-bear
     });
     const relayResult = await requestJson(baseUrl, path, { method: 'PUT', body: unsafeRelay });
     assert.equal(relayResult.status, 400);
-    assert.equal(relayResult.body.code, 'unknown_field');
+    assert.equal(relayResult.body.code, 'invalid_relay');
   });
 });
 
@@ -230,5 +230,74 @@ test('signed relay load is bounded and cannot be changed after signing', async (
     assert.notEqual((await put({...signed,load:{...load,active:0}})).status, 200);
     assert.equal((await put(make({...load,active:49}))).status, 400);
     assert.equal((await put(make({...load,kibPerSec:-1}))).status, 400);
+  });
+});
+
+test('relay admission requires live registration or signed discovery in the configured group', async () => {
+  let now = Date.now();
+  const key = 'a'.repeat(64);
+  await withServer({now: () => now, relayKeys:[key]}, async base => {
+    const host = createIdentity(), reader = createIdentity();
+    const collection = '/v1/servers/' + key + '/nodes';
+    const path = collection + '/' + host.endpointId;
+    const allowed = async identity => (await requestJson(base,'/relay-auth',{method:'POST', headers:{'x-iroh-endpoint-id':identity.endpointId}})).body;
+    assert.equal(await allowed(host), false);
+    const body = signedBody(host,'PUT',path,now+60000,{directAddresses:[],relayUrl:'https://39.106.128.14'});
+    assert.equal((await requestJson(base,path,{method:'PUT',body})).status,200);
+    assert.equal(await allowed(host),true);
+    assert.equal(await allowed(reader),false);
+    const headers={'X-RightData-Reader':JSON.stringify(signedBody(reader,'GET',collection,now+60000,{}))};
+    const result = await requestJson(base,collection,{headers});
+    assert.equal(result.body.nodes[0].relayUrl,body.relayUrl);
+    assert.equal(await allowed(reader),true);
+    assert.equal((await requestJson(base,collection,{headers})).status,409);
+    now += 61000;
+    assert.equal(await allowed(host),false);
+    assert.equal(await allowed(reader),false);
+  });
+});
+
+test('phone fallback binds the registered identity and isolates simultaneous tunnels', async () => {
+  const { request } = await import('node:http');
+  const { createServer } = await import('node:http2');
+  const { randomUUID } = await import('node:crypto');
+  const phone = createIdentity(), reader = createIdentity();
+  const key = 'b'.repeat(64);
+  const register = '/v1/phone/register', path = '/v1/phone/' + key;
+  await withServer({ phoneKey: phone.endpointId, phoneGroup: key, relayKeys: [key] }, async base => {
+    const expiry = Date.now()+60000;
+    const dial = (route, identity, nonce = randomUUID()) => new Promise((resolve,reject) => {
+      const proof = signedBody(identity,'GET',route,expiry,{nonce});
+      const req = request(base+route,{headers:{Connection:'Upgrade',Upgrade:'rightdata',
+        'X-RightData-Reader':JSON.stringify(proof)}});
+      req.on('response',r=>{r.resume();resolve(r.statusCode)});
+      req.on('upgrade',(_,socket,head)=>{if(head.length)socket.unshift(head);resolve(socket)});
+      req.on('error',reject);
+      req.end();
+    });
+    assert.equal(await dial(register,reader),403);
+    assert.equal(await dial(path,reader),503);
+    const h2=createServer();
+    h2.on('stream',(stream,headers)=>{
+      assert.equal(headers[':method'],'CONNECT');
+      assert.equal(headers[':authority'],'backend');
+      stream.respond({':status':200});
+      stream.pipe(stream);
+    });
+    const upstream=await dial(register,phone);
+    try {
+      h2.emit('connection',upstream);
+      assert.equal(await dial('/v1/phone/'+'a'.repeat(64),reader),403);
+      const nonce=randomUUID();
+      await Promise.all([nonce,randomUUID(),randomUUID()].map(async value=>{
+        const socket=await dial(path,reader,value);
+        try {
+          const data=once(socket,'data');
+          socket.write(value);
+          assert.equal((await data)[0].toString(),value);
+        } finally {socket.destroy();}
+      }));
+      assert.equal(await dial(path,reader,nonce),409);
+    } finally {upstream.destroy();h2.close();}
   });
 });

@@ -29,13 +29,13 @@ function useSeries(api: ConfigApi, path: string, active = true) {
 }
 
 export function ReportSeriesSelect({ api, value, onChange }: {
-  api: ConfigApi; value: string; onChange: (prefix: string) => void
+  api: ConfigApi; value?: string; onChange: (prefix: string) => void
 }) {
   const { items, loading } = useSeries(api, '/api/v1/report-series', usePageVisible())
   const selected = items.find(item => item.prefix === value)
   return <Space size={8}>
-    <span>编号系列</span>
-    <Select aria-label="编号系列" style={{ width: 156 }} loading={loading} value={value}
+    <span><span aria-hidden="true" style={{ color: 'var(--ant-color-error, #ff4d4f)' }}>* </span>编号系列</span>
+    <Select aria-label="编号系列" aria-required="true" placeholder="请选择编号系列" style={{ width: 156 }} loading={loading} value={value}
       options={items.map(item => ({ value: item.prefix, label: item.prefix + ' · ' + item.name }))}
       onChange={onChange} />
     {selected && <span className="muted">预计 {selected.next}</span>}

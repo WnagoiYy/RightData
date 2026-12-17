@@ -1,6 +1,6 @@
 [package]
 name = "client"
-version = "0.1.21"
+version = "0.1.22"
 description = "A Tauri App"
 authors = ["you"]
 edition = "2024"
@@ -51,7 +51,9 @@ rmcp = { version = "0.9", features = ["client", "transport-streamable-http-clien
 tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+webview2-com = "0.39.1"
+windows-core = "0.62"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Registry", "Win32_System_Services", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

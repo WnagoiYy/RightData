@@ -44,7 +44,7 @@ test('SQL uses a local light editor and resizes without losing the current query
   await page.keyboard.press('Control+A');
   await page.keyboard.insertText(sql);
   await page.keyboard.press('Control+Enter');
-  await expect.poll(() => control.requests.filter(request => request.path?.endsWith('/sql:query')).at(-1)?.body.sql).toBe(sql);
+  await expect.poll(() => control.requests.filter(request => request.path?.endsWith('/sql:execute')).at(-1)?.body.sql).toBe(sql);
   await expect(page.locator('.rd-result-cell').filter({ hasText: /^无线鼠标 1$/ })).toBeVisible();
   await expect(page.locator('.rd-sql-source .monaco-editor')).toHaveCSS('background-color', /^rgb\(25[0-5], 25[0-5], 25[0-5]\)$/);
   await expect.poll(() => page.locator('.rd-sql-source .view-line span').evaluateAll(nodes => new Set(nodes.map(node => getComputedStyle(node).color)).size)).toBeGreaterThan(1);
@@ -86,8 +86,8 @@ test('SQL uses a local light editor and resizes without losing the current query
   await expect(page.getByLabel('SQL 查询编辑器')).toBeVisible();
   await page.getByLabel('SQL 查询编辑器').focus();
   await page.keyboard.press('Control+Enter');
-  await expect.poll(() => control.requests.filter(request => request.path?.endsWith('/sql:query')).length).toBe(2);
-  expect(control.requests.filter(request => request.path?.endsWith('/sql:query')).at(-1).body.sql).toBe(sql);
+  await expect.poll(() => control.requests.filter(request => request.path?.endsWith('/sql:execute')).length).toBe(2);
+  expect(control.requests.filter(request => request.path?.endsWith('/sql:execute')).at(-1).body.sql).toBe(sql);
 
   for (const viewport of [{ width: 980, height: 640 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
@@ -186,4 +186,39 @@ test('数据查询工具栏优先收窄选择框，窄窗口允许折行', async
     }
     if (width === 1366) await bar.screenshot({ path: 'test/results/data-query-toolbar.png' });
   }
+});
+
+test('SQL 空库无需选表，跨库浏览不切换默认库，确认写入后刷新目录', async ({page}) => {
+  const control = await installNativeMock(page);
+  control.datasets = [{id:'east',name:'东区'}, {id:'west',name:'西区'}];
+  control.sqlTables = [];
+  await page.goto('/#data');
+  await page.getByText('SQL',{exact:true}).click();
+  await expect(page.getByLabel('数据表',{exact:true})).toHaveCount(0);
+  const editor = page.getByLabel('SQL 查询编辑器');
+  await editor.focus();
+  await page.keyboard.insertText('select 1');
+  const run = page.getByRole('button',{name:/search 执行$/});
+  await run.click();
+  const requests = () => control.requests.filter(r=>r.path?.endsWith('/sql:execute'));
+  await expect.poll(()=>requests().length).toBe(1);
+  control.sqlTables=['明细'];
+  await page.getByLabel('浏览数据库').click();
+  await page.locator('.ant-select-item-option-content').getByText('西区',{exact:true}).click();
+  await page.locator('.rd-table-list button').filter({hasText:'明细'}).dblclick();
+  await expect(page.locator('.rd-sql-source .view-lines')).toContainText('"西区"."明细"');
+  await page.getByLabel('浏览数据库').click();
+  await page.locator('.ant-select-item-option-content').getByText('东区',{exact:true}).click();
+  await editor.focus();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.insertText('create view 新视图 as select 1 as 值');
+  control.sqlConfirm=true;
+  await run.click();
+  await page.getByRole('button',{name:'取消',exact:true}).click();
+  expect(requests()).toHaveLength(2);
+  await run.click();
+  await page.getByRole('button',{name:'确认执行',exact:true}).click();
+  await expect(page.locator('.rd-table-list')).toContainText('新视图');
+  expect(requests().at(-1).path).toBe('/api/v1/datasets/east/sql:execute');
+  expect(requests().at(-1).body.confirm).toBe(true);
 });

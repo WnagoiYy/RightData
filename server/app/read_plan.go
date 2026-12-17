@@ -5,7 +5,7 @@ import (
 	"database/sql"
 )
 
-// Only for compiler-generated SELECTs on a locked business database. One
+// Only for compiler-generated SELECTs on a leased reader. One
 // template per slot, no result cache. A one-off query uses the ordinary
 // QueryContext path, and a different template evicts the previous statement.
 type recentSelect struct {
@@ -48,7 +48,7 @@ func (s *recentSelect) prepare(ctx context.Context, db *sql.DB, query string, ar
 	return s.stmt
 }
 
-// Prepare before BeginTx. The transaction holds the file's sole connection
+// Prepare before BeginTx. The transaction holds one connection
 // until the caller has read both the page and its totals.
 func (db *Database) openPage(ctx context.Context, query string, args []any) (*sql.Tx, *sql.Rows, error) {
 	stmt := db.page.prepare(ctx, db.DB, query, args)

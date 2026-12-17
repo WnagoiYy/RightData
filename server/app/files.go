@@ -68,6 +68,7 @@ type storedFileRecord struct {
 }
 
 func (a *App) dataFilesDir() string { return filepath.Join(a.Config.DataDir, "databases") }
+func (a *App) sqlStage() string     { return filepath.Join(a.dataFilesDir(), "sql-stage") }
 func (a *App) snapshotsDir() string { return filepath.Join(a.dataFilesDir(), "snapshots") }
 func (a *App) filesDir() string     { return filepath.Join(a.Config.DataDir, "files") }
 func (a *App) resultsDir() string   { return filepath.Join(a.Config.DataDir, "results") }
@@ -536,7 +537,13 @@ func (a *App) createBackupWithID(ctx context.Context, user *User, sourceID, id s
 	} else if err == nil {
 		database.Mu.Lock()
 		defer database.Mu.Unlock()
-		err = copyEncryptedDatabase(ctx, database.DB, path, source.Password, id)
+		staged := filepath.Join(a.sqlStage(), id+".duckdb")
+		defer os.Remove(staged)
+		defer os.Remove(staged + ".wal")
+		err = copyEncryptedCatalog(ctx, database.DB, staged, source.Password, id, database.Catalog)
+		if err == nil {
+			err = os.Rename(staged, path)
+		}
 	}
 	if err != nil {
 		_ = os.Remove(path)
@@ -597,7 +604,7 @@ func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 				return Error(409, "file_in_use", "数据库文件正在使用")
 			}
 			defer managed.Mu.Unlock()
-			if err = managed.DB.Close(); err != nil {
+			if err = a.detachBusiness(ctx, managed); err != nil {
 				return Error(409, "file_in_use", "数据库文件暂时无法关闭")
 			}
 			delete(a.handles, id)
@@ -609,11 +616,8 @@ func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 		}
 		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
-		if reopened, openErr := openEncrypted(restoreCtx, item.Path, item.Password, a.snapshotsDir()); openErr == nil {
-			managed.DB = reopened
-			managed.columns, managed.constraints = nil, nil
-			managed.page, managed.total = recentSelect{}, recentSelect{}
-			a.handles[id] = managed
+		if reopened, openErr := a.attachBusiness(restoreCtx, id, item.Path, item.Password); openErr == nil {
+			a.handles[id] = reopened
 		}
 	}
 	pending := item.Path + ".deleting-" + NewID()

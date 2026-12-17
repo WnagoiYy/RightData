@@ -1,8 +1,9 @@
+import { missingReportRules, type ReportSchemaDiff } from './report-schema'
 import { ReportDataPermissionEditor } from './ReportDataPermissionEditor'
 import { Failure } from '../../components/Feedback'
 import { useEffect, useRef, useState } from 'react'
-import { Checkbox, Empty, Input, InputNumber, Modal, Radio, Select, Space, Switch, Table, Tabs, Tag, Tooltip, type TableColumnsType } from 'antd'
-import { AlignCenterOutlined, AlignLeftOutlined, AlignRightOutlined } from '@ant-design/icons'
+import { App, Button, Checkbox, Empty, Input, InputNumber, Modal, Radio, Select, Space, Switch, Table, Tabs, Tag, Tooltip, type TableColumnsType } from 'antd'
+import { SyncOutlined, AlignCenterOutlined, AlignLeftOutlined, AlignRightOutlined } from '@ant-design/icons'
 import { defaultReportUnit, isNumericField, normalizedReportSearch, reportExample, reportSearchTypes, reportShowTypes, reportUnitOptions } from './report-format'
 import { LegacyReportEditor, LegacyReportSortEditor, type ReportEditorProps } from './LegacyReportEditor'
 import { SourcePicker, type SourceField } from './SourcePicker'
@@ -18,6 +19,8 @@ function fieldFromColumn(column: SourceField): ReportField {
 
 export function ReportEditor(props: ReportEditorProps) {
   const { api, value, resources, onChange } = props
+  const { message } = App.useApp()
+  const [review, setReview] = useState<{ original: ReportBody; next: ReportBody; details: string[] }>()
   const [activeTab, setActiveTab] = useState('basic')
   const [sourceLoading, setSourceLoading] = useState(false)
   const [sourceError, setSourceError] = useState('')
@@ -45,6 +48,57 @@ export function ReportEditor(props: ReportEditorProps) {
     }
     if (fields.length || value.primaryDefinitionId) Modal.confirm({ title: '切换数据来源？', content: '将重新读取字段，并清空固定过滤和默认排序。', okText: '切换', cancelText: '取消', onOk: change })
     else void change()
+  }
+
+  const syncSchema = async () => {
+    if (!value.source?.table || sourceLoading) return
+    const current = ++sequence.current
+    setSourceError('')
+    setSourceLoading(true)
+    try {
+      const diff = await api.request<ReportSchemaDiff>('/api/v1/configs/report/schema-sync', {
+        method: 'POST',
+        body: { datasetId: value.source.datasetId, table: value.source.table,
+          fields: fields.map(field => ({ name: field.fieldName, dataType: field.dataType })) },
+      })
+      if (current !== sequence.current) return
+      const report = currentValue.current
+      if (report.source?.datasetId !== value.source.datasetId || report.source?.table !== value.source.table || report.fields !== value.fields) {
+        message.warning('报表字段已更改，请重新同步')
+        return
+      }
+      if (!diff.added.length && !diff.removed.length && !diff.changed.length) {
+        message.info('表结构已是最新')
+        return
+      }
+      const changes = new Map(diff.changed.map(column => [column.name, column.dataType]))
+      const removed = new Set(diff.removed)
+      const details: string[] = []
+      if (diff.removed.length) details.push('从报表移除字段：' + diff.removed.join('、'))
+      const kept = fields.filter(field => !removed.has(field.fieldName)).map(field => {
+        const dataType = changes.get(field.fieldName)
+        if (!dataType) return field
+        const disableSummary = field.canSummary && !isNumericField({ dataType })
+        details.push(field.fieldName + '：' + (field.dataType || '未指定') + ' → ' + dataType + (disableSummary ? '（取消汇总）' : ''))
+        return { ...field, dataType, ...(disableSummary ? { canSummary: false } : {}) }
+      })
+      const added = diff.added.map(column => ({ ...fieldFromColumn(column), isShow: false }))
+      const next = { ...report, fields: [...kept, ...added] }
+      if (added.length) details.push('新增字段（默认隐藏）：' + diff.added.map(item => item.name).join('、'))
+      const missing = missingReportRules(next)
+      if (missing.length) details.push('以下配置将保留，请在保存前重新选择字段：' + missing.join('、'))
+      if (diff.removed.length || diff.changed.length || missing.length) {
+        setReview({ original: report, next, details })
+      } else {
+        onChange(next)
+        setActiveTab('display')
+        message.success('已追加 ' + added.length + ' 个字段，默认隐藏')
+      }
+    } catch (cause) {
+      if (current === sequence.current) message.error(formatError(cause, '同步表结构失败'))
+    } finally {
+      if (current === sequence.current) setSourceLoading(false)
+    }
   }
 
   const displayColumns: TableColumnsType<ReportField> = [
@@ -75,7 +129,18 @@ export function ReportEditor(props: ReportEditorProps) {
   const legacy = !value.source && !!(value.primaryDefinitionId || value.definitionIds?.length)
   const fieldOptions = fields.map(field => ({ value: field.fieldName, label: field.labelName || field.fieldName }))
   return <div className="rd-report-editor">
-    <Tabs activeKey={activeTab} onChange={setActiveTab} items={[
+    <Modal centered title="确认同步表结构" open={!!review} okText="应用到草稿" cancelText="取消" onCancel={() => setReview(undefined)} onOk={() => {
+      if (!review) return
+      setReview(undefined)
+      if (review.original !== value) { message.warning('报表已更改，请重新同步'); return }
+      onChange(review.next)
+      setActiveTab(missingReportRules(review.next).length ? 'other' : 'display')
+    }}>
+      <div style={{ maxHeight: '50vh', overflow: 'auto', overflowWrap: 'anywhere' }}>
+        {review?.details.map((line, index) => <p key={index}>{line}</p>)}
+      </div>
+    </Modal>
+    <Tabs tabBarExtraContent={!legacy && <Button icon={<SyncOutlined />} disabled={!value.source?.table} loading={sourceLoading} onClick={syncSchema}>同步表结构</Button>} activeKey={activeTab} onChange={setActiveTab} items={[
       { key: 'basic', label: '基础信息' },
       { key: 'display', label: '字段显示' },
       { key: 'query', label: '查询与编辑' },
@@ -103,7 +168,7 @@ export function ReportEditor(props: ReportEditorProps) {
             <label className="rd-report-sort"><span>默认排序</span><Select aria-label="默认排序" mode="multiple" allowClear showSearch optionFilterProp="label" placeholder="选择排序字段" value={value.sortRules ?? []} options={fieldOptions.flatMap(field => [{ value: `${field.value} asc`, label: `${field.label} ↑` }, { value: `${field.value} desc`, label: `${field.label} ↓` }])} onChange={sortRules => onChange({ ...value, sortRules })} /></label>
             <section><strong>固定过滤</strong><ResourceFilterEditor fields={fieldOptions} value={value.fixedFilters ?? []} onChange={fixedFilters => onChange({ ...value, fixedFilters })} /></section>
           </div>
-          <ReportDataPermissionEditor value={value} onChange={onChange} />
+          <ReportDataPermissionEditor api={api} value={value} onChange={onChange} />
         </div>)}
   </div>
 }

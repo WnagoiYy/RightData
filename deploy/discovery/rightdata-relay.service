@@ -1,0 +1,16 @@
+[Unit]
+Description=RightData authenticated Iroh relay
+Requires=docker.service
+After=docker.service network-online.target rightdata-discovery.service
+Wants=network-online.target rightdata-discovery.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/docker run --rm --name rightdata-relay --network host --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE --security-opt no-new-privileges --memory 96m --pids-limit 48 --log-opt max-size=5m --log-opt max-file=2 --env TOKIO_WORKER_THREADS=2 --mount type=bind,source=/opt/rightdata/discovery/relay.toml,target=/etc/relay.toml,readonly --mount type=bind,source=/opt/1panel/apps/openresty/openresty/www/sites/bollmonitor/certs,target=/certs,readonly n0computer/iroh-relay@sha256:f73d0028e9dcb08372d65ae48ec84e4c875812d754877c074a10658e3948d5d3 -c /etc/relay.toml
+ExecStop=/usr/bin/docker stop --time 10 rightdata-relay
+Restart=always
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

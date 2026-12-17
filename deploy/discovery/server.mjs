@@ -1,9 +1,11 @@
+import { connect as connectH2 } from 'node:http2';
 import http from 'node:http';
 import { createPublicKey, verify } from 'node:crypto';
 import { isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 
 const DISCOVERY_PROTOCOL = 'rightdata/discovery/1';
+const RELAY = 'https://39.106.128.14';
 const NODE_PROTOCOL = 'rightdata/relay/1';
 const PUBLIC_KEY_PREFIX = Buffer.from('302a300506032b6570032100', 'hex');
 
@@ -158,11 +160,28 @@ export function createDiscoveryServer(options = {}) {
   const trustProxy = options.trustProxy === true;
   const nodes = new Map();
   const replay = new Map();
+  const relayKeys = new Set(options.relayKeys ?? []);
+  const readers = new Map();
+  function allowReader(id, key, time) {
+    if (!readers.has(id) && readers.size >= 10000) throw new HttpError(503, 'capacity_reached', '中转服务繁忙');
+    readers.set(id, { key, expiresAt: time + 120000 });
+  }
+  function relayAllowed(id, time) {
+    const reader = readers.get(id);
+    for (const key of relayKeys) {
+      const group = nodes.get(key);
+      if (group?.get(id)?.relayUrl) return true;
+      if (reader?.key === key && reader.expiresAt > time && group &&
+          [...group.values()].some(node => node.relayUrl)) return true;
+    }
+    return false;
+  }
   const rates = new Map();
   let totalNodes = 0;
   let lastRatePrune = 0;
 
   function prune(time) {
+    for (const [id, reader] of readers) if (reader.expiresAt <= time) readers.delete(id);
     for (const [signature, expiry] of replay) if (expiry <= time) replay.delete(signature);
     for (const [addressKey, group] of nodes) {
       for (const [endpointId, node] of group) {
@@ -199,6 +218,13 @@ export function createDiscoveryServer(options = {}) {
   const server = http.createServer(async (request, response) => {
     const time = now();
     try {
+      // Only the colocated relay may ask about an authenticated Iroh identity.
+      if (request.method === 'POST' && request.url === '/relay-auth' &&
+          request.socket.remoteAddress === '127.0.0.1' && !request.headers['x-forwarded-for']) {
+        prune(time);
+        send(response, 200, relayAllowed(request.headers['x-iroh-endpoint-id'], time));
+        return;
+      }
       checkRate(request, time);
       prune(time);
       const url = new URL(request.url || '/', 'http://discovery.local');
@@ -208,11 +234,23 @@ export function createDiscoveryServer(options = {}) {
 
       if (request.method === 'GET' && !route.endpointId) {
         const group = nodes.get(route.addressKey);
+        const proof = request.headers['x-rightdata-reader'];
+        if (proof && relayKeys.has(route.addressKey)) {
+          let body;
+          try { body = JSON.parse(proof); } catch { throw new HttpError(400, 'invalid_reader', '节点签名无效'); }
+          assertObject(body);
+          assertExactKeys(body, ['endpointId','protocol','expiresAt','signature']);
+          validateEndpointId(body.endpointId);
+          const { signature, ...payload } = body;
+          verifySignedRequest('GET', route.path, body.endpointId, body, payload, time);
+          if (group?.size) allowReader(body.endpointId, route.addressKey, time);
+        }
         const result = [...(group?.values() || [])].sort((a, b) => compareCodePoints(a.endpointId, b.endpointId)).map(node => ({
           protocol: node.protocol,
           endpointId: node.endpointId,
           directAddresses: [...node.directAddresses],
           expiresAt: node.expiresAt,
+          ...(node.relayUrl && { relayUrl: node.relayUrl }),
           ...(node.load && { load: node.load }),
         }));
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, addressKey: route.addressKey, generatedAt: time, nodes: result });
@@ -222,9 +260,13 @@ export function createDiscoveryServer(options = {}) {
       if (request.method === 'PUT' && route.endpointId) {
         const body = await readJson(request, maxBodyBytes);
         assertObject(body);
-        assertExactKeys(body, ['protocol', 'endpointId', 'directAddresses', 'expiresAt', 'signature'], ['load']);
+        assertExactKeys(body, ['protocol', 'endpointId', 'directAddresses', 'expiresAt', 'signature'], ['load', 'relayUrl']);
         const directAddresses = validateDirectAddresses(body.directAddresses);
         const payload = { protocol: body.protocol, endpointId: body.endpointId, directAddresses, expiresAt: body.expiresAt };
+        if (body.relayUrl !== undefined) {
+          if (body.relayUrl !== RELAY) throw new HttpError(400, 'invalid_relay', '中转地址无效');
+          payload.relayUrl = RELAY;
+        }
         if (body.load !== undefined) {
           assertObject(body.load);
           assertExactKeys(body.load, ['active', 'capacity', 'kibPerSec']);
@@ -244,7 +286,7 @@ export function createDiscoveryServer(options = {}) {
         if (!group) { group = new Map(); nodes.set(route.addressKey, group); }
         if (isNewEndpoint) totalNodes += 1;
         const effectiveExpiry = Math.min(body.expiresAt, time + 60_000);
-        group.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, expiresAt: effectiveExpiry, load: payload.load });
+        group.set(route.endpointId, { protocol: NODE_PROTOCOL, endpointId: route.endpointId, directAddresses, expiresAt: effectiveExpiry, load: payload.load, relayUrl: relayKeys.has(route.addressKey) ? payload.relayUrl : undefined });
         response.setHeader('RightData-Load', '1');
         send(response, 200, { protocol: DISCOVERY_PROTOCOL, registered: true, expiresAt: effectiveExpiry });
         return;
@@ -273,6 +315,64 @@ export function createDiscoveryServer(options = {}) {
       else response.end();
     }
   });
+  // A pinned phone initiates the TLS connection, then serves HTTP/2 CONNECT
+  // streams over it. The public host cannot select the downstream TCP target.
+  let phone, active = 0;
+  const phoneKey = options.phoneKey;
+  const phoneGroup = options.phoneGroup;
+  const switching = 'HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: rightdata\r\n\r\n';
+  server.on('upgrade', (req, socket, head) => {
+    socket.on('error', () => socket.destroy());
+    const reject = status => socket.end('HTTP/1.1 ' + status + ' Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    try {
+      const time = now();
+      checkRate(req, time);
+      prune(time);
+      if (!phoneKey || !relayKeys.has(phoneGroup) || req.method !== 'GET' ||
+          req.headers.upgrade !== 'rightdata' || head.length || req.headers['transfer-encoding'] ||
+          Number(req.headers['content-length'] || 0) !== 0) return reject(400);
+      const proof = JSON.parse(req.headers['x-rightdata-reader']);
+      assertObject(proof);
+      assertExactKeys(proof, ['endpointId','protocol','expiresAt','signature'], ['nonce']);
+      if (req.url !== '/v1/phone/register' && !/^[0-9a-f-]{36}$/.test(proof.nonce)) return reject(400);
+      validateEndpointId(proof.endpointId);
+      const { signature, ...payload } = proof;
+      verifySignedRequest('GET', req.url, proof.endpointId, proof, payload, time);
+      if (req.url === '/v1/phone/register') {
+        if (proof.endpointId !== phoneKey) return reject(403);
+        socket.write(switching);
+        const session = connectH2('http://backend', { createConnection: () => socket });
+        socket.once('end', () => session.destroy());
+        session.on('error', () => session.destroy());
+        // The phone sends HTTP/2 PINGs on idle connections. The reverse proxy
+        // also drops connections that stop receiving traffic for 150 seconds.
+        session.once('close', () => { if (phone === session) phone = undefined; });
+        phone?.destroy();
+        phone = session;
+        return;
+      }
+      if (req.url !== '/v1/phone/' + phoneGroup) return reject(403);
+      if (!phone || phone.closed || phone.destroyed) return reject(503);
+      if (active >= 48) return reject(503);
+      const stream = phone.request({ ':method': 'CONNECT', ':authority': 'backend' }, {endStream:false});
+      active++;
+      stream.once('close', () => { active--; });
+      socket.once('close', () => stream.destroy());
+      stream.on('error', () => socket.destroy());
+      stream.once('close', () => socket.end());
+      stream.setTimeout(120000, () => stream.destroy());
+      stream.once('response', headers => {
+        if (headers[':status'] !== 200 || socket.destroyed) {
+          reject(503);
+          stream.destroy();
+          return;
+        }
+        socket.write(switching);
+        socket.pipe(stream).pipe(socket);
+      });
+    } catch (error) { reject(error instanceof HttpError ? error.status : 400); }
+  });
+  server.on('closePhone', () => phone?.destroy());
   return server;
 }
 
@@ -282,10 +382,13 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
   const server = createDiscoveryServer({
     maxBodyBytes: Number(process.env.DISCOVERY_MAX_BODY_BYTES || 16 * 1024),
     rateLimitMax: Number(process.env.DISCOVERY_RATE_LIMIT_PER_MINUTE || 120),
+    phoneKey: process.env.RIGHTDATA_PHONE_KEY,
+    phoneGroup: process.env.RIGHTDATA_PHONE_GROUP,
+    relayKeys: (process.env.DISCOVERY_RELAY_KEYS || '').split(',').filter(Boolean),
     trustProxy: process.env.DISCOVERY_TRUST_PROXY === '1',
   });
   server.listen(port, host, () => process.stdout.write(`RightData discovery listening on ${host}:${port}\n`));
-  const shutdown = () => server.close(() => process.exit(0));
+  const shutdown = () => { server.emit('closePhone'); server.close(() => process.exit(0)); };
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
 }

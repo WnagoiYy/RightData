@@ -50,7 +50,7 @@ func readTableCatalog(ctx context.Context, db *sql.DB) ([]tableCatalogEntry, err
 		SELECT table_oid, unnest(constraint_column_names) AS column_name, constraint_type,
 		       len(constraint_column_names) AS column_count
 		FROM duckdb_constraints()
-		WHERE database_name='vault' AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
+		WHERE database_name=current_database() AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')
 	), keys_by_column AS (
 		SELECT table_oid, column_name, bool_or(constraint_type='PRIMARY KEY') AS primary_key,
 		       bool_or(constraint_type='UNIQUE' AND column_count=1) AS unique_field
@@ -62,7 +62,7 @@ func readTableCatalog(ctx context.Context, db *sql.DB) ([]tableCatalogEntry, err
 	FROM duckdb_tables() t
 	JOIN duckdb_columns() c ON c.database_oid=t.database_oid AND c.table_oid=t.table_oid
 	LEFT JOIN keys_by_column k ON k.table_oid=c.table_oid AND k.column_name=c.column_name
-	WHERE t.database_name='vault' AND NOT t.internal AND NOT t.temporary
+	WHERE t.database_name=current_database() AND NOT t.internal AND NOT t.temporary
 	  AND NOT starts_with(lower(t.table_name), '_rd_')
 	ORDER BY t.schema_name, t.table_name, c.column_index`
 	rows, err := db.QueryContext(ctx, query)
@@ -92,14 +92,14 @@ func readTableCatalog(ctx context.Context, db *sql.DB) ([]tableCatalogEntry, err
 func readTableCreationTimes(ctx context.Context, db *sql.DB) (map[string]time.Time, error) {
 	created := make(map[string]time.Time)
 	var hasJournal bool
-	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE database_name='vault' AND schema_name='main' AND table_name='_rd_operations')`).Scan(&hasJournal); err != nil || !hasJournal {
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE database_name=current_database() AND schema_name='main' AND table_name='_rd_operations')`).Scan(&hasJournal); err != nil || !hasJournal {
 		return created, err
 	}
 	const query = `WITH Journal AS (
 		SELECT CASE WHEN key=? THEN 'create_table' ELSE json_extract_string(try_cast(result AS JSON), '$.action') END AS action,
 		       CASE WHEN key=? THEN 'sales_orders' ELSE lower(json_extract_string(try_cast(result AS JSON), '$.table')) END AS name,
 		       created_at
-		FROM vault.main._rd_operations
+		FROM main._rd_operations
 	), Latest AS (
 		SELECT action, name, created_at FROM Journal
 		WHERE action IN ('create_table','drop_table') AND name IS NOT NULL
@@ -179,7 +179,7 @@ func (a *App) refreshRegisteredTableCatalog(ctx context.Context, datasetID strin
 	defer cancel()
 	database, err := a.DatasetDB(ctx, datasetID)
 	if err == nil {
-		err = lockDatabase(ctx, database)
+		err = database.share(ctx)
 	}
 	if err != nil {
 		var apiErr *APIError
@@ -191,7 +191,7 @@ func (a *App) refreshRegisteredTableCatalog(ctx context.Context, datasetID strin
 		slog.Warn("无法读取数据表目录", "datasetId", datasetID, "error", err)
 		return
 	}
-	defer database.Mu.Unlock()
+	defer database.unshare()
 	a.refreshTableCatalog(ctx, datasetID, database)
 }
 
@@ -220,13 +220,13 @@ func (a *App) indexTableCatalog(ctx context.Context) error {
 		return err
 	}
 	// Open calls this after synchronous job recovery and before publishing the
-	// App or starting workers. Release each engine here so the catalog scan
-	// doesn't pin every registered file and its buffer pool for the app lifetime.
+	// App or starting workers. Detach each file after indexing. Queries reattach
+	// only the catalogs they need.
 	for _, id := range ids {
 		a.refreshRegisteredTableCatalog(ctx, id)
 		if d := a.handles[id]; d != nil {
 			delete(a.handles, id)
-			if err := d.DB.Close(); err != nil {
+			if err := a.detachBusiness(ctx, d); err != nil {
 				return err
 			}
 		}

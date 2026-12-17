@@ -13,14 +13,18 @@ import (
 // Prepare lazily so a database used only for a backup or startup scan does
 // not retain plans. Callers already hold the dataset lock.
 func (db *Database) catalogRows(ctx context.Context, stmt **sql.Stmt, query, table string) (*sql.Rows, error) {
+	db.catalogMu.Lock()
 	if *stmt == nil {
 		plan, err := db.DB.PrepareContext(ctx, query)
 		if err != nil {
+			db.catalogMu.Unlock()
 			return nil, err
 		}
 		*stmt = plan
 	}
-	return (*stmt).QueryContext(ctx, table)
+	plan := *stmt
+	db.catalogMu.Unlock()
+	return plan.QueryContext(ctx, table)
 }
 
 // Plain reads only need the columns. Always read the current catalog.
@@ -29,9 +33,9 @@ func rawColumns(ctx context.Context, database *Database, table string) ([]Field,
 		return nil, err
 	}
 	rows, err := database.catalogRows(ctx, &database.columns, `SELECT c.column_name,c.data_type,c.is_nullable,c.column_default,c.column_index
-		FROM duckdb_columns() c JOIN duckdb_tables() t ON t.database_oid=c.database_oid AND t.table_oid=c.table_oid
-		WHERE c.database_name='vault' AND c.schema_name='main' AND c.table_name=?
-		  AND NOT t.internal AND NOT t.temporary ORDER BY c.column_index`, table)
+		FROM duckdb_columns() c
+		WHERE c.database_name=current_database() AND c.schema_name='main' AND c.table_name=?
+		  AND NOT c.internal ORDER BY c.column_index`, table)
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +75,7 @@ func (a *App) rawSchema(ctx context.Context, database *Database, table string) (
 		return nil, err
 	}
 	constraints, err := database.catalogRows(ctx, &database.constraints, `SELECT constraint_type,unnest(constraint_column_names)
-		FROM duckdb_constraints() WHERE database_name='vault' AND schema_name='main'
+		FROM duckdb_constraints() WHERE database_name=current_database() AND schema_name='main'
 		  AND table_name=? AND constraint_type IN ('PRIMARY KEY','UNIQUE')`, table)
 	if err != nil {
 		return nil, err
@@ -128,6 +132,7 @@ func (a *App) ListDatasets(ctx context.Context) ([]DatasetSummary, error) {
 		}
 		result = append(result, item)
 	}
+	sqlDatasetNames(result)
 	return result, rows.Err()
 }
 
@@ -145,10 +150,10 @@ func (a *App) SchemaForOperation(ctx context.Context, datasetID, table, operatio
 	if err != nil {
 		return nil, err
 	}
-	if err := lockDatabase(ctx, database); err != nil {
+	if err := database.share(ctx); err != nil {
 		return nil, err
 	}
-	defer database.Mu.Unlock()
+	defer database.unshare()
 	return a.rawSchema(ctx, database, table)
 }
 
@@ -177,22 +182,23 @@ func (a *App) tableSelection(ctx context.Context, datasetID, preferred string, w
 		if !ready {
 			return nil, nil
 		}
+		defer database.Mu.Unlock()
 	} else {
 		var err error
 		database, err = a.DatasetDB(ctx, datasetID)
 		if err != nil {
 			return nil, err
 		}
-		if err = lockDatabase(ctx, database); err != nil {
+		if err = database.share(ctx); err != nil {
 			return nil, err
 		}
+		defer database.unshare()
 	}
-	defer database.Mu.Unlock()
-	tables, err := tableNames(ctx, database)
+	tables, views, err := tableNames(ctx, database)
 	if err != nil {
 		return nil, err
 	}
-	res := &TablesAPIResponse{Tables: tables}
+	res := &TablesAPIResponse{Tables: tables, Views: views}
 	if withSchema && len(tables) > 0 {
 		selected := tables[0]
 		if preferred != "" && slices.Contains(tables, preferred) {
@@ -209,23 +215,35 @@ func (a *App) tableSelection(ctx context.Context, datasetID, preferred string, w
 	return res, nil
 }
 
-func tableNames(ctx context.Context, database *Database) ([]string, error) {
-	rows, err := database.DB.QueryContext(ctx, `SELECT table_name FROM duckdb_tables()
-		WHERE database_name='vault' AND schema_name='main' AND NOT internal AND NOT temporary
-		  AND NOT starts_with(table_name,'_rd_') ORDER BY table_name`)
+func tableNames(ctx context.Context, database *Database) ([]string, []string, error) {
+	rows, err := database.DB.QueryContext(ctx, `SELECT table_name, table_type='VIEW' FROM information_schema.tables
+ WHERE table_catalog=current_database() AND table_schema='main' AND NOT starts_with(lower(table_name),'_rd_')
+ ORDER BY table_name`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
-	var tables []string
+	var tables, views []string
+	names := map[string]bool{}
 	for rows.Next() {
 		var table string
-		if err := rows.Scan(&table); err != nil {
-			return nil, err
+		var view bool
+		if err := rows.Scan(&table, &view); err != nil {
+			return nil, nil, err
 		}
 		tables = append(tables, table)
+		if view {
+			views = append(views, table)
+			names[strings.ToLower(table)] = true
+		}
 	}
-	return tables, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	database.viewMu.Lock()
+	database.views = names
+	database.viewMu.Unlock()
+	return tables, views, nil
 }
 
 type filterCompiler struct {
@@ -399,10 +417,11 @@ func (a *App) Query(ctx context.Context, req QueryRequest) (result QueryResult, 
 	}
 	// Backup and schema operations share this lock. Hold it through row scanning
 	// so a completed checkpoint can be copied without a new query starting.
-	if err := lockDatabase(ctx, database); err != nil {
+	database, release, err := a.borrowReader(ctx, req.DatasetID, req.Table, database, false)
+	if err != nil {
 		return QueryResult{}, err
 	}
-	defer database.Mu.Unlock()
+	defer release()
 	fields, err := rawColumns(ctx, database, req.Table)
 	if err != nil {
 		return QueryResult{}, err
@@ -695,10 +714,11 @@ func (a *App) streamQuery(ctx context.Context, req QueryRequest, operation strin
 	if err != nil {
 		return 0, err
 	}
-	if err = lockDatabase(ctx, database); err != nil {
+	database, release, err := a.borrowReader(ctx, req.DatasetID, req.Table, database, false)
+	if err != nil {
 		return 0, err
 	}
-	defer database.Mu.Unlock()
+	defer release()
 	fields, err := rawColumns(ctx, database, req.Table)
 	if err != nil {
 		return 0, err

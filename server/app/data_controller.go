@@ -68,6 +68,7 @@ type TablesAPIRequest struct {
 	Preferred     string `json:"preferred,omitempty" in:"query"`
 }
 type TablesAPIResponse struct {
+	Views    []string `json:"views,omitempty"`
 	Tables   []string `json:"tables"`
 	Selected string   `json:"selected,omitempty"`
 	Fields   []Field  `json:"fields,omitempty"`

@@ -86,7 +86,7 @@ func independentImportKeys(ctx context.Context, tx *sql.Tx, table string, keys [
 	err := tx.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM duckdb_tables() t JOIN duckdb_constraints() c
 		  ON c.database_oid=t.database_oid AND c.table_oid=t.table_oid
-		WHERE t.database_name='vault' AND t.schema_name='main' AND t.table_name=?
+		WHERE t.database_name=current_database() AND t.schema_name='main' AND t.table_name=?
 		  AND c.constraint_type='PRIMARY KEY' AND list_sort(c.constraint_column_names)=list_sort(?::VARCHAR[])
 		  AND t.index_count=1 AND t.check_constraint_count=0
 		  AND current_setting('default_collation')='' AND NOT contains(upper(t.sql),'COLLATE')

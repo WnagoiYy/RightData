@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+
+	"github.com/gogf/gf/v2/frame/g"
 )
 
 type ReportDataPermission struct {
@@ -52,7 +54,7 @@ func validateReportPermission(report ReportConfig) error {
 	}
 	for _, e := range p.Exemptions {
 		if _, ok := profile[e.UserField]; !ok || len(e.Values) == 0 {
-			return invalid("请选择免过滤用户字段并填写固定值")
+			return invalid("请选择免过滤用户字段并选择或输入固定值")
 		}
 		for _, v := range e.Values {
 			if strings.TrimSpace(v) == "" {
@@ -135,6 +137,47 @@ func (a *App) protectedProfileFields(ctx context.Context) ([]string, error) {
 	var out []string
 	for k := range keys {
 		out = append(out, k)
+	}
+	return out, rows.Err()
+}
+
+type ReportProfileOptionsReq struct {
+	g.Meta `path:"/api/v1/report-profile-options" method:"get" tags:"配置管理" summary:"报表免过滤候选值"`
+	Field  string `json:"field" in:"query" v:"required"`
+}
+
+type ReportProfileOptionsRes struct {
+	Values []string `json:"values"`
+}
+
+func (c *ConfigController) ReportProfileOptions(ctx context.Context, r *ReportProfileOptionsReq) (*ReportProfileOptionsRes, error) {
+	u, err := RequirePage(ctx, "config.write", "reports")
+	if err != nil {
+		return nil, err
+	}
+	// Only expose distinct values for the current field, never complete user profiles.
+	column := map[string]string{"company": "company", "department": "department", "section": "section", "position": "position", "username": "username", "displayName": "nickname", "phone": "phone", "email": "email"}[r.Field]
+	if column == "" {
+		return nil, Error(400, "invalid_user_field", "请选择有效的用户字段")
+	}
+	out := &ReportProfileOptionsRes{Values: []string{}}
+	switch r.Field {
+	case "username", "displayName", "phone", "email":
+		if !HasPermission(u, "users.manage") || !HasPage(u, "users", "user-roles") {
+			return out, nil
+		}
+	}
+	rows, err := c.App.DB.QueryContext(ctx, "SELECT DISTINCT trim("+column+") AS option_value FROM users WHERE NOT disabled AND trim("+column+")<>'' ORDER BY option_value")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var value string
+		if err = rows.Scan(&value); err != nil {
+			return nil, err
+		}
+		out.Values = append(out.Values, value)
 	}
 	return out, rows.Err()
 }

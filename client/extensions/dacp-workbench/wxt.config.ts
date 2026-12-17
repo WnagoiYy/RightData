@@ -10,7 +10,7 @@ export default defineConfig({
     description: 'SQL 页签恢复、AI SQL 会话、不限行查询、结果复制与 Excel 导出。',
     icons: {16:'icon.png',32:'icon.png',48:'icon.png',128:'icon.png'},
     optional_host_permissions: ['https://*/*'],
-    permissions: ['storage', 'unlimitedStorage', 'clipboardWrite', 'scripting'],
+    permissions: ['storage', 'unlimitedStorage', 'clipboardWrite', 'scripting', 'cookies'],
     host_permissions: ['http://135.10.141.31/*'],
     web_accessible_resources: [{
       resources: ['options.html','chunks/*','assets/*'],

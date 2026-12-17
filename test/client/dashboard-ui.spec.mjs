@@ -59,7 +59,7 @@ test('同表指标一次刷新只提交一个请求，保留各自的值和版�
   expect(control.requests.filter(request => request.path === '/api/v1/resources/daily-board/execute')).toHaveLength(0);
 });
 
-test('新版服务一次返回当前用户和菜单，会话内不再更新菜单', async ({ page }) => {
+test('登录获取菜单，只有整页刷新才更新当前会话菜单', async ({ page }) => {
   const record = control.configs.get('board-menu');
   control.navigation = { items: [{ id: record.id, name: record.name, ...record.body }] };
   await page.goto('/#resource:board-menu');
@@ -70,9 +70,15 @@ test('新版服务一次返回当前用户和菜单，会话内不再更新菜�
   control.navigation = { items: [] };
   await expect(page.getByRole('button', { name: '刷新权限和菜单' })).toHaveCount(0);
   await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toBeVisible();
-  await page.reload();
+  await page.keyboard.press('Control+r');
   await expect.poll(() => identity().length).toBe(2);
+  expect(identity()[1].query).toEqual({ includeMenus: 'true', refreshNavigation: 'true' });
   await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toBeHidden();
+  control.navigation = { items: [{ id: record.id, name: record.name, ...record.body }] };
+  await page.reload();
+  await expect(page.locator('.rd-config-widget[data-widget-id="metric"]')).toBeVisible();
+  expect(identity()).toHaveLength(3);
+  expect(identity()[2].query.refreshNavigation).toBe('true');
   expect(control.requests.filter(item => item.path === '/api/v1/menus')).toHaveLength(0);
 });
 

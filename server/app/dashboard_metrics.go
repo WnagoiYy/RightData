@@ -90,12 +90,13 @@ func (a *App) dashboardMetrics(ctx context.Context, config DashboardConfig, sour
 	if err != nil {
 		return nil, err
 	}
-	if err = lockDatabase(ctx, database); err != nil {
+	database, release, err := a.borrowReader(ctx, source.DatasetID, source.Table, database, true)
+	if err != nil {
 		return nil, err
 	}
 	var started time.Time
 	defer func() {
-		database.Mu.Unlock()
+		release()
 		if !started.IsZero() {
 			a.auditDashboardMetrics(ctx, source, len(widgets), time.Since(started), err)
 		}

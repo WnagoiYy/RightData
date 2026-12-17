@@ -67,10 +67,11 @@ func (c *CollectorController) Dates(ctx context.Context, r *CollectionDatesReq) 
 	if err != nil {
 		return nil, err
 	}
-	if err = lockDatabase(ctx, db); err != nil {
+	db, release, err := c.App.borrowReader(ctx, r.DatasetID, r.Table, db, false)
+	if err != nil {
 		return nil, err
 	}
-	defer db.Mu.Unlock()
+	defer release()
 	field := "CAST(" + quoteIdentifier(r.Field) + " AS VARCHAR)"
 	rows, err := db.DB.QueryContext(ctx, "SELECT "+field+",count(*) FROM "+qualifiedTable(r.Table)+" WHERE "+field+" IN (?"+strings.Repeat(",?", len(args)-1)+") GROUP BY 1", args...)
 	if err != nil {

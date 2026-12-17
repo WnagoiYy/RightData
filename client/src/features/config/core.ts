@@ -116,7 +116,7 @@ export function emptyBody(kind: Exclude<WorkspaceKind, 'all'>): ReportBody | Das
       html: '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:0;padding:32px;font-family:system-ui;color:#172033;background:#fff}h1{font-size:28px;margin:0 0 16px}.metric{font-size:40px;font-weight:700;color:#2458d3}</style></head><body><h1>数据通报</h1><div id="value" class="metric">--</div><script>window.addEventListener("rightdata:init",()=>{});</script></body></html>',
     }
   }
-  return { enabled: false, definitionIds: [], source: { datasetId: '', table: '' }, fields: [], canDownload: true, canSearch: true, canAdd: false, canEdit: false, canDelete: false, useSummary: false, canDrillDown: false, pageSize: 50 }
+  return { enabled: true, definitionIds: [], source: { datasetId: '', table: '' }, fields: [], canDownload: true, canSearch: true, canAdd: false, canEdit: false, canDelete: false, useSummary: false, canDrillDown: false, pageSize: 50 }
 }
 
 export function normalizeResourceKind(value: unknown): ResourceKind | '' {

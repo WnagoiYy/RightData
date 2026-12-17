@@ -1,3 +1,4 @@
+import { missingReportRules } from './report-schema'
 import { ReportSeriesSelect } from './ResourceSeries'
 import { groupByParent, isPrimaryPage, menuTableTree } from '../../lib/navigation';
 import type { ExecuteOptions } from './types'
@@ -355,13 +356,13 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     setScreenVersion(undefined)
     const selected = activeKind === 'all' ? 'report' : activeKind
     const serverKind = toServerKind(selected)
-    setDraft({ id: createId(serverKind), kind: serverKind, name: `新建${KIND_LABELS[selected]}`, body: { ...emptyBody(selected), ...(serverKind === 'menu' ? { parentId } : {}) } as unknown as Record<string, unknown>, ownerId: '', version: 0, updatedAt: '' })
+    setDraft({ id: createId(serverKind), kind: serverKind, name: serverKind === 'report' ? '' : `新建${KIND_LABELS[selected]}`, body: { ...emptyBody(selected), ...(serverKind === 'menu' ? { parentId } : {}) } as unknown as Record<string, unknown>, ownerId: '', version: 0, updatedAt: '' })
     setDirty(true); setConflict(false); setPreviewParams({}); setLocalHistory([])
   }
   const duplicate = (item: SharedConfig) => {
     setBulletinPanel(undefined); setPreviewOpen(false); setScreenVersion(undefined)
     const body = clone(item.body); delete body.permissions
-    setDraft({ id: createId(item.kind), kind: item.kind, seriesPrefix: item.resourceCode?.[0], name: item.name.slice(0, 196) + ' 副本', body: { ...body, enabled: false }, ownerId: '', version: 0, updatedAt: '' })
+    setDraft({ id: createId(item.kind), kind: item.kind, name: item.name.slice(0, 196) + ' 副本', body: { ...body, enabled: false }, ownerId: '', version: 0, updatedAt: '' })
     setDirty(true); setConflict(false); setPreviewParams({}); setLocalHistory([])
   }
   const close = () => {
@@ -396,7 +397,19 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
   const protectedBody = (current: Draft, next: Record<string, unknown>) => current.kind === 'menu' && current.body.system === true
     ? { ...current.body, ...Object.fromEntries(['enabled', 'parentId', 'order'].filter(key => key in next).map(key => [key, next[key]])) }
     : next
-  const changeBody = (body: Record<string, unknown>) => { setDraft((current) => current ? { ...current, body: protectedBody(current, body) } : current); setDirty(true); setConflict(false) }
+  const changeBody = (body: Record<string, unknown>) => {
+    setDraft(current => {
+      if (!current) return current
+      let name = current.name
+      if (current.kind === 'report' && !current.version) {
+        const previous = (current.body as ReportBody).source?.table
+        const table = (body as ReportBody).source?.table
+        if (table !== previous && (!name.trim() || name === previous?.slice(0, 200))) name = table?.slice(0, 200) ?? ''
+      }
+      return { ...current, name, body: protectedBody(current, body) }
+    })
+    setDirty(true); setConflict(false)
+  }
   const changeName = (name: string) => { setDraft((current) => current ? { ...current, name } : current); setDirty(true); setConflict(false) }
 
   const boundId = draft?.kind === 'menu' ? draft.body.resourceId : undefined
@@ -405,6 +418,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
 
   const persist = async (version: number) => {
     if (!draft) return
+    if (draft.kind === 'report' && !draft.version && !draft.seriesPrefix) { message.warning('请选择编号系列'); return }
     if (!draftName.trim()) { message.warning('请输入配置名称'); return }
     if (draft.kind === 'h5') {
       const body = draft.body as BulletinBody
@@ -415,6 +429,8 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     if (draft.kind === 'report' && draft.body.source) {
       const report = draft.body as ReportBody
       if (!report.source?.datasetId || !report.source.table || !report.fields?.some(field => field.isShow)) { message.warning('请选择数据表并至少显示一个字段'); return }
+      const missing = missingReportRules(report)
+      if (missing.length) { message.warning('请先修正「其他设置」中的失效字段：' + missing.join('、')); return }
       if (report.canDrillDown && (!report.drillDownReportId || !report.fields.some(field => field.drillDownField))) { message.warning('请选择下钻报表并设置关联字段'); return }
     }
     setSaving(true)
@@ -423,7 +439,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
         method: 'PUT',
         idempotencyKey: idempotencyKey('save', draft.id),
         body: { kind: draft.kind, name: boundId ? draftName.trim().slice(0, 200) : draftName.trim(), body: cleanConfig(draft).body, version,
-          seriesPrefix: draft.kind === 'report' && version === 0 ? draft.seriesPrefix || 'R' : undefined },
+          seriesPrefix: draft.kind === 'report' && version === 0 ? draft.seriesPrefix : undefined },
       })
       finishWrite()
       setItems((current) => [saved, ...current.filter((item) => item.id !== saved.id)])
@@ -525,7 +541,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
       <Button aria-label="返回列表" icon={<ArrowLeftOutlined />} onClick={close}>返回列表</Button>
       <label className="rd-editor-name"><span>{KIND_LABELS[toWorkspaceKind(draft.kind)]}名称</span><Input aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} value={draft.name} maxLength={200} onChange={(event) => changeName(event.target.value)} /></label>
       {draft.resourceCode && <span className="mono" aria-label="资源编号">[{draft.resourceCode}]</span>}
-      {draft.kind === 'report' && !draft.version && <ReportSeriesSelect key={draft.id} api={api} value={draft.seriesPrefix || 'R'}
+      {draft.kind === 'report' && !draft.version && <ReportSeriesSelect key={draft.id} api={api} value={draft.seriesPrefix}
         onChange={seriesPrefix => { setDraft({ ...draft, seriesPrefix }); setDirty(true) }} />}
       <label className="rd-editor-enabled"><span>启用</span><Switch aria-label="启用" checked={draft.body.enabled === true} onChange={enabled => changeBody({ ...draft.body, enabled })} /></label>
       {draft.kind === 'screen' && <label className="rd-editor-bindings"><span>绑定查询</span><Select aria-label="绑定查询" mode="multiple" maxTagCount="responsive" allowClear showSearch optionFilterProp="label" value={(draft.body.definitionIds as string[]) ?? []} options={definitions.map(item => ({ value: item.id, label: item.name }))} onChange={definitionIds => changeBody({ ...draft.body, definitionIds })} /></label>}

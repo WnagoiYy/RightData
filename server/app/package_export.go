@@ -199,6 +199,7 @@ func (a *App) packCatalog(ctx context.Context, z *zip.Writer, m *packageManifest
 		}
 		business = db
 		source = db.DB
+		catalog = db.Catalog
 		name = "databases/" + filepath.Base(record.Path)
 	}
 	if !packageEntry.MatchString(name) {
@@ -206,6 +207,9 @@ func (a *App) packCatalog(ctx context.Context, z *zip.Writer, m *packageManifest
 	}
 	id := NewID()
 	path := filepath.Join(a.snapshotsDir(), id+".duckdb")
+	if business != nil {
+		path = filepath.Join(a.sqlStage(), id+".duckdb")
+	}
 	defer os.Remove(path)
 	defer os.Remove(path + ".wal")
 	if business != nil {

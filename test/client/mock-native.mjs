@@ -308,12 +308,25 @@ export async function installNativeMock(page, options = {}) {
         const identity = ['datasetId', 'schemaName', 'tableName'].map(key => url.searchParams.get(key));
         data = { fields: control.tableInfoFields?.get(JSON.stringify(identity)) || [] };
       }
-      else if (path.endsWith('/tables')) data = { tables: ['权益明细'] };
+      else if (path.endsWith('/tables')) data = { tables: control.sqlTables ?? ['权益明细'] };
       else if (path.endsWith('/schema')) data = { fields };
-      else if (path.endsWith('/query') || path.endsWith('/sql:query')) data = query();
+      else if (path.endsWith('/sql:execute') && control.sqlConfirm) {
+        if (!input.body.confirm) data = { confirm: true };
+        else { control.sqlTables = ['新视图']; data = { ...query(), changed: true }; }
+      }
+      else if (path.endsWith('/query') || path.endsWith('/sql:query') || path.endsWith('/sql:execute')) data = query();
       else if (path.endsWith('/records:mutate')) data = { inserted: 0, updated: 1, deleted: 0 };
       else if (path.endsWith('/schema:mutate')) data = { success: true };
       else if (path === '/api/v1/report-series') data = { items: [{ prefix: 'R', name: '通用报表', kind: 'report', assigned: 0, next: 'R01' }] };
+      else if (path === '/api/v1/configs/report/schema-sync') {
+        const draft = input.body.fields;
+        const current = control.reportSchema ?? fields;
+        data = {
+          added: current.filter(col => !draft.some(old => old.name === col.name)),
+          changed: current.filter(col => draft.some(old => old.name === col.name && old.dataType !== col.dataType)),
+          removed: draft.filter(old => !current.some(col => col.name === old.name)).map(col => col.name),
+        };
+      }
       else if (path === '/api/v1/configs') data = { items: [...control.configs.values()].filter(config => !url.searchParams.get('kind') || config.kind === url.searchParams.get('kind')) };
       else if (path === '/api/v1/folders') {
         const {kind,parent='',scope,search='',rating,tag,size=50,page=1}=input.body || input.query;

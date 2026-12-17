@@ -6,6 +6,8 @@ import (
 	"errors"
 	"sync"
 	"time"
+
+	"golang.org/x/sync/semaphore"
 )
 
 type Config struct {
@@ -34,6 +36,8 @@ type App struct {
 	snapshotMu          sync.RWMutex
 	mu                  sync.Mutex
 	handles             map[string]*Database
+	business            *businessEngine
+	analytics           databaseMutex
 	tableCatalogMu      sync.Mutex
 	tableCatalogPending sync.Map
 	folderMu            sync.Mutex
@@ -56,59 +60,58 @@ type App struct {
 }
 
 type Database struct {
+	Catalog  string
 	DB       *sql.DB
 	Mu       databaseMutex
 	Path     string
 	Password string
 
-	// Guarded by Mu. These plans read the live catalog, never saved fields.
+	writer           databaseMutex
+	readers, reports chan *Database
+	reportDB         *sql.DB
+	viewMu           sync.Mutex
+	catalogMu        sync.Mutex
+	// Each reader leases its own plans. The primary plans belong to the writer.
+	views                map[string]bool
 	columns, constraints *sql.Stmt
 	page, total          recentSelect
 }
 
-// The single connection also protects physical snapshots and file removal.
-// A waiter can be canceled and wakes directly on handoff, without polling.
+// Readers and one writer share the catalog. DDL, backups and detach take
+// all permits. Weighted acquisition queues waiting DDL without polling.
+const catalogPermits = 1 << 30
+
 type databaseMutex struct {
 	once sync.Once
-	held chan struct{}
+	gate *semaphore.Weighted
 }
 
-func (m *databaseMutex) slot() chan struct{} {
-	m.once.Do(func() { m.held = make(chan struct{}, 1) })
-	return m.held
+func (m *databaseMutex) slots() *semaphore.Weighted {
+	m.once.Do(func() { m.gate = semaphore.NewWeighted(catalogPermits) })
+	return m.gate
 }
-
-func (m *databaseMutex) Lock() { m.slot() <- struct{}{} }
-
-func (m *databaseMutex) TryLock() bool {
-	select {
-	case m.slot() <- struct{}{}:
-		return true
-	default:
-		return false
-	}
+func (m *databaseMutex) acquire(ctx context.Context) error {
+	return m.slots().Acquire(ctx, catalogPermits)
 }
-
-func (m *databaseMutex) Unlock() {
-	select {
-	case <-m.slot():
-	default:
-		panic("unlock of unlocked database")
-	}
-}
-
+func (m *databaseMutex) Lock()         { _ = m.acquire(context.Background()) }
+func (m *databaseMutex) TryLock() bool { return m.slots().TryAcquire(catalogPermits) }
+func (m *databaseMutex) Unlock()       { m.slots().Release(catalogPermits) }
 func lockDatabase(ctx context.Context, db *Database) error {
-	select {
-	case db.Mu.slot() <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			db.Mu.Unlock()
-			return err
-		}
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return db.Mu.acquire(ctx)
 }
+func (db *Database) share(ctx context.Context) error { return db.Mu.slots().Acquire(ctx, 1) }
+func (db *Database) unshare()                        { db.Mu.slots().Release(1) }
+func (db *Database) lockWrite(ctx context.Context) error {
+	if err := db.writer.acquire(ctx); err != nil {
+		return err
+	}
+	if err := db.share(ctx); err != nil {
+		db.writer.Unlock()
+		return err
+	}
+	return nil
+}
+func (db *Database) unlockWrite() { db.unshare(); db.writer.Unlock() }
 
 type User struct {
 	ProtectedProfileFields []string  `json:"protectedProfileFields,omitempty"`

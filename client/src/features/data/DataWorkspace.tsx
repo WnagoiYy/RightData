@@ -1,3 +1,4 @@
+import { SqlCatalog } from './SqlCatalog'
 import { useDataCatalog } from './use-data-catalog'
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { FilterField } from '../../components/FilterField';
@@ -155,13 +156,14 @@ function queryColumnWidth(field: DataField, rows: Record<string, unknown>[]) {
 }
 
 export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps) {
-  const { message, notification } = App.useApp()
+  const { message, notification, modal } = App.useApp()
   const [queryMode, setQueryMode] = useState<QueryMode>('structured')
   const [selectedFields, setSelectedFields] = useState<string[]>([])
   const [filterLogic, setFilterLogic] = useState<'and' | 'or'>('and')
   const [filters, setFilters] = useState<FilterDraft[]>([])
   const [orderField, setOrderField] = useState('')
   const [orderDirection, setOrderDirection] = useState<'ASC' | 'DESC'>('ASC')
+  const insertSQL = useRef<((text: string) => void) | undefined>(undefined)
   const [sql, setSql] = useState('')
   const [result, setResult] = useState<QueryResult | null>(null)
   const [page, setPage] = useState(1)
@@ -184,9 +186,10 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const [schemaForm] = Form.useForm<{ name: string; dataType: string; nullable: boolean; default?: string }>()
 
   const canRead = hasPermission(permissions, 'data.read')
-  const { datasets, datasetId, setDatasetId, tables, tableName, setTableName, fields, metaLoading, refreshSchema, refreshTables } =
+  const { datasets, datasetId, setDatasetId, tables, views, tableName, setTableName, fields, metaLoading, refreshSchema, refreshTables } =
     useDataCatalog(api, canRead)
-  const canWrite = hasPermission(permissions, 'data.write')
+  const isView = views.includes(tableName)
+  const canWrite = !isView && hasPermission(permissions, 'data.write')
   const canSchema = hasPermission(permissions, 'schema.manage')
   const canSQL = hasPermission(permissions, 'sql.execute')
   const canExport = hasPermission(permissions, 'data.export')
@@ -217,6 +220,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     ? `/api/v1/datasets/${encodePath(datasetId)}/tables/${encodePath(tableName)}`
     : ''
 
+  const queryScope = queryMode === 'sql' ? datasetId : tableBasePath
   const pendingQuery = useRef<AbortController | undefined>(undefined)
   const activeTable = useRef(tableBasePath)
   activeTable.current = tableBasePath
@@ -227,7 +231,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     setFilters([])
     setPage(1)
     return () => pendingQuery.current?.abort()
-  }, [datasetId, tableName])
+  }, [queryMode, queryScope])
 
   useEffect(() => {
     if (!tableName || !fields.length) return
@@ -274,8 +278,41 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   [buildStructuredFilters, orderDirection, orderField, page, pageSize, requestRows, selectedFields, tableBasePath])
 
   const runSqlQuery = useCallback(async () => {
-    if (datasetId && sql.trim()) await requestRows(`/api/v1/datasets/${encodePath(datasetId)}/sql:query`, { sql }, 1)
-  }, [datasetId, requestRows, sql])
+    if (!datasetId || !sql.trim() || loading) return
+    pendingQuery.current?.abort()
+    const controller = new AbortController()
+    pendingQuery.current = controller
+    const { signal } = controller
+    const path = '/api/v1/datasets/' + encodePath(datasetId) + '/sql:execute'
+    setLoading(true)
+    try {
+      type Response = QueryResult & { confirm?: boolean; changed?: boolean }
+      let response = await api.request<Response>(path, { method: 'POST', body: { sql }, signal })
+      if (signal.aborted) return
+      if (response.confirm) {
+        const ok = await modal.confirm({
+          title: '确认执行写入或结构变更？',
+          content: <><p>将修改「{datasets.find(item => item.id === datasetId)?.name}」中的数据或结构，删除和覆盖操作无法撤销。</p>
+            <pre style={{ maxHeight: '32vh', overflow: 'auto', whiteSpace: 'pre-wrap' }}>{sql}</pre></>,
+          centered: true, okText: '确认执行', cancelText: '取消', okButtonProps: { danger: true },
+        })
+        if (!ok || signal.aborted) return
+        const operation = stableOperation('sql', { datasetId, sql, taskScope })
+        response = await api.request<Response>(path, { method: 'POST', body: { sql, confirm: true }, idempotencyKey: operation.key, signal })
+        settleOperation(operation)
+      }
+      if (signal.aborted) return
+      setResult(response)
+      if (response.changed) {
+        message.success('SQL 执行成功')
+        void refreshTables()
+      }
+    } catch (error) {
+      if (!signal.aborted) message.error(errorMessage(error))
+    } finally {
+      if (!signal.aborted) setLoading(false)
+    }
+  }, [api, datasetId, datasets, loading, message, modal, refreshTables, sql, taskScope])
 
   const runQuery = useCallback(() => queryMode === 'structured' ? runStructuredQuery(1, pageSize) : runSqlQuery(), [pageSize, queryMode, runSqlQuery, runStructuredQuery])
 
@@ -496,7 +533,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           options={datasets.map((item) => ({ value: item.id, label: item.name }))}
           onChange={setDatasetId}
         /></FilterField>
-        <FilterField label="数据表"><Select
+        {queryMode === 'structured' && <FilterField label="数据表"><Select
           aria-label="数据表"
           showSearch
           optionFilterProp="label"
@@ -505,7 +542,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           loading={metaLoading}
           options={tables.map((name) => ({ value: name, label: name }))}
           onChange={setTableName}
-        /></FilterField>
+        /></FilterField>}
         <Segmented<QueryMode>
           value={queryMode}
           options={[
@@ -524,21 +561,21 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           references={exportJobReferences}
         />}
         {canSchema && <Button icon={<ToolOutlined />} disabled={!datasetId} onClick={() => setSchemaOpen(true)}>表结构</Button>}
-        {canWrite && <Button icon={<PlusOutlined />} disabled={!tableName || !fields.length} onClick={() => openRecord()}>新增记录</Button>}
+        {canWrite && queryMode === 'structured' && <Button icon={<PlusOutlined />} disabled={!tableName || !fields.length} onClick={() => openRecord()}>新增记录</Button>}
         {canExport && queryMode === 'structured' && <Button icon={<DownloadOutlined />} loading={exportSubmitting || exportSaving || Boolean(exportJob && !terminalJobStates.has(exportJob.state))} disabled={!tableName} onClick={() => void submitExport()}>全量导出</Button>}
-        <Button type="primary" icon={<SearchOutlined />} loading={loading} disabled={!tableName || (queryMode === 'sql' && !sql.trim())} onClick={() => void runQuery()}>查询</Button>
+        <Button type="primary" icon={<SearchOutlined />} loading={loading} disabled={queryMode === 'sql' ? !datasetId || !sql.trim() : !tableName} onClick={() => void runQuery()}>{queryMode === 'sql' ? '执行' : '查询'}</Button>
       </Space>
     </div>
 
     <div className="rd-data-grid">
-      <aside className="rd-schema-rail">
+      {queryMode === 'sql' ? <SqlCatalog insert={text => insertSQL.current?.(text)} key={datasetId} api={api} datasets={datasets} current={datasetId} tables={tables} views={views} fields={fields} table={tableName} select={setTableName} refresh={refreshTables} /> : <aside className="rd-schema-rail">
         <div className="rd-rail-heading">
           <span><DatabaseOutlined /> 数据对象</span>
           <Button type="text" size="small" aria-label="刷新元数据" icon={<ReloadOutlined />} onClick={() => void refreshTables()} />
         </div>
         <div className="rd-table-list">
           {tables.map((name) => <button key={name} type="button" className={name === tableName ? 'active' : ''} onClick={() => setTableName(name)}>
-            <TableOutlined /><span>{name}</span>
+            <TableOutlined /><span>{name}</span>{views.includes(name) && <Tag>视图</Tag>}
           </button>)}
           {!tables.length && !metaLoading && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={datasetId ? '暂无可访问的数据表' : '请选择数据集'} />}
         </div>
@@ -550,7 +587,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             {field.primaryKey && <Tag color="blue">PK</Tag>}
           </button>)}
         </div>
-      </aside>
+      </aside>}
 
       <main className="rd-query-stage">
         <QueryPanels mode={queryMode} query={queryMode === 'structured' ? <div className="rd-query-builder">
@@ -576,8 +613,8 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             </Space>
           </div>
         </div> : <div className="rd-sql-editor">
-          <div className="rd-sql-source"><Suspense fallback={<div className="rd-sql-loading">正在加载编辑器…</div>}><SqlEditor value={sql} onChange={setSql} onExecute={() => { if (!loading) void runSqlQuery() }} /></Suspense></div>
-          <div className="rd-sql-status"><span>Ctrl / ⌘ + Enter 查询</span></div>
+          <div className="rd-sql-source"><Suspense fallback={<div className="rd-sql-loading">正在加载编辑器…</div>}><SqlEditor insertRef={insertSQL} value={sql} onChange={setSql} onExecute={() => { if (!loading) void runSqlQuery() }} /></Suspense></div>
+          <div className="rd-sql-status"><span>Ctrl / ⌘ + Enter 执行</span></div>
         </div>}
         >
 
@@ -588,7 +625,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
         <section className="rd-result-panel">
           <div className="rd-result-summary">
             <span><BarsOutlined /> 查询结果</span>
-            {result ? <><Tag color="success">已返回</Tag><small>共 {result.total.toLocaleString()} 条</small></> : null}
+            {result ? <><Tag color="success">已返回</Tag><small>{result.truncated ? '仅显示前 ' : '共 '}{result.total.toLocaleString()} 条</small></> : null}
           </div>
           <div className="rd-result-table">
             <Spin spinning={loading} className="rd-result-loading">
@@ -602,7 +639,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
                 columns={resultColumns}
                 dataSource={result.rows}
                 scroll={{ x: resultWidth }}
-              /> : <Empty className="rd-query-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description={tableName ? '尚未执行查询' : '请选择数据表'} />}
+              /> : <Empty className="rd-query-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description={tableName || queryMode === 'sql' ? '尚未执行查询' : '请选择数据表'} />}
             </Spin>
           </div>
           {result && queryMode === 'structured' && result.total > pageSize && <div className="rd-result-footer">
@@ -640,7 +677,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
       {tableName ? <>
         <div className="rd-schema-toolbar">
           <span><b>{tableName}</b><small>{fields.length} 个字段</small></span>
-          <Space size={4}>
+          {isView ? <Tag>视图</Tag> : <Space size={4}>
             <Button size="small" icon={<PlusOutlined />} onClick={() => {
               schemaForm.setFieldsValue({ name: '', dataType: 'VARCHAR', nullable: true, default: '' })
               setSchemaAction({ kind: 'add' })
@@ -648,7 +685,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             <Popconfirm title="删除当前数据表？" description="表内数据会一并删除。" okText="删除" cancelText="取消" onConfirm={() => void mutateSchema({ action: 'drop_table', table: tableName }, '数据表已删除')}>
               <Button danger size="small" icon={<DeleteOutlined />}>删除表</Button>
             </Popconfirm>
-          </Space>
+          </Space>}
         </div>
         <Table<DataField>
           rowKey="name"
@@ -659,7 +696,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             { title: '字段', dataIndex: 'name', render: (name, field) => <span className="rd-schema-name"><b>{name}</b>{field.primaryKey && <Tag color="blue">PK</Tag>}{field.unique && <Tag>唯一</Tag>}</span> },
             { title: '类型', dataIndex: 'dataType', width: 160 },
             { title: '可空', dataIndex: 'nullable', width: 64, render: (value) => value ? '是' : '否' },
-            { title: '操作', key: 'actions', fixed:'right', width: 108, render: (_value, field) => <Space size={0}>
+            { title: '操作', key: 'actions', hidden: isView, fixed:'right', width: 108, render: (_value, field) => <Space size={0}>
               <Tooltip title="重命名"><Button type="link" size="small" icon={<EditOutlined />} onClick={() => {
                 schemaForm.setFieldsValue({ name: field.name, dataType: field.dataType, nullable: field.nullable })
                 setSchemaAction({ kind: 'rename', field })

@@ -3,10 +3,12 @@ import {emptyState,loadState,saveEntry,saveWorkspace,type StoredState} from '../
 import {setupAiBackground} from '../src/ai-background';
 import {normalizeSavePrefix} from '../src/save-prefix';
 import {setupPageInjection} from '../src/page-injection';
+import {setupCookieKeep} from '../src/cookie-keep';
 
 export default defineBackground(()=>{
   setupAiBackground();
   setupPageInjection();
+  setupCookieKeep(browser.cookies);
   let queue=Promise.resolve<unknown>(undefined);
   browser.runtime.onMessage.addListener((message,sender,sendResponse)=>{
     if(!message||message.channel!=='dacp-plus-storage-v1')return;

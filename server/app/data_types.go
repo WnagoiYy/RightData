@@ -66,8 +66,9 @@ type QueryResult struct {
 }
 
 type DatasetSummary struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	SQLName string `json:"sqlName,omitempty"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
 }
 
 type RecordMutation struct {
@@ -147,7 +148,7 @@ func validatePublicIdentifier(name, kind string) error {
 func quoteIdentifier(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
 func qualifiedTable(name string) string {
-	return quoteIdentifier("vault") + "." + quoteIdentifier("main") + "." + quoteIdentifier(name)
+	return quoteIdentifier("main") + "." + quoteIdentifier(name)
 }
 
 func normalizeFieldType(raw string) (string, error) {

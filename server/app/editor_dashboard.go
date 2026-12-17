@@ -171,12 +171,13 @@ func (a *App) queryEditorDashboard(ctx context.Context, cfg *SharedConfig, req *
 	if err != nil {
 		return nil, err
 	}
-	if err = lockDatabase(ctx, database); err != nil {
+	database, release, err := a.borrowReader(ctx, source.DatasetID, source.Table, database, true)
+	if err != nil {
 		return nil, err
 	}
 	var start int64
 	defer func() {
-		database.Mu.Unlock()
+		release()
 		if start != 0 {
 			outcome := "success"
 			if err != nil {

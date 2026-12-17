@@ -3,6 +3,9 @@ import { installNativeMock } from './mock-native.mjs'
 
 test('数据权限默认关闭，保存关联规则和用户字段免过滤值', async ({ page }) => {
   const control = await installNativeMock(page)
+  control.requestHandlers = new Map([['/api/v1/report-profile-options', ({ query }) => ({
+    values: query.field === 'company' ? ['贵州权益移动团队', '贵阳团队'] : ['运营部'],
+  })]])
   await page.goto('/#reports')
   await page.getByRole('button', { name: '新增报表', exact: true }).click()
   const editor = page.getByRole('region', { name: '报表编辑' })
@@ -11,6 +14,9 @@ test('数据权限默认关闭，保存关联规则和用户字段免过滤值',
   await page.getByText('权益业务库', { exact: true }).click()
   await editor.getByLabel('数据表', { exact: true }).click()
   await page.locator('.ant-select-item-option-content').filter({ hasText: '权益明细' }).click()
+  await expect(editor.getByLabel('报表名称', { exact: true })).toHaveValue('权限报表')
+  await editor.getByLabel('编号系列').click()
+  await page.locator('.ant-select-item-option-content').filter({ hasText: 'R · 通用报表' }).click()
   await editor.getByRole('tab', { name: '其他设置' }).click()
   const toggle = editor.getByRole('switch', { name: '启用数据权限' })
   await expect(toggle).not.toBeChecked()
@@ -25,7 +31,20 @@ test('数据权限默认关闭，保存关联规则和用户字段免过滤值',
   await editor.getByText('任一满足').click()
   await editor.getByRole('button', { name: '添加免过滤条件' }).click()
   const input = editor.getByLabel('免过滤固定值 1')
-  await input.fill('贵州权益移动团队')
+  await input.click()
+  await page.locator('.ant-select-item-option-content:visible').filter({ hasText: '贵阳团队' }).click()
+  await input.press('Escape')
+  await editor.getByLabel('免过滤用户字段 1').click()
+  await page.locator('.ant-select-item-option-content:visible').getByText('部门', { exact: true }).click()
+  await input.click()
+  await expect(page.locator('.ant-select-item-option-content:visible').filter({ hasText: '运营部' })).toBeVisible()
+  await expect(editor.getByText('贵阳团队', { exact: true })).toHaveCount(0)
+  await input.press('Escape')
+  await editor.getByLabel('免过滤用户字段 1').click()
+  await page.locator('.ant-select-item-option-content:visible').getByText('公司', { exact: true }).click()
+  await input.fill('移动')
+  await page.locator('.ant-select-item-option-content:visible').filter({ hasText: '贵州权益移动团队' }).click()
+  await input.fill('新团队')
   await input.press('Enter')
   await input.press('Escape')
   await expect(editor.getByRole('tab', { name: /排序与过滤|数据权限/ })).toHaveCount(0)
@@ -41,7 +60,7 @@ test('数据权限默认关闭，保存关联规则和用户字段免过滤值',
   await editor.getByRole('button', { name: '保存', exact: true }).click()
   await expect.poll(() => [...control.configs.values()].find(c => c.name === '权限报表')?.body.dataPermission).toEqual({
     enabled: true, logic: 'or', rules: [{ field: '地市', userField: 'company' }, { field: '编号', userField: 'department' }],
-    exemptions: [{ userField: 'company', values: ['贵州权益移动团队'] }],
+    exemptions: [{ userField: 'company', values: ['贵州权益移动团队', '新团队'] }],
   })
 })
 

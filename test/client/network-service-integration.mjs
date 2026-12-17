@@ -1,4 +1,4 @@
-import { readFile, writeFile, mkdir, copyFile } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, copyFile, rm } from 'node:fs/promises';
 import { createWriteStream } from 'node:fs';
 import { spawn, execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
@@ -15,7 +15,12 @@ const runId = randomUUID();
 const directory = fileURLToPath(new URL(`../runtime/client-network-${runId}/`, import.meta.url));
 await mkdir(directory, { recursive: true });
 const balance = process.argv.includes('--balance');
-const capacity = process.argv.includes('--capacity');
+const liveRelay = process.argv.includes('--live-relay');
+const phone = liveRelay && process.argv.includes('--phone');
+const phonePassword = process.env.RIGHTDATA_RELAY_TEST_PASSWORD;
+delete process.env.RIGHTDATA_RELAY_TEST_PASSWORD;
+if (phone && !phonePassword) throw new Error('Missing test password');
+const capacity = liveRelay || process.argv.includes('--capacity');
 const backend = capacity ? null : JSON.parse((await readFile(process.env.COLLAB_SESSION || new URL('../runtime/client-integration-session.json', import.meta.url), 'utf8')).replace(/^\uFEFF/, ''));
 const binary = process.env.RIGHTDATA_NETWORK_BINARY || `${root}/test/build/network-service-check/x86_64-pc-windows-msvc/debug/rightdata-network-service.exe`;
 const certPath = `${directory}/localhost.pem`;
@@ -54,7 +59,9 @@ const serveBackend = (req, res) => {
 };
 const tlsBackend = createHttpsServer(tlsOptions, serveBackend);
 const listen = server => new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', () => resolve(server.address().port)); });
-const tlsPort = await listen(tlsBackend);
+const tlsPort = liveRelay ? await new Promise((resolve, reject) => {
+  tlsBackend.once('error',reject).listen(18445,'127.0.0.1',()=>resolve(18445));
+}) : await listen(tlsBackend);
 // Avoid measuring the Windows IPv6 refusal timeout for localhost.
 const ipv6Backend = createHttpsServer(tlsOptions, serveBackend);
 await new Promise((resolve, reject) => {
@@ -68,7 +75,7 @@ discovery.on('request', req => {
   if (req.method === 'DELETE') deletes++;
 });
 const discoveryPort = await listen(discovery);
-const discoveryUrl = `http://127.0.0.1:${discoveryPort}`;
+const discoveryUrl = liveRelay ? 'https://39.106.128.14' : `http://127.0.0.1:${discoveryPort}`;
 const reserved = createTcpServer();
 const closedPort = await listen(reserved);
 await new Promise(resolve => reserved.close(resolve));
@@ -118,7 +125,7 @@ async function startNode(name, serverUrl) {
   await writeFile(`${folder}/network.json`, JSON.stringify(config));
   const localBinary = `${folder}/rightdata-network-service.exe`; await copyFile(binary, localBinary);
   const child = spawn(localBinary, ['--data-dir', folder], {
-    env: { ...process.env, RIGHTDATA_NETWORK_PIPE: pipe, RIGHTDATA_TEST_LOOPBACK_PORT: name === "external" ? String(closedPort) : "", RIGHTDATA_TEST_CA_PEM: certPath },
+    env: { ...process.env, RIGHTDATA_NETWORK_PIPE: pipe, RIGHTDATA_TEST_LOOPBACK_PORT: name.startsWith('external') ? String(closedPort) : "", ...(!phone ? {RIGHTDATA_TEST_CA_PEM: certPath} : {}), ...(liveRelay && name.startsWith("external") ? {RIGHTDATA_TEST_OFFLINE_LAN:"1"} : {}), ...(name === 'external-no-udp' ? { RIGHTDATA_TEST_RELAY_ONLY:'1' } : {}) },
     windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout.pipe(createWriteStream(`${folder}/stdout.log`)); child.stderr.pipe(createWriteStream(`${folder}/stderr.log`));
@@ -148,7 +155,7 @@ function request(status, logicalUrl, path, { method = 'GET', body, token, tls = 
 }
 
 async function run() {
-  const internalUrl = `https://localhost:${tlsPort}`;
+  const internalUrl = phone ? 'https://10.231.1.3:8003' : `https://localhost:${tlsPort}`;
   const localNode = await startNode('internal', internalUrl);
   const internal = await until(async () => { const status = await pipeCall(localNode.pipe, 'status'); if (!status.ready && status.lastError) throw new Error(status.lastError); return status.ready ? status : false; });
   const key = createHash('sha256').update(internalUrl).digest('hex');
@@ -158,6 +165,92 @@ async function run() {
   checks.push('internal node automatically registers without business login');
   let nodes;
   const list = async () => (await fetch(`${discoveryUrl}/v1/servers/${key}/nodes`)).json();
+  if (liveRelay) {
+    const second = await startNode('second', internalUrl);
+    await until(async () => {
+      const peers = (await list()).nodes;
+      return [localNode,second].every(n=>peers.some(p=>p.endpointId===n.status.deviceId && p.relayUrl===discoveryUrl));
+    });
+    assert.equal(internal.mode,'direct');
+    for (const [name, expected] of [['external','p2p'],['external-no-udp','relay']]) {
+      const node = await startNode(name,internalUrl);
+      const status = () => pipeCall(node.pipe,'status');
+      const begin = Date.now();
+      const warm = await request(node.status,internalUrl,'/api/probe');
+      const state = await status();
+      console.log(name,'cold',warm.status,Date.now()-begin,state.mode,state.peerPath,state.lastError);
+      assert.equal(warm.status,200);
+      assert.equal(state.mode,'peer');
+      assert.equal(state.peerPath,expected);
+      if (phone) {
+        const call = async (path, token, body) => {
+          const start = Date.now();
+          const r = await request(node.status,internalUrl,'/api/v1/'+path,{method:body?'POST':'GET',body,token});
+          console.log((await status()).peerPath,path,r.status,r.body?.code,Date.now()-start);
+          assert.equal(r.status,200);
+          assert.equal(r.body.code,'ok');
+          return r.body.data;
+        };
+        const {accessToken} = await call('auth/login',undefined,{username:'test',password:phonePassword,remember:false});
+        assert.ok(accessToken);
+        try { await Promise.all(['auth/me','menus','datasets'].map(path=>call(path,accessToken))); }
+        finally { await call('auth/logout',accessToken,{}); }
+        if (expected === 'relay') {
+          await Promise.all([localNode,second].map(n=>pipeCall(n.pipe,'stop')));
+          await until(async()=>!(await list()).nodes.length);
+          const checkRoute = async path => {
+            const start = Date.now();
+            const response = await request(node.status,internalUrl,'/api/probe');
+            const route = await status();
+            console.log('route',path,response.status,route.peerPath,Date.now()-start,route.lastError);
+            assert.equal(response.status,200);
+            assert.equal(route.peerPath,path);
+          };
+          await checkRoute('phone');
+          const session = await call('auth/login',undefined,{username:'test',password:phonePassword,remember:false});
+          assert.ok(session.accessToken);
+          try {
+            await Promise.all(Array.from({length:16},()=>call('auth/me',session.accessToken)));
+            assert.equal((await status()).peerPath,'phone');
+          } finally { await call('auth/logout',session.accessToken,{}); }
+          const restored = await startNode('restored',internalUrl);
+          await until(async()=>(await list()).nodes.some(n=>n.endpointId===restored.status.deviceId));
+          await new Promise(resolve=>setTimeout(resolve,16500));
+          await checkRoute('relay');
+        }
+        continue;
+      }
+      const times = await Promise.all(Array.from({length:16},async(_,i)=>{
+        const start=Date.now(),path='/api/v1/users?case='+name+'&n='+i;
+        const r=await request(node.status,internalUrl,path);
+        assert.equal(r.status,200); assert.equal(r.body.data.path,path);
+        return Date.now()-start;
+      }));
+      console.log(name,'16/16',Math.max(...times),'ms');
+      const split = await until(async () => {
+        const counts = await Promise.all([localNode,second].map(async n =>
+          (await pipeCall(n.pipe,'logs',{limit:100})).items.filter(x =>
+            x.peerId === node.status.deviceId && x.bytesSent && x.bytesReceived).length));
+        return counts.every(Boolean) && counts;
+      },8000);
+      console.log(name,'completed tunnels sampled on both nodes',split);
+      if (expected === 'relay') {
+        const selected = (await status()).peerId;
+        const victim = [localNode,second].find(n=>n.status.deviceId===selected);
+        assert.ok(victim);
+        victim.process.kill();
+        await until(()=>victim.process.exitCode!==null || victim.process.signalCode!==null);
+        const start=Date.now();
+        const r=await request(node.status,internalUrl,'/api/v1/users?after=failover');
+        const next=await status();
+        console.log('failover',r.status,Date.now()-start,next.peerPath,next.lastError);
+        assert.equal(r.status,200);
+        assert.notEqual(next.peerId,selected);
+        assert.equal(next.peerPath,'relay');
+      }
+    }
+    return;
+  }
   if (balance) {
     nodes = [localNode, await startNode('second', internalUrl)];
     await until(async () => (await list()).nodes.length === 2);
@@ -378,4 +471,5 @@ try {
   if (discovery.listening) { discovery.closeAllConnections(); await new Promise(resolve => discovery.close(resolve)); }
   if (ipv6Backend.listening) { ipv6Backend.closeAllConnections(); await new Promise(resolve => ipv6Backend.close(resolve)); }
   tlsBackend.closeAllConnections(); await new Promise(resolve => tlsBackend.close(resolve));
+  if (liveRelay) await rm(directory, { recursive:true, force:true, maxRetries:10, retryDelay:200 });
 }

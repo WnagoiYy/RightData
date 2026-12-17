@@ -131,7 +131,10 @@ impl Config {
         if let Ok(port) = std::env::var("RIGHTDATA_TEST_LOOPBACK_PORT")
             && let Ok(port) = port.parse::<u16>()
             && let Ok(mut url) = Url::parse(&self.server_url)
-            && url.host_str() == Some("localhost") && port != 0
+            && port != 0
+            && (url.host_str() == Some("localhost")
+                || (std::env::var_os("RIGHTDATA_TEST_OFFLINE_LAN").is_some()
+                    && url.set_ip_host(std::net::Ipv4Addr::LOCALHOST.into()).is_ok()))
             && url.set_port(Some(port)).is_ok()
         {
             return url.as_str().trim_end_matches('/').into();
@@ -419,6 +422,7 @@ impl PeerStats {
 #[derive(Default)]
 struct PeerSelector {
     peers: HashMap<String, PeerStats>,
+    checked_local: Option<Instant>,
 }
 
 impl PeerSelector {
@@ -525,6 +529,8 @@ pub struct Network {
     pub root: PathBuf,
     pub config: RwLock<Config>,
     endpoint: RwLock<Option<Endpoint>>,
+    relay_endpoint: RwLock<Option<Endpoint>>,
+    relay_enabled: Mutex<bool>,
     pub key: SecretKey,
     pub client: reqwest::Client,
     health: RwLock<Health>,
@@ -637,6 +643,8 @@ impl Network {
             root,
             config: RwLock::new(config),
             endpoint: RwLock::new(None),
+            relay_endpoint: RwLock::new(None),
+            relay_enabled: Mutex::new(false),
             key,
             client,
             health: RwLock::new(Health::default()),
@@ -691,6 +699,14 @@ impl Network {
             .then(|| (health.mode.clone(), health.peer_id.clone()))
     }
     pub async fn can_reuse_peer(&self, id: &str) -> bool {
+        if id == "phone" || id.starts_with("relay:") {
+            let current = self.health.read().await.peer_id.clone();
+            if self.peer_selector.lock().await.checked_local.is_none_or(|t| t.elapsed() >= Duration::from_secs(15)) {
+                return false;
+            }
+            if id == "phone" { return current.as_deref() == Some("phone"); }
+            if !current.is_some_and(|p| p.starts_with("relay:")) { return false; }
+        }
         let selector = self.peer_selector.lock().await;
         selector.peers.get(id).is_some_and(|stats| stats.backoff_until.is_none())
     }
@@ -722,7 +738,15 @@ impl Network {
             .read()
             .await
             .map(|value| format!("http://{value}"));
-        json!({"running":true,"enabled":config.enabled,"autoStart":*self.auto_start.read().await,"deviceId":self.device_id(),"serverUrl":config.server_url,"discoveryUrl":config.discovery_url,"allowPublicRelay":config.allow_public_relay,"proxyUrl":proxy,"proxyToken":self.proxy_token,"mode":if config.enabled { health.mode } else { "disconnected".into() },"ready":config.enabled && health.ready,"peerId":health.peer_id,"lastError":health.error})
+        let peer_path = if health.peer_id.as_deref() == Some("phone") { Some("phone") } else if let Some(id) = &health.peer_id {
+            let session = self.peer_selector.lock().await.peers.get(id).map(|p| p.session.clone());
+            session.and_then(|s| {
+                let guard = s.connection.try_lock().ok()?;
+                let connection = guard.as_ref()?;
+                connection.paths().iter().find(|p| p.is_selected()).map(|p| if p.is_ip() { "p2p" } else { "relay" })
+            })
+        } else { None };
+        json!({"peerPath":peer_path,"running":true,"enabled":config.enabled,"autoStart":*self.auto_start.read().await,"deviceId":self.device_id(),"serverUrl":config.server_url,"discoveryUrl":config.discovery_url,"allowPublicRelay":config.allow_public_relay,"proxyUrl":proxy,"proxyToken":self.proxy_token,"mode":if config.enabled { health.mode } else { "disconnected".into() },"ready":config.enabled && health.ready,"peerId":health.peer_id.as_deref().map(|id| id.strip_prefix("relay:").unwrap_or(id)),"lastError":health.error})
     }
     pub async fn configure(self: &Arc<Self>, mut config: Config) -> Result<Value> {
         config.validate()?;
@@ -738,6 +762,7 @@ impl Network {
         let changed = {
             let old = self.config.read().await;
             old.allow_public_relay != config.allow_public_relay
+                || old.discovery_url != config.discovery_url
                 || old.enabled != config.enabled
                 || old.server_url != config.server_url
         };
@@ -798,7 +823,24 @@ impl Network {
             Ok(self.status().await)
         }
     }
+    // The directory authorizes this identity before we open a WebSocket.
+    // A LAN-only setup never contacts any third-party relay or DNS service.
+    pub async fn enable_relay(&self) -> Result<()> {
+        let mut enabled = self.relay_enabled.lock().await;
+        if !*enabled {
+            let endpoint = self.relay_endpoint.read().await.clone().context("中转端点未启动")?;
+            let url: iroh::RelayUrl = discovery::RELAY.parse()?;
+            let mut cfg = iroh::RelayConfig::from(url.clone());
+            cfg.quic = None;
+            endpoint.insert_relay(url, Arc::new(cfg)).await;
+            *enabled = true;
+        }
+        Ok(())
+    }
+
     async fn rebind(self: &Arc<Self>) -> Result<()> {
+        *self.relay_enabled.lock().await = false;
+        if let Some(relay) = self.relay_endpoint.write().await.take() { relay.close().await; }
         if let Some(endpoint) = self.endpoint.write().await.take() {
             endpoint.close().await;
         }
@@ -810,7 +852,18 @@ impl Network {
             .secret_key(self.key.clone())
             .alpns(vec![ALPN.to_vec()])
             .clear_address_lookup();
-        let endpoint = builder.clear_relay_transports().bind().await.context("无法启动 iroh 网络端点")?;
+        let endpoint = builder.clear_relay_transports().bind().await.context("无法启动内网端点")?;
+        if config.discovery_url.as_deref() == Some(discovery::RELAY) {
+            // Relay-only transport has no UDP socket or public address discovery.
+            let relay = Endpoint::builder(presets::Minimal)
+                .secret_key(self.key.clone()).alpns(vec![ALPN.to_vec()])
+                .clear_address_lookup().clear_ip_transports()
+                .relay_mode(iroh::RelayMode::Custom(iroh::RelayMap::empty()))
+                .bind().await?;
+            *self.relay_endpoint.write().await = Some(relay.clone());
+            let service = self.clone();
+            tokio::spawn(async move { service.accept_peers(relay).await; });
+        }
         *self.endpoint.write().await = Some(endpoint.clone());
         let service = self.clone();
         tokio::spawn(async move {
@@ -1011,7 +1064,7 @@ impl Network {
         // A silent UDP peer may not have reported a QUIC close yet.
         session.connection.lock().await.take();
         let mut directory = self.discovered.lock().await;
-        if !directory.nodes.iter().any(|n| n.endpoint_id != peer && n.expires_at > discovery::now_ms()) {
+        if !directory.nodes.iter().any(|n| n.endpoint_id != peer.strip_prefix("relay:").unwrap_or(peer) && n.expires_at > discovery::now_ms()) {
             directory.updated = None;
         }
     }
@@ -1034,8 +1087,9 @@ impl Network {
             let client = self.client.clone();
             let config = config.clone();
             cache.attempted = Some(Instant::now());
+            let identity = self.key.clone();
             cache.pending = Some(tokio::spawn(async move {
-                discovery::lookup(&client, &config).await
+                discovery::lookup(&client, &config, &identity).await
             }));
         }
         let can_continue = !cache.nodes.is_empty()
@@ -1074,56 +1128,101 @@ impl Network {
         let (nodes, refreshed) = self.candidates(config, false).await?;
         let deadline = Instant::now() + Duration::from_secs(8);
         let mut attempted = HashSet::new();
-        let result = self.try_peers(config, nodes, &mut attempted, deadline).await;
-        if result.is_ok() || refreshed || attempted.len() >= PEER_ATTEMPT_LIMIT || Instant::now() >= deadline {
-            return result;
-        }
-        // Only refresh after all cached choices failed. A concurrent caller
-        // may already have replaced the list while we were trying a peer.
-        let (nodes, _) = self.candidates(config, true).await?;
-        if !nodes.iter().any(|node| !attempted.contains(&node.endpoint_id)) {
-            return result;
-        }
-        self.try_peers(config, nodes, &mut attempted, deadline).await
-    }
-
-    async fn try_peers(&self, config: &Config, nodes: Vec<discovery::Node>,
-        attempted: &mut HashSet<String>, peer_deadline: Instant,
-    ) -> Result<(Tunnel, String, Option<String>)> {
-        let key = config.address_key();
-        let endpoint = self.endpoint().await?;
-        let candidates = nodes
-            .into_iter()
-            .filter(|node| node.endpoint_id != self.device_id())
-            .collect::<Vec<_>>();
-        let candidate_ids = candidates
-            .iter()
-            .map(|node| node.endpoint_id.clone())
-            .collect::<Vec<_>>();
-        {
-            let mut selector = self.peer_selector.lock().await;
-            selector.sync_candidates(&candidate_ids);
-            for node in &candidates {
-                if let Some(stats) = selector.peers.get_mut(&node.endpoint_id) {
-                    stats.update_load(node.load.as_ref());
+        let mut result = self.try_peers(config, nodes, &mut attempted, deadline).await;
+        if result.is_err() && !refreshed && !attempted.is_empty() && Instant::now() < deadline {
+            if let Ok((fresh, _)) = self.candidates(config, true).await {
+                if fresh.iter().any(|n| !attempted.contains(&n.endpoint_id)
+                    && !attempted.contains(&format!("relay:{}",n.endpoint_id))) {
+                    result = self.try_peers(config, fresh, &mut attempted, deadline).await;
                 }
             }
         }
-        let candidates = candidates.into_iter()
-            .map(|node| (node.endpoint_id.clone(), node))
-            .collect::<HashMap<_, _>>();
+        if result.is_err() && config.discovery_url.as_deref() == Some(discovery::RELAY) {
+            let phone = discovery::phone_tunnel(&self.client, config, &self.key);
+            match tokio::time::timeout(Duration::from_secs(3), phone).await {
+                Ok(Ok(stream)) => {
+                    self.mark_peer("phone").await;
+                    return Ok((Box::new(stream), "peer".into(), Some("phone".into())));
+                }
+                Ok(Err(err)) => result = Err(err),
+                Err(_) => result = Err(anyhow::anyhow!("手机中转连接超时")),
+            }
+        }
+        if let Err(error) = &result {
+            let mut current = self.health.write().await;
+            current.ready = false;
+            current.mode = "disconnected".into();
+            current.error = Some(error.to_string());
+        }
+        result
+    }
+
+    async fn mark_peer(&self, id: &str) {
+        let mut current = self.health.write().await;
+        current.ready = true;
+        current.checked = Some(Instant::now());
+        current.mode = "peer".into();
+        current.peer_id = Some(id.to_owned());
+        current.error = None;
+    }
+
+    async fn try_peers(&self, config: &Config, nodes: Vec<discovery::Node>,
+        attempted: &mut HashSet<String>, deadline: Instant,
+    ) -> Result<(Tunnel, String, Option<String>)> {
+        // Keep latency, failure backoff and QUIC connections independent per path.
+        let mut lan = Vec::new();
+        let mut relay = Vec::new();
+        for mut node in nodes.into_iter().filter(|n| n.endpoint_id != self.device_id()) {
+            if node.relay_url.is_some() {
+                let mut remote = node.clone();
+                remote.direct_addresses.clear();
+                relay.push((format!("relay:{}",node.endpoint_id),remote));
+            }
+            node.relay_url = None;
+            if !node.direct_addresses.is_empty() {
+                lan.push((node.endpoint_id.clone(),node));
+            }
+        }
+        #[cfg(debug_assertions)]
+        if std::env::var_os("RIGHTDATA_TEST_RELAY_ONLY").is_some() { lan.clear(); }
+        {
+            let mut selector = self.peer_selector.lock().await;
+            let ids = lan.iter().chain(&relay).map(|(id,_)| id.clone()).collect::<Vec<_>>();
+            selector.sync_candidates(&ids);
+            selector.checked_local = Some(Instant::now());
+            for (id,node) in lan.iter().chain(&relay) {
+                if let Some(stats) = selector.peers.get_mut(id) { stats.update_load(node.load.as_ref()); }
+            }
+        }
+        let local_deadline = if relay.is_empty() { deadline } else {
+            deadline.min(Instant::now() + Duration::from_millis(1350))
+        };
+        let local = self.dial_group(config, lan, attempted, local_deadline, self.endpoint().await?).await;
+        if local.is_ok() || relay.is_empty() { return local; }
+        self.enable_relay().await?;
+        let endpoint = self.relay_endpoint.read().await.clone().context("中转端点未启动")?;
+        self.dial_group(config, relay, attempted, deadline, endpoint).await
+    }
+
+    async fn dial_group(&self, config: &Config, group: Vec<(String,discovery::Node)>,
+        attempted: &mut HashSet<String>, peer_deadline: Instant, endpoint: Endpoint,
+    ) -> Result<(Tunnel, String, Option<String>)> {
+        let key = config.address_key();
+        let candidate_ids = group.iter().map(|(id,_)|id.clone()).collect::<Vec<_>>();
+        let candidates = group.into_iter().collect::<HashMap<_,_>>();
         let mut last_error = "没有可用的内网节点".to_string();
-        for _ in 0..candidate_ids.len().min(PEER_ATTEMPT_LIMIT.saturating_sub(attempted.len())) {
+        for index in 0..candidate_ids.len().min(PEER_ATTEMPT_LIMIT) {
             let remaining = peer_deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
                 last_error = "节点连接超时".into();
                 break;
             }
-            let Some((peer_id, load)) = self.peer_selector.lock().await.reserve_best(
-                &candidate_ids,
-                attempted,
-                Instant::now(),
-            ) else {
+            let choice = {
+                let mut selector = self.peer_selector.lock().await;
+                let now = Instant::now();
+                selector.reserve_best(&candidate_ids, attempted, now)
+            };
+            let Some((peer_id, load)) = choice else {
                 if attempted.is_empty() && !candidate_ids.is_empty() {
                     last_error = "可用节点暂处于失败退避".into();
                 }
@@ -1144,7 +1243,9 @@ impl Network {
             let attempt_endpoint = endpoint.clone();
             let key = key.clone();
 
-            let connected = tokio::time::timeout(remaining.min(Duration::from_secs(5)), async move {
+            let choices = candidate_ids.len().min(PEER_ATTEMPT_LIMIT) - index - 1;
+            let budget = remaining.saturating_sub(Duration::from_millis(1600 * choices as u64)).max(remaining / (choices as u32 + 1));
+            let dial = tokio::time::timeout(budget.min(Duration::from_secs(4)), async move {
                 let connection = load.session.connection(&attempt_endpoint, &node, existing_only).await?;
                 let (mut send, mut receive) = connection.open_bi().await?;
                 write_frame(&mut send, &json!({"v":1,"op":"backend-api-tls","addressKey":key,"targetAlias":"backend"})).await?;
@@ -1162,19 +1263,37 @@ impl Network {
                     drop(connection);
                 });
                 Ok::<_, anyhow::Error>(caller)
-            }).await;
+            });
+            // Recheck membership only if a public dial stalls. A cleanly
+            // disconnected group should not consume every per-node timeout.
+            tokio::pin!(dial);
+            let connected = tokio::select! {
+                result = &mut dial => result,
+                _ = tokio::time::sleep(Duration::from_millis(900)), if peer_id.starts_with("relay:") => {
+                    let refresh = self.candidates(config, true);
+                    tokio::select! {
+                        result = &mut dial => result,
+                        update = refresh => {
+                            if let Ok((live,_)) = update {
+                                if !live.iter().any(|n| n.relay_url.is_some()) {
+                                    bail!("可用中转节点已下线");
+                                }
+                                if !live.iter().any(|n| Some(n.endpoint_id.as_str()) == peer_id.strip_prefix("relay:")) {
+                                    continue;
+                                }
+                            }
+                            dial.await
+                        }
+                    }
+                }
+            };
             match connected {
                 Ok(Ok(tunnel)) => {
                     self.peer_selector
                         .lock()
                         .await
                         .record_success(&peer_id, started.elapsed());
-                    let mut current = self.health.write().await;
-                    current.ready = true;
-                    current.checked = Some(Instant::now());
-                    current.mode = "peer".into();
-                    current.peer_id = Some(peer_id.clone());
-                    current.error = None;
+                    self.mark_peer(&peer_id).await;
                     return Ok((Box::new(tunnel), "peer".into(), Some(peer_id)));
                 }
                 Ok(Err(error)) => {
@@ -1193,10 +1312,6 @@ impl Network {
                 }
             }
         }
-        let mut current = self.health.write().await;
-        current.ready = false;
-        current.mode = "disconnected".into();
-        current.error = Some(last_error.clone());
         bail!("{last_error}")
     }
     async fn accept_peers(self: Arc<Self>, endpoint: Endpoint) {
@@ -1398,6 +1513,7 @@ impl Network {
     pub async fn shutdown(&self) {
         let _guard = self.transition.write().await;
         self.unregister().await;
+        if let Some(relay) = self.relay_endpoint.write().await.take() { relay.close().await; }
         if let Some(endpoint) = self.endpoint.write().await.take() {
             endpoint.close().await;
         }
@@ -1575,7 +1691,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_only_allows_tls_and_public_relay_stays_off() {
+    fn peer_requires_tls_and_disallows_third_party_relays() {
         assert!(!valid_client_hello(b"GET /a"));
         assert!(valid_client_hello(&[22, 3, 1, 2, 0, 1]));
         let mut config = Config { allow_public_relay: true, ..Config::default() };

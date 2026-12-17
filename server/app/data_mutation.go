@@ -24,19 +24,25 @@ func requestFingerprint(v any) (string, error) {
 
 func runIdempotent[T any](ctx context.Context, database *Database, actor, key, fingerprint string, fn func(*sql.Tx) (T, error)) (T, error) {
 	var zero T
-	if err := lockDatabase(ctx, database); err != nil {
+	if err := database.lockWrite(ctx); err != nil {
 		return zero, err
 	}
-	defer database.Mu.Unlock()
+	defer database.unlockWrite()
 	return runIdempotentLocked(ctx, database, actor, key, fingerprint, fn)
 }
 
 func runIdempotentLocked[T any](ctx context.Context, database *Database, actor, key, fingerprint string, fn func(*sql.Tx) (T, error)) (T, error) {
+	return runIdempotentOn(ctx, database.DB, actor, key, fingerprint, fn)
+}
+
+func runIdempotentOn[T any](ctx context.Context, db interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}, actor, key, fingerprint string, fn func(*sql.Tx) (T, error)) (T, error) {
 	var zero T
 	if strings.TrimSpace(key) == "" {
 		return zero, Error(400, "idempotency_required", "写操作必须提供 Idempotency-Key")
 	}
-	tx, err := database.DB.BeginTx(ctx, nil)
+	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return zero, err
 	}
@@ -214,10 +220,10 @@ func (a *App) mutate(ctx context.Context, req MutationRequest) (MutationResult, 
 	if err != nil {
 		return MutationResult{}, err
 	}
-	if err := lockDatabase(ctx, database); err != nil {
+	if err := database.lockWrite(ctx); err != nil {
 		return MutationResult{}, err
 	}
-	defer database.Mu.Unlock()
+	defer database.unlockWrite()
 	fields, err := a.rawSchema(ctx, database, req.Table)
 	if err != nil {
 		return MutationResult{}, err

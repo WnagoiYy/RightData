@@ -317,7 +317,7 @@ export async function startPage(){
     nextMode=mode;
     try{return originalExec.apply(app,args);}finally{nextMode='normal';}
   }
-  const defaultExec=(...args:unknown[])=>runQuery('listagg',args);
+  const defaultExec=(...args:unknown[])=>runQuery('normal',args);
   app.exec=defaultExec;
   cleanups.push(()=>{if(app.exec===defaultExec)app.exec=originalExec;});
   function updateBars(){
@@ -328,11 +328,11 @@ export async function startPage(){
       if(v.resultSql.textContent!==oneLine)v.resultSql.textContent=oneLine;v.resultSql.title=resultSql;
       const result=currentTable();v.copy.forEach(b=>b.disabled=!result);
       const busy=active()?.execShow===false,mode=runningQueries.get(app.tabActiveIndex)?.mode||'listagg';
-      for(const [control,kind,label] of [[v.primary,'listagg','LISTAGG 查询'],[v.native,'normal','执行查询']] as const){
+      for(const [control,kind,label] of [[v.primary,'listagg','不限行查询(单SQL)'],[v.native,'normal','执行查询']] as const){
         const stopping=busy&&mode===kind,text=stopping?'中断查询':label;
         if(control.textContent!==text)control.textContent=text;
         control.disabled=(busy&&!stopping)||ai.busy(active());control.classList.toggle('dplus-query-stop',stopping);
-        control.title=stopping?'中断当前查询':kind==='listagg'?'单条 SQL（F8），按查询条数获取结果':'原生执行，最多 20 条';
+        control.title=stopping?'中断当前查询':kind==='listagg'?'单条 SQL，按查询条数获取结果':'执行查询（F8），最多 20 条';
       }
       const dateText=selectedDate?selectedDate.slice(5):'日期变量';if(v.date.textContent!==dateText)v.date.textContent=dateText;
     }
@@ -349,9 +349,9 @@ export async function startPage(){
     for(const form of document.querySelectorAll<HTMLElement>('.toolbar > form')){
       const mounted=toolbarMap.get(form);if(mounted&&form.contains(mounted.bar)&&form.contains(mounted.nativeItem))continue;mounted?.bar.remove();mounted?.nativeItem.remove();form.classList.add('dplus-actions-host');
       const control=(text:string,action:()=>void|Promise<void>)=>button(text,action,'el-button el-button--default');
-      const bar=element('div','dplus-bar'),primary=control('LISTAGG 查询',()=>queryButton('listagg')),native=control('执行查询',()=>queryButton('normal')),date=control('日期变量',dateDialog),state=element('span','dplus-status');state.setAttribute('role','status');primary.classList.add('dplus-query-primary');
+      const bar=element('div','dplus-bar'),primary=control('不限行查询(单SQL)',()=>queryButton('listagg')),native=control('执行查询',()=>queryButton('normal')),date=control('日期变量',dateDialog),state=element('span','dplus-status');state.setAttribute('role','status');native.classList.add('dplus-query-primary');
       const copyData=control('复制数据',()=>copy('data')),copyAll=control('复制数据（含表头）',()=>copy('all')),exportButton=control('导出 Excel',exportExcel);
-      const nativeItem=element('div','el-form-item dplus-native-item'),nativeContent=element('div','el-form-item__content');nativeContent.append(primary,native);nativeItem.append(nativeContent);
+      const nativeItem=element('div','el-form-item dplus-native-item'),nativeContent=element('div','el-form-item__content');nativeContent.append(native,primary);nativeItem.append(nativeContent);
       const originalItem=form.querySelector('button.exec')?.closest('.el-form-item');originalItem?.before(nativeItem);
       for(const b of form.querySelectorAll('button'))if(b!==primary&&b!==native&&(b.matches('.exec')||['中断查询','sql格式化','执行计划'].includes(b.textContent?.trim()||'')))b.closest('.el-form-item')?.classList.add('dplus-native-hidden');
       const resultSql=element('span','dplus-result-sql');resultSql.setAttribute('aria-label','当前结果 SQL');

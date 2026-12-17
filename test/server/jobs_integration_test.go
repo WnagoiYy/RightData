@@ -641,7 +641,7 @@ func TestDuckDBEncryptedCopyPrimitive(t *testing.T) {
 	defer connection.Close()
 	steps := []string{
 		`ATTACH ` + literal(destination) + ` AS ` + alias + ` (TYPE DUCKDB, ENCRYPTION_KEY ` + literal("import-password-at-least-12") + `, STORAGE_VERSION 'latest')`,
-		`COPY FROM DATABASE vault TO ` + alias,
+		`COPY FROM DATABASE "` + database.Catalog + `" TO ` + alias,
 		`CHECKPOINT ` + alias,
 		`DETACH ` + alias,
 	}

@@ -210,10 +210,10 @@ func (c *ResourceController) MutateRecords(ctx context.Context, req *ResourceMut
 	if err != nil {
 		return nil, err
 	}
-	if err = lockDatabase(ctx, database); err != nil {
+	if err = database.lockWrite(ctx); err != nil {
 		return nil, err
 	}
-	defer database.Mu.Unlock()
+	defer database.unlockWrite()
 	schema, err := c.App.rawSchema(ctx, database, source.Table)
 	if err != nil {
 		return nil, err

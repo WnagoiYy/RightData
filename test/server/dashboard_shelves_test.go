@@ -43,7 +43,7 @@ func TestDashboardShelvesGroupingAggregatesAndSavedOrder(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.DB.ExecContext(testContext(t), `CREATE TABLE vault.main.shelf_sales(region VARCHAR,product VARCHAR,channel VARCHAR,amount DOUBLE,units INTEGER); INSERT INTO vault.main.shelf_sales VALUES ('north','A','retail',10,1),('north','A','retail',30,3),('north','A','online',100,10),('north','B','retail',50,5),('south','A','retail',20,2)`)
+	_, err = db.DB.ExecContext(testContext(t), `CREATE TABLE main.shelf_sales(region VARCHAR,product VARCHAR,channel VARCHAR,amount DOUBLE,units INTEGER); INSERT INTO main.shelf_sales VALUES ('north','A','retail',10,1),('north','A','retail',30,3),('north','A','online',100,10),('north','B','retail',50,5),('south','A','retail',20,2)`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +89,7 @@ func TestDashboardShelvesThreeMonthsDailyAndAlignedCalculations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = db.DB.ExecContext(testContext(t), `CREATE TABLE vault.main.daily AS SELECT CAST(day AS DATE) AS day, 'north' AS region, EXTRACT(DAY FROM day)*factor AS amount FROM generate_series(DATE '2026-07-01',DATE '2026-10-29',INTERVAL '1 day') AS dates(day) CROSS JOIN (VALUES (10),(30)) AS factors(factor)`)
+	_, err = db.DB.ExecContext(testContext(t), `CREATE TABLE main.daily AS SELECT CAST(day AS DATE) AS day, 'north' AS region, EXTRACT(DAY FROM day)*factor AS amount FROM generate_series(DATE '2026-07-01',DATE '2026-10-29',INTERVAL '1 day') AS dates(day) CROSS JOIN (VALUES (10),(30)) AS factors(factor)`)
 	if err != nil {
 		t.Fatal(err)
 	}

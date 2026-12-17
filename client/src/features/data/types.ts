@@ -24,6 +24,7 @@ export type DataFeatureProps = {
 }
 
 export type DatasetSummary = {
+  sqlName?: string
   id: string
   name: string
 }
@@ -69,6 +70,7 @@ export type DataOrder = {
 }
 
 export type QueryResult = {
+  truncated?: boolean
   fields: DataField[]
   rows: Array<Record<string, unknown>>
   total: number

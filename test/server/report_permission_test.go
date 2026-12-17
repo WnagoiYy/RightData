@@ -159,3 +159,49 @@ func TestReportPermissionDrilldown(t *testing.T) {
 	_, err = c.Drilldown(ctx, req)
 	requireAPIError(t, err, 409, "row_changed")
 }
+
+func TestReportProfileOptions(t *testing.T) {
+	a, base, client := screenStartServer(t)
+	admin := screenLogin(t, client, base, "admin", screenAdminPassword)
+	endpoint := base + "/api/v1/report-profile-options?field="
+	if _, err := a.DB.Exec("UPDATE users SET company='  贵州团队 ',department='运营部'"); err != nil {
+		t.Fatal(err)
+	}
+	get := func(field string) []string {
+		t.Helper()
+		result := httpJSON(t, client, "GET", endpoint+field, admin.AccessToken, nil, 200)
+		var opts app.ReportProfileOptionsRes
+		if err := json.Unmarshal(result.Data, &opts); err != nil {
+			t.Fatal(err)
+		}
+		return opts.Values
+	}
+	if values := get("company"); len(values) != 1 || values[0] != "贵州团队" {
+		t.Fatal(values)
+	}
+	if values := get("department"); len(values) != 1 || values[0] != "运营部" {
+		t.Fatal(values)
+	}
+	if _, err := a.DB.Exec("UPDATE users SET company='停用团队',disabled=true WHERE username='test'"); err != nil {
+		t.Fatal(err)
+	}
+	if values := get("company"); len(values) != 1 || values[0] != "贵州团队" {
+		t.Fatal(values)
+	}
+	if values := get("username"); len(values) != 1 || values[0] != "admin" {
+		t.Fatal(values)
+	}
+	httpJSON(t, client, "GET", endpoint+"password_hash", admin.AccessToken, nil, 400)
+	c := app.ConfigController{App: a}
+	ctx := userContext(t, &app.User{ID: "editor", Permissions: []string{"config.write"}, MenuIDs: []string{"page:reports"}})
+	for _, field := range []string{"username", "phone", "email", "displayName"} {
+		options, err := c.ReportProfileOptions(ctx, &app.ReportProfileOptionsReq{Field: field})
+		if err != nil || len(options.Values) != 0 {
+			t.Fatal(field, err)
+		}
+	}
+	ctx = userContext(t, &app.User{ID: "reader", Permissions: []string{"data.read"}})
+	if _, err := c.ReportProfileOptions(ctx, &app.ReportProfileOptionsReq{Field: "company"}); err == nil {
+		t.Fatal("reader could read profile options")
+	}
+}

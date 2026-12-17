@@ -36,11 +36,7 @@ func sqlLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "''")
 
 // OpenEncrypted is for trusted storage operations only. No user SQL is executed here.
 func OpenEncrypted(ctx context.Context, path, password string) (*sql.DB, error) {
-	return openEncrypted(ctx, path, password, "")
-}
-
-func openEncrypted(ctx context.Context, path, password, backupDirectory string) (*sql.DB, error) {
-	return openVault(ctx, path, password, backupDirectory, "")
+	return openVault(ctx, path, password, "", "")
 }
 
 func openVault(ctx context.Context, path, password, backupDirectory, logPassword string) (*sql.DB, error) {
@@ -73,26 +69,8 @@ func openVault(ctx context.Context, path, password, backupDirectory, logPassword
 		return nil, openError
 	}
 	defer setup.Close()
-	var platform, engine string
-	if setup.QueryRowContext(ctx, "PRAGMA platform").Scan(&platform) != nil || setup.QueryRowContext(ctx, "SELECT version()").Scan(&engine) != nil {
-		return nil, openError
-	}
-	extension := os.Getenv("RIGHTDATA_DUCKDB_EXTENSION")
-	if extension == "" {
-		exe, _ := os.Executable()
-		for _, base := range []string{"resource", "../server/resource", "../../server/resource", filepath.Join(filepath.Dir(exe), "resource"), filepath.Join(filepath.Dir(exe), "../resource")} {
-			candidate := filepath.Join(base, "duckdb", engine, platform, "httpfs.duckdb_extension")
-			if _, e := os.Stat(candidate); e == nil {
-				extension, _ = filepath.Abs(candidate)
-				break
-			}
-		}
-	}
-	if extension == "" {
-		return nil, errors.New("缺少匹配引擎平台的离线 httpfs 扩展；请运行 deploy/scripts/prepare-duckdb.ps1 或设置 RIGHTDATA_DUCKDB_EXTENSION")
-	}
-	if _, err = setup.ExecContext(ctx, "LOAD "+sqlLiteral(filepath.ToSlash(extension))); err != nil {
-		return nil, fmt.Errorf("离线 httpfs 扩展无法加载（%s / %s）: %w", engine, platform, err)
+	if err := loadEncryption(ctx, setup); err != nil {
+		return nil, err
 	}
 	temp := filepath.Join(filepath.Dir(path), "tmp")
 	if err = os.MkdirAll(temp, 0700); err != nil {
@@ -117,9 +95,6 @@ func openVault(ctx context.Context, path, password, backupDirectory, logPassword
 		if _, err = setup.ExecContext(ctx, q); err != nil {
 			return nil, openError
 		}
-	}
-	if !strings.HasPrefix(engine, "v2.") {
-		return nil, errors.New("需要 DuckDB 2.x 引擎")
 	}
 	initialized.Store(true)
 	return db, nil
@@ -504,14 +479,17 @@ func (a *App) datasetDB(ctx context.Context, id string) (*Database, error) {
 	if kind != "business" {
 		return nil, Error(400, "not_dataset", "该文件不是业务数据集")
 	}
-	if _, err := os.Stat(path); err != nil {
+	if err := requireRegularFile(path); err != nil {
 		return nil, Error(503, "dataset_missing", "数据集文件缺失")
 	}
-	db, err := openEncrypted(ctx, path, password, filepath.Join(a.Config.DataDir, "databases", "snapshots"))
+	if err := ensurePrivateDir(a.sqlStage()); err != nil {
+		return nil, err
+	}
+	d, err := a.attachBusiness(ctx, id, path, password)
 	if err != nil {
 		return nil, Error(503, "dataset_unavailable", "数据集无法打开")
 	}
-	d := &Database{DB: db, Path: path, Password: password}
+
 	a.handles[id] = d
 	return d, nil
 }
@@ -529,12 +507,16 @@ func (a *App) Close() error {
 	a.logWrites.drain()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	var err error
 	for _, d := range a.handles {
 		d.Mu.Lock()
-		d.DB.Close()
+		err = errors.Join(err, d.closePools())
 		d.Mu.Unlock()
 	}
-	err := a.DB.Close()
+	if a.business != nil {
+		err = errors.Join(err, a.business.admin.Close())
+	}
+	err = errors.Join(err, a.DB.Close())
 	if a.unlock != nil {
 		a.unlock()
 	}
@@ -549,4 +531,32 @@ func InitialPassword(dataDir string) (string, error) {
 	}
 	p, err := protect(raw, true)
 	return string(p), err
+}
+
+func loadEncryption(ctx context.Context, setup *sql.Conn) error {
+	var platform, engine string
+	if setup.QueryRowContext(ctx, "PRAGMA platform").Scan(&platform) != nil || setup.QueryRowContext(ctx, "SELECT version()").Scan(&engine) != nil {
+		return errors.New("无法读取数据库引擎版本")
+	}
+	extension := os.Getenv("RIGHTDATA_DUCKDB_EXTENSION")
+	if extension == "" {
+		exe, _ := os.Executable()
+		for _, base := range []string{"resource", "../server/resource", "../../server/resource", filepath.Join(filepath.Dir(exe), "resource"), filepath.Join(filepath.Dir(exe), "../resource")} {
+			candidate := filepath.Join(base, "duckdb", engine, platform, "httpfs.duckdb_extension")
+			if _, e := os.Stat(candidate); e == nil {
+				extension, _ = filepath.Abs(candidate)
+				break
+			}
+		}
+	}
+	if extension == "" {
+		return errors.New("缺少匹配引擎平台的离线 httpfs 扩展；请运行 deploy/scripts/prepare-duckdb.ps1 或设置 RIGHTDATA_DUCKDB_EXTENSION")
+	}
+	if _, err := setup.ExecContext(ctx, "LOAD "+sqlLiteral(filepath.ToSlash(extension))); err != nil {
+		return fmt.Errorf("离线 httpfs 扩展无法加载（%s / %s）: %w", engine, platform, err)
+	}
+	if !strings.HasPrefix(engine, "v2.") {
+		return errors.New("需要 DuckDB 2.x 引擎")
+	}
+	return nil
 }
