@@ -28,7 +28,7 @@ test('迁移编辑器与真实服务联调：报表维护和全量导出、看�
     await api(`/api/v1/datasets/${dataFile.id}/tables/sales/records:mutate`, { method: 'POST', body: { operations: Array.from({ length: 25 }, (_, index) => ({ action: 'insert', values: { id: String(9007199254740993n + BigInt(index)), city: index % 2 ? '遵义' : '贵阳', amount: '1.10', day: index % 2 ? '2026-10-02' : '2026-10-01' } })) } });
     const control = await installNativeMock(page);
     Object.assign(control.user, await api('/api/v1/auth/me'));
-    await page.exposeFunction('__editorIntegrationRequest', async input => { requests.push(input); return raw(input.path, input); });
+    await page.exposeFunction('__editorIntegrationRequest', async input => { requests.push(input); return raw(input.path + (input.query ? `?${new URLSearchParams(input.query)}` : ''), input); });
     await page.exposeFunction('__editorIntegrationDownload', async input => {
       const response = await fetch(runtime.baseUrl + input.path, { headers: { authorization: `Bearer ${token}` } });
       if (!response.ok) throw new Error(`Download ${response.status}`);
@@ -64,11 +64,11 @@ test('迁移编辑器与真实服务联调：报表维护和全量导出、看�
     const menu = await save('menu', 'menu', { enabled: true, permissions: [], parentId: directory.id, resourceId: report.id, resourceKind: 'report', order: 1 });
     await page.goto(`/?editor=${menu.id}#resource:${menu.id}`);
     await expect(page.getByRole('cell', { name: '9007199254740993', exact: true })).toBeVisible();
-    await expect(page.getByText('合计：27.50', { exact: true })).toBeVisible();
+    await expect(page.getByText('合计：22.00', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: '编辑', exact: true }).first().click();
     await page.getByRole('dialog').getByLabel('amount', { exact: true }).fill('5.20');
     await page.getByRole('dialog').getByRole('button', { name: '保存', exact: true }).click();
-    await expect(page.getByText('合计：31.60', { exact: true })).toBeVisible();
+    await expect(page.getByText('合计：26.10', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: '导出', exact: true }).click();
     await expect.poll(() => control.saves.length).toBe(1);
     expect(savedFiles).toHaveLength(1);
