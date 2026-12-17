@@ -117,21 +117,18 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
 
   const canWrite = hasPermission(permissions, 'data.write')
   const canSchema = hasPermission(permissions, 'schema.manage')
-  const canReadJobs = hasPermission(permissions, 'jobs.read')
-  const canCancelJobs = hasPermission(permissions, 'jobs.cancel')
   const reportJobError = useCallback((value: string) => { message.error(value) }, [message])
   const {
     job,
-    setJob,
+    acceptCancellation,
     references: jobReferences,
     activeReference,
     noticeRevision,
-    recover: refreshJob,
     rememberSubmitted,
     clearCurrent: clearJob,
   } = useRecoverableJob({
     api,
-    canReadJobs,
+    canReadJobs: canWrite,
     kind: 'import',
     taskScope,
     fallbackLabel: '导入任务',
@@ -294,13 +291,13 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
         kind: 'import',
         datasetId,
         state: created.state,
+        canWait: true,
         progress: { phase: created.state },
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         expiresAt: receipt.expiresAt,
       } satisfies DataJob
       rememberSubmitted(submitted, target)
-      if (canReadJobs) await refreshJob(created.jobId)
     } catch (error) {
       message.error(errorMessage(error))
     } finally {
@@ -312,7 +309,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     if (!job) return
     try {
       const canceled = await api.request<DataJob>(`/api/v1/jobs/${encodePath(job.id)}/cancel`, { method: 'POST' })
-      setJob(canceled)
+      acceptCancellation(canceled)
       message.success('已请求取消任务')
     } catch (error) {
       message.error(errorMessage(error))
@@ -414,13 +411,13 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     <main className="rd-import-stage">
       <div className="rd-import-stage-head">
         <span><b>{parsed ? `${parsed.sheetName} · 字段映射` : '字段映射'}</b>{parsed && <small>{selectedMappings.length}/{parsed.headers.length} 个字段参与导入</small>}</span>
-      {canReadJobs && <DataJobHistory
+      <DataJobHistory
         kind="import"
         api={api}
         datasets={datasets}
         taskScope={taskScope}
         references={jobReferences}
-      />}</div>
+      /></div>
 
 
 
@@ -436,7 +433,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
           <span>更新 <b>{formatCell(result.updatedRows ?? 0)}</b></span>
           <span>跳过 <b>{formatCell(result.skippedRows ?? 0)}</b></span>
         </div>}
-        {canCancelJobs && !terminalStates.has(job.state) && <Button danger size="small" onClick={() => void cancelJob()}>取消</Button>}
+        {!terminalStates.has(job.state) && <Button danger size="small" onClick={() => void cancelJob()}>取消</Button>}
       </div></JobNotice>}
 
       {!parsed ? <Empty className="rd-import-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description="选择文件后在此预览和映射字段" /> : <Spin spinning={parsing}>

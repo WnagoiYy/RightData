@@ -398,14 +398,84 @@ async fn collect(
         data["alias"] = source["alias"].clone();
         inputs.push(data);
     }
-    if sql.trim().is_empty() {
-        return merge_sources(inputs);
+    if !sql.trim().is_empty() {
+        let dir = components_dir(root);
+        components::ensure(&dir, sql.to_ascii_lowercase().contains("xlsx")).await?;
+        let mut request = json!({"sql":sql,"preview":preview});
+        request["sources"] = Value::Array(inputs);
+        inputs = vec![components::run(&dir, request).await?];
     }
-    let dir = components_dir(root);
-    components::ensure(&dir, sql.to_ascii_lowercase().contains("xlsx")).await?;
-    let mut request = json!({"sql":sql,"preview":preview});
-    request["sources"] = Value::Array(inputs);
-    components::run(&dir, request).await
+    if !preview
+        && inputs
+            .iter()
+            .any(|v| v["rows"].as_array().is_some_and(|r| !r.is_empty()))
+    {
+        let path = sources::table_path(job)?;
+        let schema =
+            collector::api_request_collector(state, "GET", format!("{path}/schema"), None, None)
+                .await?;
+        for data in &mut inputs {
+            align_columns(data, job, &schema)?;
+        }
+    }
+    merge_sources(inputs)
+}
+
+// Only the query metadata preserves SELECT order. JSON object keys may be sorted.
+fn align_columns(data: &mut Value, job: &Value, schema: &Value) -> Result<()> {
+    if data["rows"].as_array().is_some_and(Vec::is_empty) {
+        return Ok(());
+    }
+    let auto = job["mode"] == "partition" && job["addPeriod"] == true;
+    let fields = schema["fields"]
+        .as_array()
+        .ok_or_else(|| invalid("无法读取目标表字段"))?;
+    let targets: Vec<_> = fields
+        .iter()
+        .map(|f| string(f, "name"))
+        .filter(|name| !auto || *name != string(job, "periodField"))
+        .collect();
+    if auto && targets.len() + 1 != fields.len() {
+        return Err(invalid("目标表缺少指定的账期字段"));
+    }
+    let columns = data["columns"].take();
+    let names = columns
+        .as_array()
+        .ok_or_else(|| invalid("查询未返回字段顺序"))?;
+    if names.len() != targets.len() {
+        return Err(invalid(format!(
+            "{} 查询返回 {} 列，目标表「{}」需要 {} 列",
+            string(data, "alias"),
+            names.len(),
+            string(job, "table"),
+            targets.len()
+        )));
+    }
+    let keys = names
+        .iter()
+        .map(|v| v.as_str().ok_or_else(|| invalid("查询字段无效")))
+        .collect::<Result<Vec<_>>>()?;
+    if keys.iter().collect::<HashSet<_>>().len() != keys.len() {
+        return Err(invalid("查询返回重名字段"));
+    }
+    for row in data["rows"]
+        .as_array_mut()
+        .ok_or_else(|| invalid("无效记录"))?
+    {
+        let obj = row.as_object_mut().ok_or_else(|| invalid("无效记录"))?;
+        if obj.len() != keys.len() {
+            return Err(invalid("查询行与返回字段不一致"));
+        }
+        let mut old = std::mem::take(obj);
+        for (key, target) in keys.iter().zip(&targets) {
+            let value = old
+                .remove(*key)
+                .ok_or_else(|| invalid("查询行缺少返回字段"))?;
+            obj.insert((*target).to_owned(), value);
+        }
+    }
+    data["columns"] = json!(targets);
+    Ok(())
 }
 
 async fn counts(state: &AppState, job: &Value, days: &[time::Date]) -> Result<Value> {
@@ -416,32 +486,18 @@ async fn counts(state: &AppState, job: &Value, days: &[time::Date]) -> Result<Va
     let data=collector::api_request_collector(state,"POST","/api/v1/collections/dates".into(),Some(json!({"datasetId":job["datasetId"],"table":job["table"],"field":job["periodField"],"dates":dates})),None).await?;
     Ok(data["counts"].clone())
 }
-fn mapped(mut data: Value, job: &Value, date: time::Date) -> Result<Value> {
+fn period_rows(mut data: Value, job: &Value, date: time::Date) -> Result<Value> {
     let mut records = data["rows"].take();
     let rows = records
         .as_array_mut()
         .filter(|a| !a.is_empty())
         .ok_or_else(|| invalid("查询无数据，已保留目标表原有记录"))?;
-    for row in rows {
-        let obj = row.as_object_mut().ok_or_else(|| invalid("无效记录"))?;
-        if let Some(mapping) = job["mapping"].as_object() {
-            let old = std::mem::take(obj);
-            for (name, value) in old {
-                let target = mapping.get(&name).and_then(Value::as_str).unwrap_or(&name);
-                if target.is_empty() {
-                    continue;
-                }
-                if obj.insert(target.to_owned(), value).is_some() {
-                    return Err(invalid("映射后存在重名字段"));
-                }
-            }
-        }
-        if job["mode"] == "partition" && job["addPeriod"] == true {
-            let key = string(job, "periodField");
-            if key.is_empty() || obj.contains_key(key) {
-                return Err(invalid("自动账期字段为空或与源字段重复"));
-            }
-            obj.insert(key.into(), json!(day_str(date, job)));
+    if job["mode"] == "partition" && job["addPeriod"] == true {
+        let key = string(job, "periodField");
+        let period = day_str(date, job);
+        for row in rows {
+            let obj = row.as_object_mut().ok_or_else(|| invalid("无效记录"))?;
+            obj.insert(key.into(), json!(period));
         }
     }
     Ok(records)
@@ -459,7 +515,7 @@ async fn run_day(
         // A valid empty batch must never reach replace/delete operations.
         return Ok(json!({"rowCount":0}));
     }
-    let rows = mapped(data, job, date)?;
+    let rows = period_rows(data, job, date)?;
     if manager.scope(state).await? != root {
         return Err(invalid("登录用户已变更"));
     }

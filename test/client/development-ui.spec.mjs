@@ -177,6 +177,10 @@ test('账期从目标表选列，日期自动匹配，整数可以选月', async
   await page.getByRole('button', { name: '测试查询', exact: true }).click();
   await expect(page.getByText('字段数量与目标表不一致')).toBeVisible();
   await expect(page.getByText('测试结果 1 列，预计写入 2 列，目标表「orders」3 列。')).toBeVisible();
+  const mapped = page.locator('.dev-grid label').filter({hasText:'订单号'}).locator('input');
+  await expect(mapped).toHaveValue('stat_date');
+  await expect(mapped).not.toBeEditable();
+  await expect(page.getByRole('switch', { name: '手动映射' })).toHaveCount(0);
   await page.getByLabel('任务名称', { exact: true }).fill('订单月报');
   await page.getByRole('button', { name: /保\s*存/ }).click();
   await expect

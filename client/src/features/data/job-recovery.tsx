@@ -139,7 +139,7 @@ export function useRecoverableJob({
     replaceReferences(referencesRef.current.filter((item) => item.jobId !== jobId))
   }, [replaceReferences])
 
-  const requestJob = useCallback(async (jobId: string, label: string | undefined, mode: 'select' | 'restore' | 'poll', waitMs = 0) => {
+  const requestJob = useCallback(async (jobId: string, label: string | undefined, mode: 'select' | 'restore' | 'poll', waitMs = 0, retry = false) => {
     const id = jobId.trim()
     if (!id || !canReadJobs) return
     if (id.length > 128) {
@@ -198,7 +198,8 @@ export function useRecoverableJob({
           activeIdRef.current = ''
           setActiveId('')
         }
-        onError(errorMessage(error))
+        if (!retry) onError(errorMessage(error))
+        if (mode === 'poll') return 'retry'
       }
     } finally {
       if (scopeRef.current === requestScope && requestSequenceRef.current === requestSequence) setRecovering(false)
@@ -228,10 +229,18 @@ export function useRecoverableJob({
     if (!job || ['succeeded', 'failed', 'canceled', 'expired'].includes(job.state) || !canReadJobs) return
     const interval = document.hidden ? 5000 : 1400
     const waitMs = job.canWait && !document.hidden ? interval : 0
-    const timer = window.setTimeout(() => {
-      if (activeIdRef.current === job.id) void requestJob(job.id, undefined, 'poll', waitMs)
-    }, waitMs ? 0 : interval)
-    return () => window.clearTimeout(timer)
+    let disposed = false
+    let failures = 0
+    const poll = async () => {
+      if (disposed || activeIdRef.current !== job.id) return
+      const result = await requestJob(job.id, undefined, 'poll', failures ? 0 : waitMs, failures > 0)
+      // A failed read leaves job unchanged, so React won't schedule the next check.
+      if (!disposed && result === 'retry') {
+        timer = window.setTimeout(poll, Math.min(15000, interval * 2 ** failures++))
+      }
+    }
+    let timer = window.setTimeout(poll, waitMs ? 0 : interval)
+    return () => { disposed = true; window.clearTimeout(timer) }
   }, [canReadJobs, job, requestJob])
 
   const rememberSubmitted = useCallback((submitted: DataJob, label: string) => {
@@ -258,9 +267,16 @@ export function useRecoverableJob({
     setRecovering(false)
   }, [setJob])
 
+  const acceptCancellation = useCallback((current: DataJob) => {
+    if (activeIdRef.current !== current.id) return
+    requestSequenceRef.current += 1
+    setRecovering(false)
+    setJob(current)
+  }, [setJob])
+
   return {
     job,
-    setJob,
+    acceptCancellation,
     references,
     activeId,
     activeReference: references.find((item) => item.jobId === activeId),

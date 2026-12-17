@@ -84,7 +84,6 @@ type Job = {
   refreshDays: number;
   addPeriod: boolean;
   schedule: Schedule;
-  mapping: Record<string, string>;
 };
 type Log = {
   id: string;
@@ -160,7 +159,6 @@ const fresh = (): Job => ({
   days: 10,
   refreshDays: 0,
   addPeriod: false,
-  mapping: {},
   schedule: {
     enabled: true,
     mode: 'daily-until-success',
@@ -170,6 +168,10 @@ const fresh = (): Job => ({
     dateOffsetDays: -1,
   },
 });
+const jobFields = new Set(Object.keys(fresh()));
+function jobDefinition(job: Job): Job {
+  return Object.fromEntries(Object.entries(job).filter(([key]) => jobFields.has(key))) as Job;
+}
 const periodFormats = [
   { value: 'compact', label: 'YYYYMMDD', variable: '${taskid}' },
   { value: 'iso', label: 'YYYY-MM-DD', variable: '${taskdate}' },
@@ -254,7 +256,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
     try {
       if (cloud) {
         const result = await api.request<{ items: Job[] }>('/api/v1/development/jobs');
-        if (ticket === generation.current) setJobs(result.items);
+        if (ticket === generation.current) setJobs(result.items.map(jobDefinition));
         return;
       }
       const history = await call<Log[]>('logs');
@@ -263,7 +265,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       if (logsOnly) return;
       const items = await call<Job[]>('list');
       if (ticket !== generation.current) return;
-      setJobs(items);
+      setJobs(items.map(jobDefinition));
       setFetching(false);
       for (const item of items.filter((j) => j.mode === 'partition')) {
         if (ticket !== generation.current) return;
@@ -464,7 +466,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
     const defaults = fresh();
     edit({
       ...defaults,
-      ...definition,
+      ...jobDefinition(definition),
       id: '',
       datasetId: '',
       schedule: { ...defaults.schedule, ...definition.schedule, enabled: false },
@@ -885,6 +887,8 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
   const j = draft,
     s = j.sources[active],
     sch = j.schedule;
+  const autoPeriod = j.mode === 'partition' && j.addPeriod;
+  const orderedTargets = targetFields.filter((field) => !autoPeriod || field.name !== j.periodField);
   const formats = formatsFor(targetFields.find((f) => f.name === j.periodField));
   const format = formats.find((f) => f.value === j.periodFormat) ?? formats[0];
   const patch = (p: Partial<Job>) => {
@@ -893,7 +897,6 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
     else if (
       p.table !== undefined ||
       p.datasetId !== undefined ||
-      p.mapping ||
       p.addPeriod !== undefined ||
       p.mode
     )
@@ -960,9 +963,10 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         }
       }
       if (ticket !== previewTicket.current) return;
-      const written = output.columns.map((k) => j.mapping[k] ?? k).filter(Boolean);
+      if (j.sql && !legacy) return;
+      const written = [...output.columns];
       if (j.mode === 'partition' && j.addPeriod && j.periodField) written.push(j.periodField);
-      if (output.columns.length !== fields.length || written.length !== fields.length) {
+      if (written.length !== fields.length) {
         notification.warning({
           title: '字段数量与目标表不一致',
           description:
@@ -1044,7 +1048,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         action: 'create_table',
         table: j.table,
         fields: [
-          ...preview.columns.map((k) => j.mapping[k] ?? k).filter(Boolean),
+          ...preview.columns,
           ...(j.mode === 'partition' && j.addPeriod ? [j.periodField] : []),
         ].map((name) => ({ name, dataType: 'VARCHAR', nullable: true })),
       },
@@ -1422,9 +1426,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                         aria-label="账期字段"
                         disabled={!j.table}
                         placeholder={j.table ? '选择或输入新字段' : '请先选择目标表'}
-                        options={options(
-                          (preview?.columns ?? []).map((k) => j.mapping[k] ?? k).filter(Boolean),
-                        )}
+                        options={options(preview?.columns ?? [])}
                         value={j.table ? j.periodField : undefined}
                         onChange={(periodField) => patch({ periodField })}
                       />
@@ -1553,21 +1555,21 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
             {preview && (!j.sql || legacy) && (
               <>
                 <Space>
-                  <strong>字段映射</strong>
-                  <Popconfirm title="按当前映射创建文本字段表？" onConfirm={() => perform('create', create)}>
+                  <strong>按顺序写入</strong>
+                  <Popconfirm title="按预览顺序创建文本字段表？" onConfirm={() => perform('create', create)}>
                     <Button disabled={!j.table || !j.datasetId || tables.includes(j.table)}>
                       按预览建表
                     </Button>
                   </Popconfirm>
                 </Space>
                 <div className="dev-grid">
-                  {preview.columns.map((k) => (
+                  {preview.columns.map((k, index) => (
                     <label key={k}>
                       {k}
                       <Input
-                        value={j.mapping[k] ?? k}
-                        placeholder="留空忽略"
-                        onChange={(e) => patch({ mapping: { ...j.mapping, [k]: e.target.value } })}
+                        readOnly
+                        value={schemaPath ? orderedTargets[index]?.name ?? '' : k}
+                        placeholder="无对应列"
                       />
                     </label>
                   ))}

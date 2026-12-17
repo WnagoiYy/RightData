@@ -6,6 +6,60 @@ async function upload(page, text, name = 'mapping.csv') {
   await page.locator('input[type="file"]').setInputFiles({ name, mimeType: 'text/csv', buffer: Buffer.from('\ufeff' + text) });
 }
 
+test('仅有导入菜单的用户新建表导入 1999 行后自动显示结果，查询中断不会重复提交', async ({ page }) => {
+  const control = await installNativeMock(page, { menuIds: ['page:import'], permissions: ['data.read', 'data.write', 'schema.manage'] });
+  const path = '/api/v1/jobs/import-test';
+  const job = { id: 'import-test', kind: 'import', datasetId: 'rights-db', state: 'succeeded', progress: { percent: 100 }, result: { insertedRows: 1999 } };
+  let reads = 0;
+  control.requestHandlers = new Map([[path, () => {
+    reads++;
+    if (reads === 1) throw { status: 503, message: '暂时无法读取任务' };
+    return job;
+  }]]);
+  await page.goto('/#import');
+  await page.getByText('新建表导入', { exact: true }).click();
+  const book = XLSX.utils.book_new();
+  const rows = Array.from({ length: 1999 }, (_, i) => Array.from({ length: 11 }, (_, j) => i * 11 + j));
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([rows[0].map((_, i) => '字段' + i), ...rows]), '历史办理清单');
+  await page.locator('input[type="file"]').setInputFiles({ name: 'import.xlsx', mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', buffer: Buffer.from(XLSX.write(book, { type: 'array', bookType: 'xlsx', compression: true })) });
+  await expect(page.getByText('11/11 个字段参与导入')).toBeVisible();
+  await page.getByPlaceholder('例如 monthly_sales').fill('办理清单');
+  const submit = page.getByRole('button', { name: '提交导入任务' });
+  await submit.click();
+  const status = page.getByTestId('import-job-status');
+  await expect(status).toHaveAttribute('data-state', 'succeeded', { timeout: 7000 });
+  await expect(status).toContainText(/1,?999/);
+  await expect(submit).toBeEnabled();
+  await expect(page.getByTestId('import-job-history')).toBeVisible();
+  expect(control.requests.filter(r => r.path === '/api/v1/import-jobs')).toHaveLength(1);
+  expect(control.requests.filter(r => r.path === path).map(r => r.query?.waitMs)).toEqual(['1400', undefined]);
+});
+
+test('导入菜单可取消自己的任务，迟到的进度不能覆盖取消结果', async ({ page }) => {
+  const control = await installNativeMock(page, { menuIds: ['page:import'], permissions: ['data.read', 'data.write', 'schema.manage'] });
+  const path = '/api/v1/jobs/import-test';
+  const job = { id: 'import-test', kind: 'import', datasetId: 'rights-db', progress: { percent: 20 } };
+  let release;
+  const pending = new Promise(resolve => { release = resolve; });
+  control.requestHandlers = new Map([
+    [path, () => pending],
+    [path + '/cancel', () => ({ ...job, state: 'canceled' })],
+  ]);
+  await page.goto('/#import');
+  await page.getByText('新建表导入', { exact: true }).click();
+  await upload(page, '编号,地市\n1,贵阳');
+  await expect(page.getByText('2/2 个字段参与导入')).toBeVisible();
+  await page.getByPlaceholder('例如 monthly_sales').fill('cancel_test');
+  await page.getByRole('button', { name: '提交导入任务' }).click();
+  await expect.poll(() => control.requests.some(r => r.path === path)).toBe(true);
+  const status = page.getByTestId('import-job-status');
+  await status.getByRole('button', { name: /取\s*消/ }).click();
+  await expect(status).toHaveAttribute('data-state', 'canceled');
+  release({ ...job, state: 'running' });
+  await page.waitForFunction(() => window.__rightdataTestResponses.filter(id => id === 'import-test').length >= 2);
+  await expect(status).toHaveAttribute('data-state', 'canceled');
+});
+
 test('多工作表可跳过空封面，切换后只显示当前映射和预览', async ({ page }) => {
   await installNativeMock(page);
   await page.goto('/#import');

@@ -1,8 +1,7 @@
 use super::*;
 #[test]
-fn calendar_and_mapping() {
-    let job =
-        json!({"mode":"partition","periodField":"day","addPeriod":true,"mapping":{"id":"编号"}});
+fn calendar_and_period() {
+    let job = json!({"mode":"partition","periodField":"day","addPeriod":true});
     let days = date_window(
         &job,
         &json!({}),
@@ -16,8 +15,8 @@ fn calendar_and_mapping() {
         "select '20260228'"
     );
     assert_eq!(
-        mapped(json!({"rows":[{"id":"001"}]}), &job, d).unwrap(),
-        json!([{"编号":"001","day":"20260228"}])
+        period_rows(json!({"rows":[{"id":"001"}]}), &job, d).unwrap(),
+        json!([{"id":"001","day":"20260228"}])
     );
 }
 #[test]
@@ -168,4 +167,26 @@ fn readiness_checks() {
     assert!(check_value(&json!({"rows":[{"a":1},{"a":1}]})).is_err());
     assert!(check_value(&json!({"rows":[{"a":1,"b":2}]})).is_err());
     assert!(check_value(&json!({"rows":[{"a":"ok"}]})).is_err());
+}
+#[test]
+fn collection_uses_query_order_and_reserves_period() {
+    let job = json!({"mode":"partition","addPeriod":true,"periodField":"日期","mapping":{"offer_id":"错误列","a":""}});
+    let schema = json!({"fields":[{"name":"业务ID"},{"name":"日期"},{"name":"名称"}]});
+    let mut first = json!({"columns":["offer_id","a"],"rows":[{"a":"名称甲","offer_id":"001"}]});
+    let mut second = json!({"columns":["名称","业务ID"],"rows":[{"业务ID":null,"名称":"002"}]});
+    align_columns(&mut first, &job, &schema).unwrap();
+    align_columns(&mut second, &job, &schema).unwrap();
+    let day = super::super::parse_date("20261216").unwrap();
+    let result = period_rows(merge_sources(vec![first, second]).unwrap(), &job, day).unwrap();
+    assert_eq!(
+        result,
+        json!([{"业务ID":"001","名称":"名称甲","日期":"20261216"},{"业务ID":"002","名称":null,"日期":"20261216"}])
+    );
+    for mut bad in [
+        json!({"rows":[{"a":1}]}),
+        json!({"columns":["a"],"rows":[{"a":1}]}),
+        json!({"columns":["a","b"],"rows":[{"a":1,"c":2}]}),
+    ] {
+        assert!(align_columns(&mut bad, &job, &schema).is_err());
+    }
 }

@@ -448,6 +448,9 @@ func (a *App) initializeSchema(ctx context.Context, firstStartup bool) error {
 	if err = initializeSystemMenus(ctx, tx, menuOwner); err != nil {
 		return err
 	}
+	if err = syncBoundMenuNames(ctx, tx, ""); err != nil {
+		return err
+	}
 	_, err = tx.ExecContext(ctx, `INSERT INTO data_files(id,name,kind,source_id,path,password,owner_id,created_at) VALUES ('system','system.duckdb','system','',?,?, 'system',?) ON CONFLICT(id) DO NOTHING`, filepath.Join(a.Config.DataDir, "system.duckdb"), a.systemPassword, time.Now().UTC())
 	if err != nil {
 		return err

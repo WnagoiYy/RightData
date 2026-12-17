@@ -7,7 +7,19 @@ import (
 	"errors"
 )
 
-func validateMenuMutation(ctx context.Context, tx *sql.Tx, id, kind, previousKind string, body json.RawMessage) error {
+const boundResourceSQL = `SELECT c.id,c.kind,COALESCE('[' || NULLIF(n.code,'') || ']','') || c.name AS label
+FROM configs c LEFT JOIN resource_numbers n ON n.resource_id=c.id
+WHERE c.kind IN ('report','dashboard','h5','screen')`
+
+// Keep existing bindings in sync without changing their hierarchy, grants or creator.
+func syncBoundMenuNames(ctx context.Context, tx *sql.Tx, resourceID string) error {
+	_, err := tx.ExecContext(ctx, `UPDATE configs AS m SET name=r.label FROM (`+boundResourceSQL+`) AS r
+ WHERE m.kind='menu' AND (?='' OR r.id=?) AND m.name<>r.label
+ AND json_extract_string(TRY_CAST(m.body AS JSON),'$.resourceId')=r.id`, resourceID, resourceID)
+	return err
+}
+
+func validateMenuMutation(ctx context.Context, tx *sql.Tx, id, kind, previousKind string, body json.RawMessage, name *string) error {
 	if kind != "menu" && previousKind != "menu" {
 		return nil
 	}
@@ -44,7 +56,7 @@ func validateMenuMutation(ctx context.Context, tx *sql.Tx, id, kind, previousKin
 	}
 	if menu.ResourceID != "" {
 		var resourceKind string
-		if err = tx.QueryRowContext(ctx, "SELECT kind FROM configs WHERE id=?", menu.ResourceID).Scan(&resourceKind); errors.Is(err, sql.ErrNoRows) {
+		if err = tx.QueryRowContext(ctx, "SELECT kind,label FROM ("+boundResourceSQL+") WHERE id=?", menu.ResourceID).Scan(&resourceKind, name); errors.Is(err, sql.ErrNoRows) {
 			return Error(400, "invalid_menu_resource", "绑定资源不存在")
 		} else if err != nil {
 			return err

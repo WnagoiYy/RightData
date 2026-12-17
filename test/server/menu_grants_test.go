@@ -40,9 +40,18 @@ func TestMenuAloneAuthorizesSharedDataAndBoundResources(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireJobSucceeded(t, createImportAndWait(t, a, importer, "menu-import-job", app.ImportJobSpec{
+	imported := createImportAndWait(t, a, importer, "menu-import-job", app.ImportJobSpec{
 		DatasetID: "shared-sales", Table: "new_rows", Mode: "replace_all", UploadID: storeImportCSV(t, a, importer.ID, "id\n1\n2\n"),
-	}))
+	})
+	requireJobSucceeded(t, imported)
+	auditUser := roleUser("menu-import-log", "page:import-log")
+	if _, err = a.DB.ExecContext(ctx, `INSERT INTO rdlog.main.audit(id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id) VALUES('test-log',current_timestamp,?,'job','submit_import',?,'success',0,'test-request')`, importer.ID, imported.ID); err != nil {
+		t.Fatal(err)
+	}
+	logs, err := (&app.ConfigController{App: a}).Logs(userContext(t, auditUser), &app.AuditReq{Category: "job", JobKind: "import"})
+	if err != nil || len(logs.Items) == 0 || logs.Items[0].JobState != "succeeded" {
+		t.Fatalf("import audit status: %v %v", logs, err)
+	}
 	reader := roleUser("menu-query", "page:data")
 	if !app.HasPermission(reader, "data.export") || app.HasPermission(reader, "schema.manage") || app.HasPermission(reader, "data.write") {
 		t.Fatal(reader.Permissions)
@@ -51,6 +60,32 @@ func TestMenuAloneAuthorizesSharedDataAndBoundResources(t *testing.T) {
 	if err != nil || len(result.Rows) != 2 {
 		t.Fatalf("imported rows: %v %v", result, err)
 	}
+	collector := &app.CollectorController{App: a}
+	flow := userContext(t, roleUser("menu-flow", "page:collector"))
+	dev := userContext(t, roleUser("menu-dev", "page:development"))
+	if _, err := collector.ListJobs(flow, &app.CollectorJobListReq{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, actor := range []*app.User{importer, reader} {
+		_, err := collector.ListJobs(userContext(t, actor), &app.CollectorJobListReq{})
+		requireAPIError(t, err, 403, "forbidden")
+	}
+	start := &app.CollectorStartReq{DatasetID: "shared-sales", Table: "new_rows", Mode: "append", IdempotencyKey: "dev-append"}
+	_, err = collector.Start(ic, start)
+	requireAPIError(t, err, 403, "forbidden")
+	if _, err = collector.Start(dev, start); err != nil {
+		t.Fatal(err)
+	}
+	change := &app.MutateAPIRequest{DatasetID: "shared-sales", Table: "new_rows", IdempotencyKey: "flow-period", Operations: []app.RecordMutation{
+		{Action: "delete", Filter: &app.Filter{Field: "id", Op: "eq", Value: "1"}},
+		{Action: "insert", Values: map[string]any{"id": "1"}},
+	}}
+	data := &app.DataController{App: a}
+	if _, err = data.Mutate(flow, change); err != nil {
+		t.Fatal(err)
+	}
+	_, err = data.Mutate(userContext(t, reader), change)
+	requireAPIError(t, err, 403, "forbidden")
 	files := &app.FilesController{App: a}
 	manager := roleUser("menu-ops", "page:databases")
 	mc := userContext(t, manager)

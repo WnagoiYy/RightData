@@ -193,7 +193,11 @@ function ParameterEditor({ value, onChange }: { value: ResourceParameter[]; onCh
   </div>
 }
 
-function MenuEditor({ id, value, menus, resources, onChange }: { id: string; value: MenuBody; menus: SharedConfig[]; resources: SharedConfig[]; onChange: (value: MenuBody) => void }) {
+function boundMenuName(resource: SharedConfig) {
+  return resource.resourceCode ? '[' + resource.resourceCode + ']' + resource.name : resource.name
+}
+
+function MenuEditor({ id, value, menus, resources, refreshResources, onChange }: { refreshResources: () => void; id: string; value: MenuBody; menus: SharedConfig[]; resources: SharedConfig[]; onChange: (value: MenuBody) => void }) {
   const resource = resources.find((item) => item.id === value.resourceId)
   const children = groupByParent(menus, menu => String(menu.body.parentId || ''))
   const descendants = new Set([id])
@@ -207,12 +211,12 @@ function MenuEditor({ id, value, menus, resources, onChange }: { id: string; val
     <Field label="上级菜单"><Select disabled={value.system && (!value.page || fixedRoot)} allowClear={!value.system} showSearch optionFilterProp="label" placeholder={fixedRoot ? '一级菜单' : undefined} value={fixedRoot ? undefined : value.parentId || undefined} options={parents.map((item) => ({ value: item.id, label: item.name }))} onChange={(parentId) => onChange({ ...value, parentId: parentId ?? '' })} /></Field>
     <Field label="排序"><InputNumber min={-9999} max={9999} value={value.order} onChange={(order) => onChange({ ...value, order: order ?? 0 })} /></Field>
     {!value.system && <Field label="绑定资源" wide><Cascader
-      aria-label="绑定资源" disabled={hasChildren} placeholder="不绑定资源时作为目录" allowClear
+      aria-label="绑定资源" onOpenChange={open => { if (open) refreshResources() }} disabled={hasChildren} placeholder="不绑定资源时作为目录" allowClear
       showSearch={{filter:(input,path)=>path.some(option=>String(option.label).toLowerCase().includes(input.toLowerCase()))}}
       value={resource ? [resource.kind,resource.id] : undefined}
       options={[...new Set(resources.map(item=>item.kind))].map(kind=>({
         value:String(kind),label:KIND_LABELS[toWorkspaceKind(kind)],
-        children:resources.filter(item=>item.kind===kind).map(item=>({value:item.id,label:item.name+(item.body.enabled===true?'':'（已停用）')}))
+        children:resources.filter(item=>item.kind===kind).map(item=>({value:item.id,label:boundMenuName(item)+(item.body.enabled===true?'':'（已停用）')}))
       }))}
       onChange={(path) => {
       const resourceId = path?.[1]
@@ -243,8 +247,9 @@ function RoleEditor({ value, onChange, builtin }: { builtin: boolean; value: Rol
   return <div className="rd-config-form-grid"><Field label="说明" wide><Input.TextArea rows={3} value={value.description} onChange={(event) => onChange({ ...value, description: event.target.value })} /></Field><Field label="启用"><Switch disabled={builtin} checked={value.enabled !== false} onChange={enabled => onChange({ ...value, enabled })} /></Field></div>
 }
 
-function EditorBody({ api, draft, items, definitions, previewParams, executePreview, onChange, onSave, bulletinPanel, onBulletinPanelChange }: {
+function EditorBody({ api, refreshResources, draft, items, definitions, previewParams, executePreview, onChange, onSave, bulletinPanel, onBulletinPanelChange }: {
   api: ConfigApi
+  refreshResources: () => void
   draft: Draft
   items: SharedConfig[]
   definitions: SharedConfig[]
@@ -261,7 +266,7 @@ function EditorBody({ api, draft, items, definitions, previewParams, executePrev
   if (workspaceKind === 'dashboard') return <DashboardStudio api={api} value={body} execute={executePreview} onChange={onChange} />
   if (workspaceKind === 'screen') return <ParameterEditor value={(body as ScreenBody).parameters ?? []} onChange={(parameters) => onChange({ ...body, parameters })} />
   if (workspaceKind === 'bulletin') return <BulletinEditor panel={bulletinPanel} onPanelChange={onBulletinPanelChange} api={api} value={body as BulletinBody} definitions={definitions} params={previewParams} execute={executePreview} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} onSave={onSave} />
-  if (workspaceKind === 'menu') return <MenuEditor id={draft.id} value={body as MenuBody} menus={items.filter((item) => item.kind === 'menu')} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
+  if (workspaceKind === 'menu') return <MenuEditor refreshResources={refreshResources} id={draft.id} value={body as MenuBody} menus={items.filter((item) => item.kind === 'menu')} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   if (workspaceKind === 'query') return <QueryEditor value={body as QueryDefinitionBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   return <RoleEditor builtin={draft.id === 'role:administrator'} value={body as RoleBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
 }
@@ -314,11 +319,13 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
       if (!request.signal.aborted) setLoading(false)
     }
   }, [api, listPath])
+  const loadWhenVisible = kind !== 'menu' || active
   useEffect(() => {
+    if (!loadWhenVisible) return
     let active = true
     queueMicrotask(() => { if (active) void load() })
     return () => { active = false; listRequest.current?.abort() }
-  }, [load])
+  }, [load, loadWhenVisible])
   // A list requested before a write may still contain the previous version.
   const finishWrite = () => {
     listRequest.current?.abort()
@@ -392,9 +399,13 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
   const changeBody = (body: Record<string, unknown>) => { setDraft((current) => current ? { ...current, body: protectedBody(current, body) } : current); setDirty(true); setConflict(false) }
   const changeName = (name: string) => { setDraft((current) => current ? { ...current, name } : current); setDirty(true); setConflict(false) }
 
+  const boundId = draft?.kind === 'menu' ? draft.body.resourceId : undefined
+  const boundResource = boundId ? items.find(item => item.id === boundId) : undefined
+  const draftName = boundResource ? boundMenuName(boundResource) : draft?.name ?? ''
+
   const persist = async (version: number) => {
     if (!draft) return
-    if (!draft.name.trim()) { message.warning('请输入配置名称'); return }
+    if (!draftName.trim()) { message.warning('请输入配置名称'); return }
     if (draft.kind === 'h5') {
       const body = draft.body as BulletinBody
       const sources = body.dataSources ?? []; const parameters = body.parameters ?? []
@@ -411,7 +422,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
       const saved = await api.request<SharedConfig>(configPath(draft.id), {
         method: 'PUT',
         idempotencyKey: idempotencyKey('save', draft.id),
-        body: { kind: draft.kind, name: draft.name.trim(), body: cleanConfig(draft).body, version,
+        body: { kind: draft.kind, name: boundId ? draftName.trim().slice(0, 200) : draftName.trim(), body: cleanConfig(draft).body, version,
           seriesPrefix: draft.kind === 'report' && version === 0 ? draft.seriesPrefix || 'R' : undefined },
       })
       finishWrite()
@@ -503,9 +514,9 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     return () => notification.destroy(key)
   }, [conflict, draft?.id, notification])
   const editorBody = draft ? <>
-    {!isResource && <div className="rd-config-identity"><Field label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} wide><Input aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} value={draft.name} maxLength={200} onChange={(event) => changeName(event.target.value)} /></Field></div>}
+    {!isResource && <div className="rd-config-identity"><Field label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} wide><Input aria-label={`${KIND_LABELS[toWorkspaceKind(draft.kind)]}名称`} value={draftName} readOnly={!!boundId} maxLength={200} onChange={(event) => changeName(event.target.value)} /></Field></div>}
     {draft.kind === 'menu' && <Field label="启用"><Switch checked={draft.body.enabled === true} onChange={enabled => changeBody({ ...draft.body, enabled })} /></Field>}
-    <EditorBody bulletinPanel={bulletinPanel} onBulletinPanelChange={setBulletinPanel} api={api} draft={draft} items={items} definitions={definitions} previewParams={previewParams} executePreview={executePreview} onChange={changeBody} onSave={() => { if (!saving) void persist(draft.version) }} />
+    <EditorBody refreshResources={load} bulletinPanel={bulletinPanel} onBulletinPanelChange={setBulletinPanel} api={api} draft={draft} items={items} definitions={definitions} previewParams={previewParams} executePreview={executePreview} onChange={changeBody} onSave={() => { if (!saving) void persist(draft.version) }} />
     {draft.kind === 'screen' ? <ScreenPackageEditor api={api} resource={draft} configDirty={dirty} selectedVersion={screenVersion} onSelect={setScreenVersion} onPreview={version => { setScreenVersion(version); setPreviewOpen(true) }} /> : null}
   </> : null
 

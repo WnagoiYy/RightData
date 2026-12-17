@@ -9,7 +9,7 @@ import { dateTime, Failure, ListLoadFailure, Notice } from '../../components/Fee
 import type { DataJob } from '../data/types';
 
 type LogNames = { actorName?: string; targetName?: string; datasetName?: string; table?: string };
-type Log = LogNames & { id: string; createdAt: string; actorId: string; category?: string; action?: string; target?: string; outcome: string; durationMs?: number; requestId?: string; datasetId?: string; source?: string; kind?: string; sqlTemplate?: string; receivedAt?: string; applied?: boolean };
+type Log = LogNames & { jobState?: string; id: string; createdAt: string; actorId: string; category?: string; action?: string; target?: string; outcome: string; durationMs?: number; requestId?: string; datasetId?: string; source?: string; kind?: string; sqlTemplate?: string; receivedAt?: string; applied?: boolean };
 type ClientEvent = LogNames & { eventId: string; occurredAt: string; actorId: string; action: string; targetId: string; outcome: string; receivedAt: string; applied: boolean };
 type QueueStatus = { pending: number; rejected: number; lastError?: string };
 const taskStates: Record<string, string> = { queued: '排队中', running: '处理中', succeeded: '已完成', failed: '失败', canceled: '已取消', expired: '已过期' };
@@ -74,7 +74,9 @@ export function LogsWorkspace({ api, category, permissions = [] }: { api: Api; c
       ...(category === 'query' ? [{ title: '来源', dataIndex: 'source', width: 100 }, { title: '目标', dataIndex: 'targetName', width: 240, ellipsis: true, render: (value: string) => value || '—' }, { title: '查询', dataIndex: 'sqlTemplate', ellipsis: true }] : [{ title: category === 'collector' ? '流程动作' : '操作', dataIndex: 'action', width: 140, render: (value: string) => ({ submit_import: '提交导入', submit_export: '提交导出', download: '下载结果', file_generation: '生成文件', run_succeeded: '流程运行成功', run_failed: '流程运行失败' } as Record<string, string>)[value] || value }, { title: category === 'collector' ? '流程' : '目标', dataIndex: 'targetName', ellipsis: true, render: (value: string, item: Log) => value || (category === 'import' || category === 'export' ? '任务详情不可用' : item.target || '—') }]),
       { title: '结果', dataIndex: 'outcome', width: 100, render: (value: string, item: Log) => <Tag color={['ok', 'success'].includes(value) ? 'green' : value === 'canceled' ? 'default' : 'red'}>{category === 'collector' ? ({ ok: '运行成功', success: '运行成功', failed: '运行失败' } as Record<string, string>)[value] || value : (['ok', 'success'].includes(value) && item.action?.startsWith('submit_') ? '提交成功' : ({ ok: '成功', success: '成功', failed: '失败', canceled: '已取消' } as Record<string, string>)[value] || value)}</Tag> },
       ...(category === 'export' && exportStage === 'client' ? [{ title: '收到时间', dataIndex: 'receivedAt', render: dateTime, width: 180 }, { title: '最终结果', dataIndex: 'applied', width: 100, render: (value: boolean) => value ? '已采纳' : '较早事件' }] : [{ title: '耗时', dataIndex: 'durationMs', width: 90, render: (value?: number) => value === undefined ? '—' : `${value} ms` }]),
-    ]} expandable={{ expandedRowRender: item => item.category === 'job' && item.target && (permissions.includes('*') || permissions.includes('jobs.read')) ? <JobLogDetails api={api} item={item} /> : <pre className="log-details">{JSON.stringify(item, null, 2)}</pre> }} />
+    ]} expandable={{ expandedRowRender: item => item.category === 'job' && item.target && permissions.includes('*') ? <JobLogDetails api={api} item={item} /> : <>
+      {item.jobState && <Descriptions size="small" items={[{ key: 'state', label: '任务状态', children: taskStates[item.jobState] || item.jobState }]} />}
+      <pre className="log-details">{JSON.stringify(item, null, 2)}</pre></> }} />
     <div className="page-controls"><Space><Button disabled={page === 0 || busy} onClick={() => setPage(value => value - 1)}>上一页</Button><span>第 {page + 1} 页</span><Button disabled={!hasNext || busy} onClick={() => setPage(value => value + 1)}>下一页</Button></Space></div>
   </div>;
 }

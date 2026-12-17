@@ -33,11 +33,15 @@ test('新增一级目录和二级资源菜单，表单保持同行并阻止循�
   await parent.locator('.ant-select').click();
   await expect(page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)')).not.toContainText('权益日常明细');
   await modal.getByLabel('菜单名称', { exact: true }).click();
+  control.configs.set('new-report', { ...control.configs.get('daily-report'), id: 'new-report', name: '新增明细', resourceCode: 'O01' });
   await modal.locator('.rd-config-field').filter({ hasText: '绑定资源' }).locator('.ant-select').click();
   await page.locator('.ant-cascader-menu-item-content').filter({hasText:/^报表$/}).click();
-  await page.locator('.ant-cascader-menu-item-content').filter({hasText:'权益日常明细'}).click();
+  await page.locator('.ant-cascader-menu-item-content').filter({hasText:'[O01]新增明细'}).click();
+  const name = modal.getByLabel('菜单名称', { exact: true });
+  await expect(name).toHaveValue('[O01]新增明细');
+  await expect(name).not.toBeEditable();
   await modal.getByRole('button', { name: '保存', exact: true }).click();
-  await expect.poll(() => [...control.configs.values()].find(item => item.name === '销售明细')?.body.parentId).toBe(directory.id);
+  await expect.poll(() => [...control.configs.values()].find(item => item.name === '[O01]新增明细')?.body.parentId).toBe(directory.id);
   await modal.getByRole('button', { name: '取消', exact: true }).click();
   await row.getByRole('button', { name: '编辑', exact: true }).click();
   const editing = page.getByRole('dialog', { name: '编辑菜单', exact: true });
@@ -45,7 +49,7 @@ test('新增一级目录和二级资源菜单，表单保持同行并阻止循�
   await editing.locator('.rd-config-field').filter({ hasText: '上级菜单' }).locator('.ant-select').click();
   const options = page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden)');
   await expect(options).not.toContainText('经营分析');
-  await expect(options).not.toContainText('销售明细');
+  await expect(options).not.toContainText('[O01]新增明细');
 });
 
 test('切换页面时隐藏菜单编辑框，返回后保留未保存的草稿', async ({ page }) => {
@@ -118,9 +122,11 @@ test('所有资源和查询表单移除访问权限输入，保存清理旧权�
   await page.goto('/#menus');
   await page.locator('.rd-config-name-button').filter({ hasText: '权益日常明细' }).click();
   const editor = page.getByRole('dialog');
-  await editor.getByLabel('菜单名称', { exact: true }).fill('更名后的明细');
+  await expect(editor.getByLabel('菜单名称', { exact: true })).not.toBeEditable();
+  await editor.getByRole('spinbutton').fill('18');
   await editor.getByRole('button', { name: '保存', exact: true }).click();
-  await expect.poll(() => control.configs.get('daily-menu').name).toBe('更名后的明细');
+  await expect.poll(() => control.configs.get('daily-menu').body.order).toBe(18);
+  expect(control.configs.get('daily-menu').name).toBe('权益日常明细');
   expect(control.configs.get('daily-menu').body).not.toHaveProperty('permissions');
 });
 

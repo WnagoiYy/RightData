@@ -225,7 +225,13 @@ func TestEditorMenuHierarchyValidationAndNavigation(t *testing.T) {
 	root := app.MenuPolicy{Enabled: true}
 	editorSave(t, a, "root-menu", "menu", root, 0)
 	child := app.MenuPolicy{Enabled: true, ParentID: "root-menu", ResourceID: "menu-report", ResourceKind: "report"}
-	editorSave(t, a, "child-menu", "menu", child, 0)
+	if _, err := a.DB.Exec("INSERT INTO resource_numbers VALUES ('menu-report','O01')"); err != nil {
+		t.Fatal(err)
+	}
+	bound := editorSave(t, a, "child-menu", "menu", child, 0)
+	if bound.Name != "[O01]report" {
+		t.Fatalf("bound name: %q", bound.Name)
+	}
 	user := editorRoleUser(t, a, "menu:child-menu")
 	resource := &app.ResourceController{App: a}
 	menus, err := resource.Menus(userContext(t, user), &app.MenuListReq{})

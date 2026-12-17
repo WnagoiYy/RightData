@@ -47,6 +47,12 @@ func TestResourceNumberLifecycle(t *testing.T) {
 	save("common", "report", "", "common", "R01", 0)
 	save("screen", "screen", "", "screen", "D01", 0)
 	save("board", "dashboard", "", "board", "K01", 0)
+	editorSave(t, a, "board-link", "menu", app.MenuPolicy{ResourceID: "board", ResourceKind: "dashboard", Enabled: true}, 0)
+	save("board", "dashboard", "", "renamed-board", "K01", 1)
+	var menuName string
+	if err := a.DB.QueryRow("SELECT name FROM configs WHERE id='board-link'").Scan(&menuName); err != nil || menuName != "[K01]renamed-board" {
+		t.Fatalf("renamed menu: %q %v", menuName, err)
+	}
 	save("bulletin", "h5", "", "bulletin", "T01", 0)
 	if _, err = a.DB.ExecContext(ctx, "UPDATE resource_series SET assigned=99 WHERE prefix='R'"); err != nil {
 		t.Fatal(err)

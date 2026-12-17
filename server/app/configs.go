@@ -174,10 +174,10 @@ func (c *ConfigController) Save(ctx context.Context, r *ConfigSaveReq) (*SharedC
 	if err = requireConfigPage(ctx, currentKind); err != nil {
 		return nil, err
 	}
-	if err = validateMenuMutation(ctx, tx, r.ID, r.Kind, currentKind, r.Body); err != nil {
+	result := &SharedConfig{ID: r.ID, Kind: r.Kind, Name: r.Name, Body: r.Body, OwnerID: ownerID, Version: current + 1, UpdatedAt: time.Now().UTC()}
+	if err = validateMenuMutation(ctx, tx, r.ID, r.Kind, currentKind, r.Body, &result.Name); err != nil {
 		return nil, err
 	}
-	result := &SharedConfig{ID: r.ID, Kind: r.Kind, Name: r.Name, Body: r.Body, OwnerID: ownerID, Version: current + 1, UpdatedAt: time.Now().UTC()}
 	if err = tx.QueryRowContext(ctx, "SELECT COALESCE(NULLIF(nickname,''),username) FROM users WHERE id=?", ownerID).Scan(&result.OwnerName); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
@@ -189,6 +189,11 @@ func (c *ConfigController) Save(ctx context.Context, r *ConfigSaveReq) (*SharedC
 		result.ResourceCode, err = saveResourceNumber(ctx, tx, r)
 		if err != nil {
 			return nil, err
+		}
+		if current > 0 {
+			if err = syncBoundMenuNames(ctx, tx, r.ID); err != nil {
+				return nil, err
+			}
 		}
 	}
 	encoded, _ := json.Marshal(result)
@@ -333,6 +338,7 @@ type AuditReq struct {
 	Offset   int    `json:"offset" in:"query"`
 }
 type AuditRecord struct {
+	JobState string `json:"jobState,omitempty"`
 	LogDisplay
 	ID         string    `json:"id"`
 	CreatedAt  time.Time `json:"createdAt"`
@@ -348,7 +354,7 @@ type AuditRes struct {
 	Items []AuditRecord `json:"items"`
 }
 
-const accessPageSQL = `SELECT id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id,actor_name,'','',''
+const accessPageSQL = `SELECT id,created_at,actor_id,category,action,target,outcome,duration_ms,request_id,actor_name,'','','',''
 	FROM rdlog.main.audit WHERE category='access' ORDER BY created_at DESC LIMIT ? OFFSET ?`
 
 func (c *ConfigController) Logs(ctx context.Context, r *AuditReq) (*AuditRes, error) {
@@ -381,10 +387,10 @@ func (c *ConfigController) Logs(ctx context.Context, r *AuditReq) (*AuditRes, er
 		OR (category NOT IN ('job','client_export','relay','collector') AND ?)
 	) ORDER BY created_at DESC LIMIT ? OFFSET ?) `
 	details := `
-	SELECT p.*,COALESCE(j.payload,''),COALESCE((SELECT name FROM collector_jobs WHERE id=p.target),''),COALESCE((SELECT NULLIF(c.name,'') FROM connections c WHERE c.file_id=j.dataset_id ORDER BY c.created_at,c.id LIMIT 1),f.name,'')
+	SELECT p.*,COALESCE(j.payload,''),COALESCE((SELECT name FROM collector_jobs WHERE id=p.target),''),COALESCE((SELECT NULLIF(c.name,'') FROM connections c WHERE c.file_id=j.dataset_id ORDER BY c.created_at,c.id LIMIT 1),f.name,''),CASE WHEN p.category='job' THEN COALESCE(j.state,'') ELSE '' END
 	FROM page p LEFT JOIN jobs j ON p.category IN ('job','client_export') AND j.id=p.target LEFT JOIN data_files f ON f.id=j.dataset_id ORDER BY p.created_at DESC`
 	if r.Category != "" && r.Category != "job" && r.Category != "client_export" && r.Category != "collector" {
-		details = "SELECT p.*,'','','' FROM page p ORDER BY p.created_at DESC"
+		details = "SELECT p.*,'','','','' FROM page p ORDER BY p.created_at DESC"
 	}
 	rows, err := c.App.DB.QueryContext(ctx, page+details, r.Category, r.Category, includeImport, includeExport, HasPage(u, "export-log"), HasPage(u, "relay-log"), HasPage(u, "collector-log"), HasPage(u, "access-log"), r.Limit, r.Offset)
 	if err != nil {
@@ -403,7 +409,7 @@ func scanAuditPage(rows *sql.Rows, limit int) (*AuditRes, error) {
 		}
 		res.Items = append(res.Items, AuditRecord{})
 		item := &res.Items[len(res.Items)-1]
-		if err := rows.Scan(&item.ID, &item.CreatedAt, &item.ActorID, &item.Category, &item.Action, &item.Target, &item.Outcome, &item.DurationMS, &item.RequestID, &item.ActorName, &payload, &collectorName, &item.DatasetName); err != nil {
+		if err := rows.Scan(&item.ID, &item.CreatedAt, &item.ActorID, &item.Category, &item.Action, &item.Target, &item.Outcome, &item.DurationMS, &item.RequestID, &item.ActorName, &payload, &collectorName, &item.DatasetName, &item.JobState); err != nil {
 			return nil, err
 		}
 		if item.Category == "job" || item.Category == "client_export" {

@@ -247,7 +247,7 @@ export async function installNativeMock(page, options = {}) {
       }
       if (command === 'screen_release') { control.screenReleases.push(input.baseUrl); return { ok: true, value: {} }; }
       if (command === 'api_upload') {
-        if (input.path === '/api/v1/uploads') return { ok: true, value: result({ uploadId: 'test-upload', sizeBytes: input.bytes.length, sha256: 'b'.repeat(64), expiresAt: '2026-10-24T00:00:00Z' }) };
+        if (input.path === '/api/v1/uploads') return { ok: true, value: result({ uploadId: 'test-upload', sizeBytes: input.bytes.length, sha256: createHash('sha256').update(Buffer.from(input.bytes)).digest('hex'), expiresAt: new Date(Date.now() + 3600000).toISOString() }) };
         if (input.path === '/api/v1/screens/daily-screen/versions') {
           const version = control.nextScreenUploadVersion || input.fileName.match(/(\d+\.\d+\.\d+)/)?.[1] || '3.0.0';
           control.nextScreenUploadVersion = undefined;

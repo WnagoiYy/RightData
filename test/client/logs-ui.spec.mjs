@@ -75,3 +75,13 @@ test('日志同页刷新失败保留记录', async ({ page }) => {
   await expect(page.getByText('日志读取失败')).toBeVisible();
   await expect(cell).toBeVisible();
 });
+
+test('只有导入日志菜单也能查看任务状态，不读取其他用户的任务详情', async ({ page }) => {
+  const control = await installNativeMock(page, {menuIds: ['page:import-log'], permissions: ['logs.read']});
+  control.logs = [{ id: 'import-audit', createdAt: '2026-10-23T00:00:00Z', category: 'job', actorId: 'other', action: 'submit_import', target: 'other-job', outcome: 'success', jobState: 'failed' }];
+  await page.goto('/#import-log');
+  await page.locator('button.ant-table-row-expand-icon').click();
+  await expect(page.getByText('任务状态', { exact:true })).toBeVisible();
+  await expect(page.getByText('失败', { exact:true })).toBeVisible();
+  expect(control.requests.some(item => item.path?.startsWith('/api/v1/jobs/'))).toBe(false);
+});

@@ -102,7 +102,7 @@ export type JobState = 'queued' | 'running' | 'succeeded' | 'failed' | 'canceled
 export type ExportJobReceipt = { jobId: string; state: JobState; canWait?: boolean }
 
 export type DataJob = {
-  // Only a new export receipt can opt into the first bounded status wait.
+  // Only the first status read after submission may wait for completion.
   canWait?: boolean
   id: string
   kind: 'import' | 'export' | 'backup' | string

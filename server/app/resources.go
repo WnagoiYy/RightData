@@ -302,6 +302,9 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 				item = menuItem(menu)
 			}
 			item.ResourceCode = resources[menu.ResourceID].code
+			if item.ResourceCode != "" {
+				item.Name = strings.TrimPrefix(item.Name, "["+item.ResourceCode+"]")
+			}
 			res.Items = append(res.Items, item)
 		}
 	}

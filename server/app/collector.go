@@ -58,14 +58,7 @@ type CollectorJobDeleteReq struct {
 }
 
 func collectorWriteUser(ctx context.Context) (*User, error) {
-	u := CurrentUser(ctx)
-	if u == nil {
-		return nil, Error(401, "unauthenticated", "请先登录")
-	}
-	if !HasPermission(u, "data.write") && !HasPermission(u, "data.import") && !HasPermission(u, "*") {
-		return nil, Error(403, "forbidden", "没有数据采集权限")
-	}
-	return u, nil
+	return RequirePage(ctx, "data.write", "collector")
 }
 
 func (c *CollectorController) ListJobs(ctx context.Context, _ *CollectorJobListReq) (*CollectorJobListRes, error) {
@@ -204,14 +197,7 @@ type CollectorUpload struct {
 }
 
 func collectorPermission(ctx context.Context) (*User, error) {
-	u := CurrentUser(ctx)
-	if u == nil {
-		return nil, Error(401, "unauthenticated", "请先登录")
-	}
-	if !HasPermission(u, "data.write") && !HasPermission(u, "data.import") && !HasPermission(u, "*") {
-		return nil, Error(403, "forbidden", "没有数据采集导入权限")
-	}
-	return u, nil
+	return RequirePage(ctx, "data.write", "development", "collector")
 }
 func collectorState(ctx context.Context, a *App, id string) (*CollectorUpload, string, error) {
 	u, err := collectorPermission(ctx)
@@ -368,6 +354,40 @@ func (c *CollectorController) Chunks(ctx context.Context, req *CollectorUploadRe
 	return out, nil
 }
 
+type collectionWriteError struct {
+	keys  []string
+	cause error
+}
+
+func (e *collectionWriteError) Error() string { return "采集写入失败" }
+
+// Read catalog metadata only after the failed transaction has rolled back.
+// DuckDB errors may include actual cell values, so never return them directly.
+func (e *collectionWriteError) explain(ctx context.Context, a *App, out *CollectorUpload) error {
+	reason := "请核对字段类型及约束"
+	if fields, err := a.SchemaForOperation(ctx, out.DatasetID, out.Table, "write"); err == nil {
+		byName := fieldMap(fields)
+		var missing []string
+		for _, key := range e.keys {
+			if _, ok := byName[strings.ToLower(key)]; !ok {
+				missing = append(missing, key)
+			}
+		}
+		msg := strings.ToLower(e.cause.Error())
+		switch {
+		case len(missing) > 0:
+			reason = "目标表没有字段「" + strings.Join(missing[:min(8, len(missing))], "、") + "」，请检查字段映射"
+		case strings.Contains(msg, "duplicate key"), strings.Contains(msg, "unique constraint"):
+			reason = "主键或唯一字段重复"
+		case strings.Contains(msg, "not null"):
+			reason = "必填字段为空"
+		case strings.Contains(msg, "conversion"), strings.Contains(msg, "could not convert"):
+			reason = "数据类型转换失败，请检查对应列的类型和格式"
+		}
+	}
+	return Error(400, "collection_schema_mismatch", "写入「"+out.Table+"」失败，"+reason)
+}
+
 // insertCollection keeps upload order and transaction boundaries. Only adjacent
 // rows with the same fields share a statement. Upserts stay sequential so the
 // last occurrence of a repeated key still wins.
@@ -407,7 +427,7 @@ func insertCollection(ctx context.Context, tx *sql.Tx, table, mode string, rows 
 		}
 		query := prefix + marks + strings.Repeat(","+marks, size-1)
 		if _, err := tx.ExecContext(ctx, query, args...); err != nil {
-			return Error(400, "collection_schema_mismatch", "写入「"+table+"」失败，请核对字段、类型和唯一约束")
+			return &collectionWriteError{keys: keys, cause: err}
 		}
 		rows = rows[size:]
 	}
@@ -487,6 +507,9 @@ func (c *CollectorController) Commit(ctx context.Context, req *CollectorCommitRe
 		}
 		return len(rows), nil
 	})
+	if failure, ok := err.(*collectionWriteError); ok {
+		return nil, failure.explain(ctx, c.App, out)
+	}
 	if err != nil {
 		return nil, err
 	}

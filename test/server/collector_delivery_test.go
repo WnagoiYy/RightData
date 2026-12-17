@@ -2,6 +2,7 @@ package server_test
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"server/app"
@@ -108,6 +109,9 @@ func TestCollectorBatchPreservesTypesDefaultsAndRollsBack(t *testing.T) {
 	rows[500]["city"] = "遵义"
 	if err := send("append", "append", rows); err != nil {
 		t.Fatal(err)
+	}
+	if err := send("bad-columns", "replace", []map[string]any{{"offer_id": "secret-value"}}); err == nil || !strings.Contains(err.Error(), "offer_id") || strings.Contains(err.Error(), "secret-value") {
+		t.Fatalf("column diagnostic: %v", err)
 	}
 	rows[1000]["id"] = 0
 	requireAPIError(t, send("replace", "replace", rows), 400, "collection_schema_mismatch")
