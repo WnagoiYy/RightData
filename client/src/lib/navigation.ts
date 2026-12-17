@@ -85,7 +85,8 @@ export function menuTableTree<T extends { id: string }>(menus: T[], policy: (ite
     const body = policy(item);
     return body.system && isPrimaryPage(String(body.page)) ? '' : String(body.parentId || '');
   });
-  const expanded = menus.filter(item => byParent.has(key(item))).map(item => item.id);
+  const branches = menus.filter(item => byParent.has(key(item)) && !policy(item).hidden);
+  const expanded = branches.filter(item => !policy(item).system).map(item => item.id);
   const rows = (parentId: string): MenuTableRow<T>[] => {
     const siblings = byParent.get(parentId);
     if (!siblings) return [];
@@ -96,5 +97,5 @@ export function menuTableTree<T extends { id: string }>(menus: T[], policy: (ite
         return policy(item).hidden === true ? children : [{ ...item, ...(children.length ? { children } : {}) }];
       });
   };
-  return { rows: rows(''), expanded };
+  return { rows: rows(''), expanded, all: branches.map(item => item.id) };
 }

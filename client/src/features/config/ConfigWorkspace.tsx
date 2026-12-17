@@ -1,3 +1,4 @@
+import { useMenuExpansion } from '../../components/MenuExpansion'
 import { missingReportRules } from './report-schema'
 import { ReportSeriesSelect } from './ResourceSeries'
 import { groupByParent, isPrimaryPage, menuTableTree } from '../../lib/navigation';
@@ -30,7 +31,7 @@ import {
   Tag,
   Tooltip,
 } from 'antd'
-import { ArrowLeftOutlined, FileTextOutlined, FolderOutlined, HistoryOutlined } from '@ant-design/icons'
+import { ArrowLeftOutlined, HolderOutlined, FileTextOutlined, FolderOutlined, HistoryOutlined } from '@ant-design/icons'
 import type { ColumnsType } from 'antd/es/table'
 import {
   CONFIG_KINDS,
@@ -198,6 +199,11 @@ function boundMenuName(resource: SharedConfig) {
   return resource.resourceCode ? '[' + resource.resourceCode + ']' + resource.name : resource.name
 }
 
+function nextMenuOrder(items: SharedConfig[], parentId: string, except?: string) {
+  if (!parentId) return 0
+  return 1 + Math.max(0, ...items.filter(item => item.kind === 'menu' && item.id !== except && !item.body.hidden && item.body.parentId === parentId).map(item => Number(item.body.order || 0)))
+}
+
 function MenuEditor({ id, value, menus, resources, refreshResources, onChange }: { refreshResources: () => void; id: string; value: MenuBody; menus: SharedConfig[]; resources: SharedConfig[]; onChange: (value: MenuBody) => void }) {
   const resource = resources.find((item) => item.id === value.resourceId)
   const children = groupByParent(menus, menu => String(menu.body.parentId || ''))
@@ -209,7 +215,7 @@ function MenuEditor({ id, value, menus, resources, refreshResources, onChange }:
   const fixedRoot = value.system && isPrimaryPage(value.page)
   const hasChildren = children.has(id)
   return <div className="rd-config-form-grid">
-    <Field label="上级菜单"><Select disabled={value.system && (!value.page || fixedRoot)} allowClear={!value.system} showSearch optionFilterProp="label" placeholder={fixedRoot ? '一级菜单' : undefined} value={fixedRoot ? undefined : value.parentId || undefined} options={parents.map((item) => ({ value: item.id, label: item.name }))} onChange={(parentId) => onChange({ ...value, parentId: parentId ?? '' })} /></Field>
+    <Field label="上级菜单"><Select disabled={value.system && (!value.page || fixedRoot)} allowClear={!value.system} showSearch optionFilterProp="label" placeholder={fixedRoot ? '一级菜单' : undefined} value={fixedRoot ? undefined : value.parentId || undefined} options={parents.map((item) => ({ value: item.id, label: item.name }))} onChange={(parentId) => onChange({ ...value, parentId: parentId ?? '', order: nextMenuOrder(menus, parentId ?? '', id) })} /></Field>
     <Field label="排序"><InputNumber min={-9999} max={9999} value={value.order} onChange={(order) => onChange({ ...value, order: order ?? 0 })} /></Field>
     {!value.system && <Field label="绑定资源" wide><Cascader
       aria-label="绑定资源" onOpenChange={open => { if (open) refreshResources() }} disabled={hasChildren} placeholder="不绑定资源时作为目录" allowClear
@@ -273,14 +279,16 @@ function EditorBody({ api, refreshResources, draft, items, definitions, previewP
 }
 
 
-export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScope, className, emptyExtra }: ConfigWorkspaceProps) {
-  const { notification } = App.useApp()
+export function ConfigWorkspace({ api, kind = 'all', onManageMenus, onManagePermissions, onOpenResource, historyScope, className, emptyExtra }: ConfigWorkspaceProps) {
+  const { notification, modal } = App.useApp()
   const active = useContext(ActivePage)
   const [items, setItems] = useState<SharedConfig[]>([])
   const [activeKind, setActiveKind] = useState<WorkspaceKind>(kind)
   const [keyword, setKeyword] = useState('')
   const [loading, setLoading] = useState(false)
-  const [expandedMenuKeys, setExpandedMenuKeys] = useState<React.Key[]>()
+  const dragSource = useRef<SharedConfig | undefined>(undefined)
+  const [dropTarget, setDropTarget] = useState<string>()
+  const [ordering, setOrdering] = useState(false)
   const [saving, setSaving] = useState(false)
   const [draft, setDraft] = useState<Draft>()
   const [dirty, setDirty] = useState(false)
@@ -356,7 +364,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     setScreenVersion(undefined)
     const selected = activeKind === 'all' ? 'report' : activeKind
     const serverKind = toServerKind(selected)
-    setDraft({ id: createId(serverKind), kind: serverKind, name: serverKind === 'report' ? '' : `新建${KIND_LABELS[selected]}`, body: { ...emptyBody(selected), ...(serverKind === 'menu' ? { parentId } : {}) } as unknown as Record<string, unknown>, ownerId: '', version: 0, updatedAt: '' })
+    setDraft({ id: createId(serverKind), kind: serverKind, name: serverKind === 'report' ? '' : `新建${KIND_LABELS[selected]}`, body: { ...emptyBody(selected), ...(serverKind === 'menu' ? { parentId, order: nextMenuOrder(items, parentId) } : {}) } as unknown as Record<string, unknown>, ownerId: '', version: 0, updatedAt: '' })
     setDirty(true); setConflict(false); setPreviewParams({}); setLocalHistory([])
   }
   const duplicate = (item: SharedConfig) => {
@@ -443,7 +451,17 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
       })
       finishWrite()
       setItems((current) => [saved, ...current.filter((item) => item.id !== saved.id)])
-      setDraft(clone(saved) as Draft); setLocalHistory(recordLocalDraft(historyScope, saved as Draft)); setDirty(false); setConflict(false); message.success('配置已保存')
+      setDraft(saved.kind === 'menu' ? undefined : clone(saved) as Draft)
+      setLocalHistory(recordLocalDraft(historyScope, saved as Draft))
+      setDirty(false); setConflict(false)
+      const newMenu = saved.kind === 'menu' && !draft.version
+      if (newMenu && saved.body.parentId) expansion.setOpen(String(saved.body.parentId), true)
+      const go = saved.kind === 'report' ? onManageMenus : newMenu ? onManagePermissions : undefined
+      if (go) {
+        const target = newMenu ? '菜单权限' : '菜单管理'
+        modal.confirm({ centered: true, title: (newMenu ? '菜单已新增' : '报表已保存') + '，是否前往' + target + '？',
+          okText: '前往' + target, cancelText: '留在当前页', onOk: go })
+      } else message.success('配置已保存')
     } catch (cause) {
       if (isConflict(cause)) setConflict(true)
       else message.error(formatError(cause, '保存失败'))
@@ -490,11 +508,33 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     setDirty(true); setConflict(false); message.success(`已载入本机 V${snapshot.config.version} 内容，保存时仍校验当前服务器版本`)
   }
 
+  const reorderMenu = async (from: SharedConfig, to: SharedConfig) => {
+    const parentId = from.body.parentId
+    if (!parentId || parentId !== to.body.parentId || from.id === to.id || ordering) return
+    const siblings = items.filter(item => item.kind === 'menu' && item.body.parentId === parentId && !item.body.hidden)
+      .sort((a, b) => Number(a.body.order || 0) - Number(b.body.order || 0) || a.id.localeCompare(b.id))
+    const start = siblings.findIndex(item => item.id === from.id)
+    const end = siblings.findIndex(item => item.id === to.id)
+    if (start < 0 || end < 0) return
+    siblings.splice(end, 0, ...siblings.splice(start, 1))
+    setOrdering(true)
+    try {
+      await api.request('/api/v1/menu-order', { method: 'PUT', idempotencyKey: idempotencyKey('order', String(parentId)),
+        body: { parentId, items: siblings.map(({ id, version }) => ({ id, version })) } })
+      message.success('菜单顺序已保存')
+    } catch (cause) {
+      message.error(formatError(cause, '菜单排序失败'))
+    } finally {
+      await load()
+      setOrdering(false)
+    }
+  }
+  const canDrag = (item: SharedConfig) => activeKind === 'menu' && !!item.body.parentId && !keyword.trim() && !ordering && !loading && !(item.body.system && isPrimaryPage(String(item.body.page)))
   const numbered = ['report', 'dashboard', 'bulletin', 'screen', 'all'].includes(activeKind)
   const columns: ColumnsType<SharedConfig> = [
     ...(numbered ? [{ title: '编号', dataIndex: 'resourceCode', width: 88, align: 'center' as const, render: (code?: string) => code || '—' }] : []),
     { title: '名称', dataIndex: 'name', ellipsis: true, className: activeKind === 'menu' ? 'rd-menu-name-cell' : undefined, render: (value, record) => <button className="rd-config-name-button" type="button" onClick={() => open(record)}>{record.kind === 'menu' && (record.body.resourceId || record.body.page ? <FileTextOutlined aria-hidden /> : <FolderOutlined aria-hidden />)}<strong>{value}</strong>{record.kind === 'menu' && asObject(record.body).system === true && <small>内置</small>}</button> },
-    ...(activeKind === 'menu' ? [{ title: '序号', width: 78, render: (_: unknown, record: SharedConfig) => Number(record.body.order ?? 0) }] : []),
+    ...(activeKind === 'menu' ? [{ title: '序号', width: 88, render: (_: unknown, record: SharedConfig) => <Space size={4}>{canDrag(record) && <span draggable className="rd-menu-grip" title="拖动调整同级菜单顺序" aria-label={'拖动排序 ' + record.name} onDragStart={event => { dragSource.current = record; event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', record.id) }} onDragEnd={() => { dragSource.current = undefined; setDropTarget(undefined) }}><HolderOutlined /></span>}{Number(record.body.order ?? 0)}</Space> }] : []),
     ...(activeKind === 'all' ? [{ title: '类型', dataIndex: 'kind', width: 100, render: (value: ServerConfigKind) => kindTag(value) }] : []),
     { title: '状态', width: activeKind === 'menu' ? 116 : 86, render: (_, record) => {
       if (record.kind === 'menu' && record.body.enabled === true) {
@@ -515,6 +555,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
   const menuTree = useMemo(() => activeKind === 'menu'
     ? menuTableTree(items.filter(item => item.kind === 'menu'), item => item.body)
     : undefined, [activeKind, items])
+  const expansion = useMenuExpansion(menuTree?.all ?? [], menuTree?.expanded ?? [])
   const tableItems = menuTree && !keyword.trim() ? menuTree.rows : visibleItems
   const isResource = draft && ['report', 'dashboard', 'h5', 'screen'].includes(draft.kind)
   const previewDraft = draft?.kind === 'screen' ? { ...draft, previewVersion: screenVersion } : draft
@@ -559,10 +600,26 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     <div className="toolbar rd-config-toolbar">
       {kind === 'all' ? <Segmented value={activeKind} options={[{ value: 'all', label: '全部' }, ...CONFIG_KINDS.map((value) => ({ value, label: KIND_LABELS[value] }))]} onChange={(value) => setActiveKind(value as WorkspaceKind)} /> : null}
       <FilterField label={numbered ? '编号或名称' : '名称'}><Input.Search className="rd-config-search" aria-label="搜索名称或标识" allowClear value={keyword} placeholder={numbered ? '搜索编号、名称或标识' : '搜索名称或标识'} onChange={(event) => setKeyword(event.target.value)} /></FilterField><div className="toolbar-spacer" />
-      <Space size={8}><Button aria-label="刷新" onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={() => create()}>{activeKind === 'menu' ? '新增一级菜单' : '新增'}{activeKind === 'menu' ? '' : activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
+      <Space size={8}>{menuTree && !keyword.trim() && expansion.toggle}<Button aria-label="刷新" onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={() => create()}>{activeKind === 'menu' ? '新增一级菜单' : '新增'}{activeKind === 'menu' ? '' : activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
     </div>
     {active && <Failure error={listError} retry={load} />}
-    <div className="rd-config-table"><WorkspaceTable rowKey="id" size="small" loading={loading} columns={columns} dataSource={tableItems} expandable={activeKind === 'menu' ? { indentSize: 24, expandedRowKeys: expandedMenuKeys ?? menuTree?.expanded, onExpandedRowsChange: keys => setExpandedMenuKeys([...keys]) } : undefined} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (total) => `共 ${total} 项` }} scroll={{ x: 980 }} locale={{ emptyText: listError ? <ListLoadFailure title={activeKind === 'role' ? '角色列表加载失败' : '配置列表加载失败'} retry={load} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无配置">{emptyExtra}</Empty> }} /></div>
+    <div className="rd-config-table"><WorkspaceTable rowKey="id" size="small" loading={loading || ordering} columns={columns} dataSource={tableItems}
+      onRow={record => !canDrag(record) ? {} : {
+        className: dropTarget === record.id ? 'rd-menu-drop' : undefined,
+        onDragOver: event => {
+          const from = dragSource.current
+          if (!from || from.body.parentId !== record.body.parentId || from.id === record.id) { setDropTarget(undefined); return }
+          event.preventDefault()
+          setDropTarget(record.id)
+        },
+        onDrop: event => {
+          event.preventDefault()
+          const from = dragSource.current
+          dragSource.current = undefined
+          setDropTarget(undefined)
+          if (from) void reorderMenu(from, record)
+        },
+      }} expandable={activeKind === 'menu' ? { indentSize: 24, expandedRowKeys: expansion.expandedRowKeys, onExpandedRowsChange: expansion.onExpandedRowsChange } : undefined} pagination={{ pageSize: 20, showSizeChanger: false, showTotal: (total) => `共 ${total} 项` }} scroll={{ x: 980 }} locale={{ emptyText: listError ? <ListLoadFailure title={activeKind === 'role' ? '角色列表加载失败' : '配置列表加载失败'} retry={load} /> : <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无配置">{emptyExtra}</Empty> }} /></div>
     <Modal className="rd-config-modal" open={active && !!draft} width={draft?.kind === 'query' ? 900 : 720} title={draft ? `${draft.version ? '编辑' : '新增'}${KIND_LABELS[toWorkspaceKind(draft.kind)]}` : ''} onCancel={close} okText="保存" cancelText="取消" confirmLoading={saving} okButtonProps={{ 'aria-label': '保存', 'aria-busy': saving }} onOk={() => void persist(draft?.version ?? 0)} styles={{ body: { maxHeight: '70vh', overflowY: 'auto' } }}>
       {editorBody}
     </Modal>

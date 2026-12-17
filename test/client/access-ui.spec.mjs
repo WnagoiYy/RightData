@@ -33,6 +33,7 @@ test('保存菜单权限不重载已打开的页面，重新登录才更新权�
   await page.goto('/#users');
   await expect(page.getByRole('row').filter({ hasText: '业务用户' })).toBeVisible();
   await page.getByRole('menuitem', { name: '菜单权限', exact: true }).click();
+  await page.getByRole('button', { name: '全部展开' }).click();
   await page.getByRole('checkbox', { name: '接口管理：业务查看员', exact: true }).check();
   const count = () => control.requests.filter(r => r.path === '/api/v1/users').length;
   const initial = count();
@@ -161,6 +162,7 @@ test('菜单权限按角色分列，支持多列保存、分组选择及失败�
   const control = await setup(page);
   control.configs.set('role:administrator', { id: 'role:administrator', kind: 'role', name: '系统管理员', version: 1, body: { menuIds: [] } });
   await page.goto('/#menu-permissions');
+  await page.getByRole('button', { name: '全部展开' }).click();
   const box = (name, role = '业务查看员') => page.getByRole('checkbox', { name: name + '：' + role, exact: true });
   const save = page.getByRole('button', { name: '保存权限' });
   await expect(page.getByRole('columnheader').filter({ hasText: '配置维护员' })).toBeVisible();
@@ -176,7 +178,7 @@ test('菜单权限按角色分列，支持多列保存、分组选择及失败�
   control.pathErrors = new Map([['/api/v1/roles/other-role/menus', { message: '暂时无法保存' }]]);
   await save.click();
   await expect(page.getByText('配置维护员：暂时无法保存')).toBeVisible();
-  expect(control.configs.get('reader-role').body.menuIds).toEqual(['page:docs','menu:daily-menu']);
+  expect(control.configs.get('reader-role').body.menuIds.slice().sort()).toEqual(['menu:daily-menu','page:docs']);
   expect(control.configs.get('reader-role').body.description).toBe('查看业务数据');
   await expect(box('用户角色', '配置维护员')).toBeChecked();
   control.pathErrors.clear();
@@ -185,13 +187,14 @@ test('菜单权限按角色分列，支持多列保存、分组选择及失败�
   await expect(save).toBeDisabled();
   expect(control.requests.slice(start).filter(item => item.path?.endsWith('/menus') && item.method === 'PUT').map(item => item.path)).toEqual(['/api/v1/roles/other-role/menus']);
   await page.reload();
+  await page.getByRole('button', { name: '全部展开' }).click();
   await expect(box('接口管理')).toBeChecked();
   await expect(box('用户角色', '配置维护员')).toBeChecked();
   control.configs.get('reader-role').version++;
   await box('用户角色').check();
   await save.click();
   await expect(page.getByText(/角色已更新，请刷新后重试/).first()).toBeVisible();
-  expect(control.configs.get('reader-role').body.menuIds).toEqual(['page:docs','menu:daily-menu']);
+  expect(control.configs.get('reader-role').body.menuIds.slice().sort()).toEqual(['menu:daily-menu','page:docs']);
   await page.getByRole('button', { name: '刷新', exact: true }).click();
   await page.getByRole('button', { name: '继续编辑' }).click();
   await expect(box('用户角色')).toBeChecked();
@@ -210,12 +213,14 @@ test('筛选只批量修改匹配菜单，目录折叠保留选择，窄屏固�
   }
   control.permissionMenus.push(...Array.from({ length: 35 }, (_, i) => ({ id: 'menu:report-' + i, name: '报表' + i, parentId: 'group:dynamic' })));
   await page.goto('/#menu-permissions');
+  await page.getByRole('button', { name: '全部展开' }).click();
   const box = name => page.getByRole('checkbox', { name: name + '：业务查看员', exact: true });
   const search = page.getByRole('searchbox', { name: '查找菜单' });
   await box('接口管理').check();
   await search.fill('用户');
   await box('全选').check();
   await search.clear();
+  await page.getByRole('button', { name: '全部展开' }).click();
   await expect(box('全选')).toHaveAttribute('aria-checked', 'mixed');
   await expect(box('接口管理')).toBeChecked();
   await expect(box('角色管理')).not.toBeChecked();
@@ -224,7 +229,7 @@ test('筛选只批量修改匹配菜单，目录折叠保留选择，窄屏固�
   await page.getByRole('button', { name: '展开权限管理' }).click();
   await expect(box('用户角色')).toBeChecked();
   await page.getByRole('button', { name: '保存权限' }).click();
-  await expect.poll(() => control.configs.get('reader-role').body.menuIds).toEqual(['page:users','page:user-roles','page:docs']);
+  await expect.poll(() => control.configs.get('reader-role').body.menuIds.slice().sort()).toEqual(['page:docs','page:user-roles','page:users']);
   await page.setViewportSize({ width: 390, height: 720 });
   await expect(page.locator('.app-header').getByRole('button', { name: '打开 AI 助手' })).toBeInViewport();
   const body = page.locator('.menu-permission-matrix .ant-table-body');
@@ -245,6 +250,7 @@ test('动态目录继承授权，取消单个子项保留其他授权，不提�
     { id: 'menu:b', name: '月报乙', parentId: 'menu:folder' },
   );
   await page.goto('/#menu-permissions');
+  await page.getByRole('button', { name: '全部展开' }).click();
   const box = name => page.getByRole('checkbox', { name: name + '：业务查看员', exact: true });
   await expect(box('月报甲')).toBeChecked();
   await box('月报甲').uncheck();

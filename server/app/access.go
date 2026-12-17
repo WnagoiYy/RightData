@@ -14,6 +14,7 @@ import (
 )
 
 type PermissionMenu struct {
+	Order       int      `json:"order"`
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	ParentID    string   `json:"parentId"`
@@ -171,7 +172,7 @@ func (c *ConfigController) PermissionMenus(ctx context.Context, r *PermissionMen
 	})
 	for _, record := range ordered {
 		if record.System {
-			item := PermissionMenu{ID: record.ID, Name: record.Name, ParentID: record.ParentID, Disabled: !record.Enabled}
+			item := PermissionMenu{Order: record.Order, ID: record.ID, Name: record.Name, ParentID: record.ParentID, Disabled: !record.Enabled}
 			if record.Page != "" {
 				res.Items = append(res.Items, item)
 			} else {
@@ -183,7 +184,7 @@ func (c *ConfigController) PermissionMenus(ctx context.Context, r *PermissionMen
 		if record.ParentID != "" {
 			parent = "menu:" + record.ParentID
 		}
-		res.Items = append(res.Items, PermissionMenu{ID: "menu:" + record.ID, Name: record.Name, ParentID: parent, Disabled: !record.Enabled})
+		res.Items = append(res.Items, PermissionMenu{Order: record.Order, ID: "menu:" + record.ID, Name: record.Name, ParentID: parent, Disabled: !record.Enabled})
 	}
 	return res, nil
 }

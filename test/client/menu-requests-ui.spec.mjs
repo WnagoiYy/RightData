@@ -23,6 +23,8 @@ test('菜单申请按序号展开，目录没有状态和操作，叶子使用�
   const table = page.locator('.collab-menu-table');
   await expect(table.getByRole('button', { name: '单独授权' })).toHaveCount(0);
   await expect(table.locator('thead:visible th')).toHaveText(['名称', '序号', '状态', '创建人', '版本', '更新时间', '操作']);
+  await expect(table.locator('tbody strong')).toHaveText(['系统概览', '资源中心']);
+  await page.getByRole('button', { name: '全部展开' }).click();
   await expect(table.locator('tbody strong')).toHaveText(['系统概览', '资源中心', '文件管理', '接口管理', '订单明细']);
   const folder = table.locator('tr[data-row-key="group:resources"]');
   await expect(folder.locator('td').nth(2)).toBeEmpty();

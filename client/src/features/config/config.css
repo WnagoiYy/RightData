@@ -1050,6 +1050,16 @@
   background: #f0f5ff;
   border-bottom-color: #edf2fa;
 }
+/* Match the body's reserved scrollbar gutter when the table has no spacer column. */
+.rd-report-runtime .ant-table-header:not(:has(.ant-table-cell-scrollbar)) {
+  scrollbar-gutter: stable;
+}
+.rd-report-runtime .ant-table-thead .ant-table-column-title {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .rd-report-runtime .workspace-table .ant-table-thead > tr > th .ant-table-column-sorter {
   opacity: 0;
   transition: opacity 120ms ease;
@@ -1284,3 +1294,6 @@
 
 .rd-binding-row { display: grid; grid-template-columns: minmax(0, 2fr) auto minmax(0, 3fr) auto; align-items: center; gap: 10px; }
 .rd-binding-row .ant-select { min-width: 0; }
+.rd-menu-grip { display: inline-flex; cursor: grab; color: #667da5; padding: 3px; }
+.rd-menu-grip:active { cursor: grabbing; }
+.rd-config-table .ant-table-row.rd-menu-drop > td { box-shadow: inset 0 -2px #2f66ff; }

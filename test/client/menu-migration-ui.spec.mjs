@@ -24,7 +24,7 @@ test('新增一级目录和二级资源菜单，表单保持同行并阻止循�
   const directory = [...control.configs.values()].find(item => item.name === '经营分析');
   expect(directory.body.parentId).toBe('');
   expect(directory.body.resourceId).toBe('');
-  await modal.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '留在当前页' }).click();
   const row = page.getByRole('row').filter({ has: page.getByRole('button', { name: '经营分析', exact: true }) });
   await row.getByRole('button', { name: '添加子菜单', exact: true }).click();
   await modal.getByLabel('菜单名称', { exact: true }).fill('销售明细');
@@ -42,7 +42,7 @@ test('新增一级目录和二级资源菜单，表单保持同行并阻止循�
   await expect(name).not.toBeEditable();
   await modal.getByRole('button', { name: '保存', exact: true }).click();
   await expect.poll(() => [...control.configs.values()].find(item => item.name === '[O01]新增明细')?.body.parentId).toBe(directory.id);
-  await modal.getByRole('button', { name: '取消', exact: true }).click();
+  await page.getByRole('button', { name: '留在当前页' }).click();
   await row.getByRole('button', { name: '编辑', exact: true }).click();
   const editing = page.getByRole('dialog', { name: '编辑菜单', exact: true });
   await expect(editing.locator('.rd-config-field').filter({ hasText: '绑定资源' }).locator('.ant-select')).toHaveClass(/ant-select-disabled/);
@@ -158,3 +158,70 @@ test('动态菜单与系统菜单在同层统一排序并保留父子关系', as
   await expect(page.getByRole('cell', { name: '贵阳', exact: true })).toBeVisible();
 });
 
+
+test('子菜单可同级拖动并连续编号，内置目录默认收起', async ({page}) => {
+  const c = await installNativeMock(page);
+  const base = c.configs.get('daily-menu');
+  for (const [id, name, system, parentId] of [
+    ['folder', '结算数据', false, ''], ['group:admin', '内置目录', true, ''],
+    ['page:users', '内置页面', true, 'group:admin'],
+  ]) c.configs.set(id, { ...base, id, name, body: { system, parentId, order: 10, enabled: true } });
+  for (const id of ['daily-menu', 'board-menu']) Object.assign(c.configs.get(id).body, {parentId:'folder', order:0});
+  const calls = [];
+  c.requestHandlers = new Map([['/api/v1/menu-order', ({body}) => {
+    calls.push(body);
+    body.items.forEach(({id}, index) => { c.configs.get(id).body.order = index + 1; });
+    return {};
+  }]]);
+  await page.goto('/#menus');
+  const table = page.locator('.rd-config-table');
+  const row = id => table.locator('tr[data-row-key="' + id + '"]');
+  await expect(row('daily-menu')).toBeVisible();
+  await expect(row('page:users')).toBeHidden();
+  await page.getByRole('button',{name:'全部展开'}).click();
+  await expect(row('page:users')).toBeVisible();
+  await page.getByRole('button',{name:'全部收起'}).click();
+  await expect(row('daily-menu')).toBeHidden();
+  await page.getByRole('button',{name:'全部展开'}).click();
+  await row('daily-menu').locator('.rd-menu-grip').dragTo(row('page:users'));
+  expect(calls).toHaveLength(0);
+  await row('daily-menu').locator('.rd-menu-grip').dragTo(row('board-menu'));
+  await expect.poll(() => calls.length).toBe(1);
+  expect(calls[0]).toEqual({parentId:'folder',items:[{id:'daily-menu',version:1},{id:'board-menu',version:1}]});
+  await expect(row('daily-menu').locator('td').nth(1)).toHaveText('1');
+  await expect(row('board-menu').locator('td').nth(1)).toHaveText('2');
+  await row('folder').getByRole('button',{name:'添加子菜单'}).click();
+  await expect(page.getByRole('dialog').getByRole('spinbutton')).toHaveValue('3');
+});
+
+test('保存报表后前往菜单管理，新增后关闭编辑框并前往菜单权限', async ({page}) => {
+  const c = await installNativeMock(page);
+  c.configs.set('reader', { id:'reader',kind:'role',name:'查看员',version:1,body:{menuIds:[]} });
+  c.permissionGroups = [{id:'group:admin',name:'内置目录',order:20}];
+  c.permissionMenus = [
+    {id:'page:users',name:'内置子项',parentId:'group:admin',order:1},
+    {id:'menu:custom',name:'自建目录',parentId:'group:dynamic',order:10},
+    {id:'menu:leaf',name:'自建明细',parentId:'menu:custom',order:1},
+  ];
+  await page.goto('/#reports');
+  await page.getByRole('button',{name:'新增报表',exact:true}).click();
+  const editor = page.getByRole('region',{name:'报表编辑'});
+  for (const [label, text] of [['编号系列','R · 通用报表'],['数据库连接','权益业务库'],['数据表','权益明细']]) {
+    await editor.getByLabel(label,{exact:true}).click();
+    await page.locator('.ant-select-item-option-content:visible').filter({hasText:text}).click();
+  }
+  await expect(editor.getByLabel('报表名称')).toHaveValue('权益明细');
+  await editor.getByRole('button',{name:'保存',exact:true}).click();
+  await page.getByRole('button',{name:'前往菜单管理'}).click();
+  await page.getByRole('button',{name:'新增一级菜单'}).click();
+  const modal = page.getByRole('dialog',{name:'新增菜单'});
+  await modal.getByLabel('菜单名称').fill('自建目录');
+  await modal.getByRole('button',{name:'保存',exact:true}).click();
+  await expect(modal).toBeHidden();
+  await page.getByRole('button',{name:'前往菜单权限'}).click();
+  await expect(page).toHaveURL(/#menu-permissions$/);
+  const matrix = page.locator('.menu-permission-matrix');
+  await expect(matrix.locator('tbody .ant-table-row td:first-child')).toHaveText(['自建目录','自建明细','内置目录']);
+  await matrix.getByRole('button',{name:'全部展开'}).click();
+  await expect(matrix.getByText('内置子项')).toBeVisible();
+});

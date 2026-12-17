@@ -1,3 +1,4 @@
+import { useMenuExpansion } from '../../components/MenuExpansion';
 import type { Policy } from './Settings';
 import { ResourceBrowser, recordRecent } from '../../components/ResourceBrowser';
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
@@ -283,7 +284,6 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
     </Form.Item>
   );
   const [history, setHistory] = useState(false);
-  const [expanded, setExpanded] = useState<React.Key[]>();
   const openGrants = (menu: Entry) => {
     const active = data.items.filter(item => item.menu === menu.id && ['approved', 'pending'].includes(item.status));
     const original = active.filter(item => item.status === 'approved').map(item => item.owner);
@@ -319,6 +319,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
   const tree = useMemo(() => menuTableTree(data.menus ?? [], m => ({
     parentId: m.parentId, order: m.order, system: m.system, page: m.configId?.replace(/^page:/, ''),
   }), m => m.configId ?? m.id), [data.menus]);
+  const expansion = useMenuExpansion(tree.all, tree.expanded);
   const menuList = search.trim()
     ? (data.menus ?? []).filter(m => match(m.name + ' ' + (m.configId ?? m.id)))
         .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
@@ -394,6 +395,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
             重置
           </Button>
         )}
+        {requests && !search.trim() && expansion.toggle}
         <Button
           style={{ marginLeft: 'auto' }}
           icon={<ReloadOutlined />}
@@ -438,7 +440,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
               rowKey="id"
               size="small"
               dataSource={menuList}
-              expandable={{ indentSize: 24, expandedRowKeys: expanded ?? tree.expanded, onExpandedRowsChange: keys => setExpanded([...keys]) }}
+              expandable={{ indentSize: 24, expandedRowKeys: expansion.expandedRowKeys, onExpandedRowsChange: expansion.onExpandedRowsChange }}
               pagination={{ pageSize: 20, showSizeChanger: false, showTotal: total => '共 ' + total + ' 项' }}
               scroll={{ x: 980 }}
               loading={loading}

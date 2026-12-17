@@ -493,7 +493,10 @@ function Application() {
       case 'online-links': return <OnlineLinksWorkspace api={api} user={user} permissions={user.permissions} active={active} />;
       case 'reports': case 'dashboards': case 'bulletins': case 'menus': case 'queries': case 'roles': case 'screen-resources': {
         const kinds = { reports: 'report', dashboards: 'dashboard', bulletins: 'bulletin', menus: 'menu', queries: 'query', roles: 'role', 'screen-resources': 'screen' } as const;
-        return <ConfigWorkspace api={api} kind={kinds[pageRoute]} historyScope={state?.settings.serverUrl ? `${state.settings.serverUrl.replace(/\/+$/, '')}:${user.id}` : undefined} onOpenResource={(resource, previewParams) => {
+        return <ConfigWorkspace api={api} kind={kinds[pageRoute]}
+          onManageMenus={accessible.has('menus') ? () => navigate('menus') : undefined}
+          onManagePermissions={accessible.has('menu-permissions') ? () => navigate('menu-permissions') : undefined}
+          historyScope={state?.settings.serverUrl ? `${state.settings.serverUrl.replace(/\/+$/, '')}:${user.id}` : undefined} onOpenResource={(resource, previewParams) => {
           void native('preview_open', { request: { resourceId: resource.id, title: resource.name, draft: resource, params: previewParams } })
             .catch(cause => notification.error({ title: `无法打开「${resource.name}」`, description: errorMessage(cause) }));
         }} />;

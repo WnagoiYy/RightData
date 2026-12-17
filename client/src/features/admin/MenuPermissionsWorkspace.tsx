@@ -1,3 +1,4 @@
+import { useMenuExpansion } from '../../components/MenuExpansion';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App, Button, Checkbox, Grid, Input, Tag, Tooltip, type TableProps } from 'antd';
 import { CaretDownOutlined, CaretRightOutlined, LockOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
@@ -26,7 +27,6 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
   const [roles, setRoles] = useState<Role[]>([]);
   const [catalog, setCatalog] = useState<MenuCatalog>({ items: [] });
   const [drafts, setDrafts] = useState<Drafts>(new Map());
-  const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [search, setSearch] = useState('');
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -55,7 +55,11 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
     pending.current = request;
     return request;
   }, [api]);
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    if (visiblePage && !drafts.size) void load();
+    // Keep unsaved grants when returning to this page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [load, visiblePage]);
 
   const refresh = () => {
     if (!drafts.size) { void load(); return; }
@@ -65,7 +69,8 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
   const original = useMemo(() => new Map(roles.map(role => [role.id, selectedLeaves(rows, role.body, role.id === 'role:administrator')])), [roles, rows]);
   const visible = useMemo(() => filterTree(rows, search.trim().toLowerCase()), [rows, search]);
   const visibleIds = useMemo(() => visible.flatMap(row => row.leaves), [visible]);
-  const expanded = useMemo(() => expandedIds(visible).filter(id => !collapsed.has(id)), [visible, collapsed]);
+  const branches = expandedIds(visible);
+  const expansion = useMenuExpansion(branches, search.trim() ? branches : branches.filter(id => id.startsWith('menu:')));
   const busy = loading || saving;
   const change = (role: Role, ids: string[], checked: boolean) => {
     const initial = original.get(role.id)!;
@@ -151,8 +156,9 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
   return <div className="workspace-stack menu-permission-matrix">
     <div className="toolbar">
       <FilterField label="菜单"><Input.Search allowClear placeholder="查找菜单" aria-label="查找菜单" className="search-input"
-        value={search} onChange={event => { setSearch(event.target.value); setCollapsed(new Set()); }} /></FilterField>
+        value={search} onChange={event => { setSearch(event.target.value); expansion.reset(); }} /></FilterField>
       <div className="toolbar-spacer" />
+      {expansion.toggle}
       <Button aria-label="刷新" icon={<ReloadOutlined />} loading={loading} disabled={saving} onClick={refresh}>刷新</Button>
       <Button type="primary" aria-label="保存权限" icon={<SaveOutlined />} loading={saving} disabled={loading || !drafts.size} onClick={() => void save()}>保存权限</Button>
     </div>
@@ -161,13 +167,8 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
       dataSource={roles.length ? visible : []} pagination={false} scroll={{ x: menuWidth + roles.length * roleWidth }}
       locale={{ emptyText: error && !roles.length ? <ListLoadFailure title="菜单权限加载失败" retry={refresh} /> : roles.length ? '没有匹配的菜单' : '暂无角色，请先在角色管理中创建' }}
       expandable={{
-        expandedRowKeys: expanded, indentSize: narrow ? 12 : 18,
-        onExpand: (open, row) => setCollapsed(previous => {
-          const next = new Set(previous);
-          if (open) next.delete(row.id);
-          else next.add(row.id);
-          return next;
-        }),
+        expandedRowKeys: expansion.expandedRowKeys, indentSize: narrow ? 12 : 18,
+        onExpandedRowsChange: expansion.onExpandedRowsChange,
         expandIcon: ({ expanded: open, record, onExpand }) => record.children
           ? <button type="button" className="menu-expander" aria-label={`${open ? '收起' : '展开'}${record.name}`} aria-expanded={open}
               onClick={event => onExpand(record, event)}>{open ? <CaretDownOutlined /> : <CaretRightOutlined />}</button>

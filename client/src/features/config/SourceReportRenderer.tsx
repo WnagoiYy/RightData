@@ -1,12 +1,12 @@
 import { Failure } from '../../components/Feedback'
 import { ReportFullExport } from './ReportFullExport'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, DatePicker, Empty, Input, InputNumber, message, Modal, Popconfirm, Select, Space, Switch, Table, Tag } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
 import { stableOperation, settleOperation } from '../data/data-utils'
 import { formatError } from './core'
-import { formatReportValue } from './report-format'
+import { formatReportValue, reportColumnWidth } from './report-format'
 import { pageSum, ReportExportButtons } from './ReportRenderer'
 import { ReportFilterBar } from './ReportFilterBar'
 import type { RendererProps } from './resource-ui'
@@ -59,6 +59,18 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const fields = body.fields ?? []
   const bound = (field: ReportField) => Object.prototype.hasOwnProperty.call(result?.boundValues ?? {}, field.fieldName)
   const visible = fields.filter(field => field.isShow)
+  const surface = useRef<HTMLDivElement>(null)
+  const [availableWidth, setAvailableWidth] = useState(0)
+  const hasPercent = visible.some(field => field.widthUnit === '%')
+  useLayoutEffect(() => {
+    const element = surface.current
+    if (!element || !hasPercent) return
+    const measure = () => setAvailableWidth(element.clientWidth)
+    measure()
+    const observer = new ResizeObserver(measure)
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [hasPercent])
   const searchFields = body.canSearch !== false ? fields.filter(field => field.searchType && field.searchType !== '无') : []
   const canExportAll = body.canDownload !== false && !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.export'))
   const canWrite = !preview && !!api
@@ -105,7 +117,8 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   }
   const columns: ColumnsType<Record<string, unknown>> = visible.map(field => ({
     key: field.fieldName, dataIndex: field.fieldName, title: field.labelName, align: field.align,
-    width: field.widthUnit === '%' ? `${field.width}%` : field.width, ellipsis: true,
+    width: Math.round(reportColumnWidth(field, availableWidth)), ellipsis: true,
+    showSorterTooltip: { title: field.labelName },
     sorter: true, sortOrder: sorts?.find(sort => sort.field === field.fieldName)?.direction === 'asc' ? 'ascend' : sorts?.find(sort => sort.field === field.fieldName)?.direction === 'desc' ? 'descend' : null,
     render: (value, _row, index) => {
       const display = field.showType === '复选' ? <Checkbox checked={value === true || value === 1 || value === 'true'} disabled /> : field.showType === '标签' ? <Tag>{String(value ?? '')}</Tag> : formatReportValue(value, field)
@@ -129,7 +142,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       {canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters: activeFilters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}
     </>} />
     <Failure error={error} retry={() => setRevision(current => current + 1)} />
-    <div className="rd-config-data-surface"><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} scroll={{ x: 'max-content' }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
+    <div className="rd-config-data-surface" ref={surface}><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} tableLayout="fixed" scroll={{ x: columns.reduce((total, column) => total + Number(column.width), 0) }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
       if (extra.action === 'paginate') { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50) }
       else if (extra.action === 'sort') { setPage(1); setSorts((Array.isArray(sorter) ? sorter : [sorter]).filter(item => item.order).map(item => ({ field: String(item.field), direction: item.order === 'ascend' ? 'asc' : 'desc' }))) }
     }} summary={currentRows => body.useSummary && currentRows.length > 0 && visible.some(field => field.canSummary) ? <Table.Summary.Row>{visible.map((field, index) => <Table.Summary.Cell key={field.fieldName} index={index}>{field.canSummary ? `合计：${pageSum(currentRows, field)}` : ''}</Table.Summary.Cell>)}{columns.length > visible.length && <Table.Summary.Cell index={visible.length} />}</Table.Summary.Row> : null} /></div>

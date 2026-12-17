@@ -265,6 +265,8 @@ export type ResourcePreviewResponse = {
 }
 
 export type ConfigWorkspaceProps = {
+  onManageMenus?: () => void
+  onManagePermissions?: () => void
   api: ConfigApi
   kind?: WorkspaceKind
   onOpenResource?: (resource: SharedConfig, previewParams: Record<string, unknown>) => void

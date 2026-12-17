@@ -266,7 +266,8 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
         title: column.title || column.key,
         dataIndex: column.key,
         key: column.key,
-        width: column.width,
+        width: column.width || 140,
+        showSorterTooltip: { title: column.title || column.key },
         align: column.align,
         ellipsis: true,
         sorter: { compare: (left, right, order) => compareReportCells(left[column.key], right[column.key], column, order), multiple: sortIndex < 0 ? 1 : sorts.length - sortIndex + 1 },
@@ -329,7 +330,7 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
     <div className="rd-config-data-surface">
       {!result ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="执行查询后显示数据" /> : <WorkspaceTable
         size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result.rows}
-        pagination={{ pageSize: Math.max(1, body.pageSize ?? 20), hideOnSinglePage: true, showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }} scroll={{ x: 'max-content' }}
+        pagination={{ pageSize: Math.max(1, body.pageSize ?? 20), hideOnSinglePage: true, showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }} tableLayout="fixed" scroll={{ x: columns.reduce((total, column) => total + Number(column.width), 0) }}
         summary={(currentRows) => <>
           {hasSummaries ? <Table.Summary.Row>{visibleColumns.map((column, index) => <Table.Summary.Cell key={column.key} index={index}>{column.summary ? `当前页${summaryLabel(column.summary)}：${summaryValue(currentRows, column)}` : ''}</Table.Summary.Cell>)}{columns.length > visibleColumns.length ? <Table.Summary.Cell index={visibleColumns.length} /> : null}</Table.Summary.Row> : null}
           <Table.Summary.Row><Table.Summary.Cell index={0} colSpan={columns.length}>当前页 {currentRows.length} 条 · 已加载 {result.rows.length} 条 · 查询总数 {result.total} 条{fullResult ? ' · 全量结果' : ''}</Table.Summary.Cell></Table.Summary.Row>

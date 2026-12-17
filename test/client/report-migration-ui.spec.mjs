@@ -45,6 +45,7 @@ test('主内容区报表配置读取字段、保存能力并预览精确整数',
   await page.locator('.ant-select-item-option-content').getByText('金额 ↓', { exact: true }).click();
   await editor.getByRole('button', { name: '保存', exact: true }).click();
   await expect.poll(() => [...control.configs.values()].find(item => item.name === '迁移报表')?.version).toBe(1);
+  await page.getByRole('button', { name: '留在当前页' }).click();
   const saved = [...control.configs.values()].find(item => item.name === '迁移报表');
   expect(saved.body.source).toEqual({ datasetId: 'rights-db', table: '权益明细' });
   expect(saved.body.fields.find(field => field.fieldName === '金额').canEdit).toBe(true);
@@ -113,6 +114,7 @@ test('同步表结构保留草稿、字段顺序、嵌套过滤、排序及数�
   await sync.click();
   await expect(page.getByText('表结构已是最新')).toBeVisible();
   await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await page.getByRole('button', { name: '留在当前页' }).click();
   const saved = () => control.configs.get('daily-report');
   await expect.poll(() => saved().body.fields.length).toBe(3);
   expect(saved().body).toMatchObject({ ...rules, fields: [{ ...field('产品'), labelName: '业务产品' }, field('地市'), { fieldName: '数量', isShow: false, dataType: 'INTEGER' }] });
@@ -148,4 +150,59 @@ test('新建报表切换数据表时只更新自动填写的名称', async ({ pa
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(name).toHaveValue(index === 2 ? '手动命名' : table);
   }
+});
+
+test('长表头省略并展示完整名称，缩放和横向滚动后仍与数据对齐', async ({ page }) => {
+  await page.setViewportSize({ width: 1240, height: 720 });
+  const control = await installNativeMock(page);
+  const labels = ['地市ID', '地市', '黔心系会员日新增', '黔心系会员月累计新增', '黔心系会员日退订',
+    '黔心系会员月累计退订', '黔心系会员当日在订', '黔心系会员当月累计在订', '黔心系会员当月累计办理'];
+  control.configs.get('daily-report').body = {
+    enabled: true, definitionIds: [], source: { datasetId: 'rights-db', table: '权益明细' },
+    pageSize: 50, canSearch: true, canEdit: true, canDelete: true,
+    fields: labels.map((labelName, i) => ({
+      fieldName: '列' + i, labelName, dataType: 'VARCHAR', isShow: true, align: 'left',
+      width: i === 1 ? 12 : 140, widthUnit: i === 1 ? '%' : 'px', showType: '文本', searchType: '无',
+    })),
+  };
+  control.rows = Array.from({ length: 40 }, () => Object.fromEntries(labels.map((_, i) => ['列' + i, String(i + 1)])));
+  control.rowTokens = control.rows.map((_, i) => 'token-' + i);
+  await page.goto('/#resource:daily-menu');
+  const table = page.locator('.rd-report-runtime .workspace-table');
+  const body = table.locator('.ant-table-body');
+  await expect(body.locator('.ant-table-row').first()).toBeVisible();
+  const aligned = async (checkWidths = true) => {
+    await expect.poll(() => table.evaluate((root, checkWidths) => {
+      const headers = [...root.querySelectorAll('.ant-table-header th:not(.ant-table-cell-scrollbar)')];
+      const cells = [...root.querySelector('.ant-table-row').children];
+      const width = root.closest('.rd-config-data-surface').clientWidth;
+      return headers.length === cells.length && cells.length === 10 && cells.every((cell, i) => {
+        const h = headers[i].getBoundingClientRect(), c = cell.getBoundingClientRect();
+        return Math.abs(h.left - c.left) < 1 && Math.abs(h.right - c.right) < 1 &&
+          (!checkWidths || Math.abs(c.width - (i === 1 ? Math.round(width * 0.12) : i === 9 ? 120 : 140)) < 1);
+      });
+    }, checkWidths)).toBe(true);
+  };
+  await aligned();
+  const title = table.locator('.ant-table-column-title').nth(3);
+  await expect(title).toHaveCSS('text-overflow', 'ellipsis');
+  expect(await title.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+  await title.hover();
+  await expect(page.getByRole('tooltip')).toHaveText(labels[3]);
+  await page.mouse.move(0, 0);
+  for (const width of [1240, 980]) {
+    await page.setViewportSize({ width, height: 720 });
+    for (const fraction of [0.5, 1, 0]) {
+      const left = await body.evaluate((el, f) => {
+        el.scrollLeft = (el.scrollWidth - el.clientWidth) * f;
+        return el.scrollLeft;
+      }, fraction);
+      if (fraction) expect(left).toBeGreaterThan(0);
+      await expect.poll(() => table.locator('.ant-table-header').evaluate(el => el.scrollLeft)).toBe(left);
+      await aligned();
+    }
+  }
+  await page.setViewportSize({ width: 1920, height: 900 });
+  await expect.poll(() => body.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await aligned(false);
 });

@@ -57,7 +57,7 @@ test('迁移编辑器与真实服务联调：报表维护和全量导出、看�
     await editor.getByRole('checkbox', { name: 'amount 可编辑', exact: true }).check();
     await editor.getByRole('checkbox', { name: 'amount 可汇总', exact: true }).check();
     await editor.getByRole('button', { name: '保存', exact: true }).click();
-    await expect(page.getByText('配置已保存', { exact: true })).toBeVisible();
+    await page.getByRole('button', { name: '留在当前页' }).click();
     const report = (await api('/api/v1/configs')).items.find(item => item.name === `${prefix}-report`);
     expect(report).toBeTruthy(); ids.push(report.id);
     const directory = await save('menu', 'directory', { enabled: true, permissions: [], parentId: '', resourceId: '', resourceKind: '', order: 1 });
