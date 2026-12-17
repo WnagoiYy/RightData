@@ -14,7 +14,7 @@ import { listen } from '@tauri-apps/api/event';
 import { api, errorMessage, hasPermission, native, type TransportState, type User } from './lib/api';
 import { beginStartup } from './lib/startup';
 import { ActivePage, AccountOverlay } from './lib/page-visibility';
-import { resourceLabel, groupDynamicMenus, allowedPages, isPrimaryPage, navGroups, pages, primaryPages, systemPageLabel, systemSettingsLabel, type DynamicMenu, type MenuResponse, type SystemMenu, type PageKey } from './lib/navigation';
+import { resourceLabel, groupDynamicMenus, allowedPages, isPrimaryPage, navGroups, pages, primaryPages, systemPageLabel, type DynamicMenu, type MenuResponse, type SystemMenu, type PageKey } from './lib/navigation';
 import type { PasswordValues } from './components/PasswordDialog';
 import { Failure } from './components/Feedback';
 import { useDacpFeedback } from './features/dacp/useDacpFeedback';
@@ -61,7 +61,7 @@ const UpdateDialog = lazy(() => import('./components/UpdateDialog').then(module 
 // Only prepare local page code. Permission checks, API calls and workspace
 // state still belong to the mounted route.
 const pageModules: Record<PageKey, { preload: () => Promise<unknown> } | undefined> = {
-  'system-settings': SystemSettingsPage, todos: PersonalTodos, knowledge: Collaboration, tasks: Collaboration, feedback: Collaboration, 'menu-requests': Collaboration, overview: undefined, screens: ScreenGallery, development: Development, 'collection-log': Development, collector: CollectorWorkspace, 'collector-log': WorkflowLogs,
+  todos: PersonalTodos, knowledge: Collaboration, tasks: Collaboration, feedback: Collaboration, 'menu-requests': Collaboration, overview: undefined, screens: ScreenGallery, development: Development, 'collection-log': Development, collector: CollectorWorkspace, 'collector-log': WorkflowLogs,
   data: DataWorkspace, 'table-info': TableInfoWorkspace, dacp: DacpWorkspace, import: ImportWorkspace,
   databases: DatabaseWorkspace, users: UsersWorkspace,
   'user-roles': UserRolesWorkspace, 'menu-permissions': MenuPermissionsWorkspace, connections: ConnectionsWorkspace,
@@ -160,6 +160,7 @@ function Application() {
   const [systemMenus, setSystemMenus] = useState<SystemMenu[]>();
   const [menusLoaded, setMenusLoaded] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [systemSettingsOpen, setSystemSettingsOpen] = useState(false);
   const [runtimeOpen, setRuntimeOpen] = useState(false);
   const [runtime, setRuntime] = useState<{version?:string;loaded?:string[];path?:string;error?:string}>({});
   const [profileOpen, setProfileOpen] = useState(false);
@@ -184,7 +185,7 @@ function Application() {
     const proceed = () => { preparePage(next); window.location.hash = encodeURIComponent(next); setRoute(next); setDrawer(false); };
     if (next === readRoute() || window.dispatchEvent(new CustomEvent('rightdata:before-navigate', { cancelable: true, detail: { proceed } }))) proceed();
   }, []);
-  const clearSession = useCallback(() => { requestedScreen.current = undefined; contextRequest.current++; contextPending.current = undefined; userRef.current = undefined; setUser(undefined); setMenus([]); setSystemMenus(undefined); setMenusLoaded(false); setKeptRoutes([]); setSearchOpen(false); setProfileOpen(false); setContextError(undefined); setRevision(value => value + 1); setPasswordOpen(false); navigate('overview'); }, [navigate]);
+  const clearSession = useCallback(() => { requestedScreen.current = undefined; contextRequest.current++; contextPending.current = undefined; userRef.current = undefined; setUser(undefined); setMenus([]); setSystemMenus(undefined); setMenusLoaded(false); setKeptRoutes([]); setSearchOpen(false); setProfileOpen(false); setSystemSettingsOpen(false); setContextError(undefined); setRevision(value => value + 1); setPasswordOpen(false); navigate('overview'); }, [navigate]);
   useEffect(() => {
     const resize = () => setMobile(window.innerWidth < 900);
     const change = () => setRoute(readRoute());
@@ -340,7 +341,6 @@ function Application() {
     });
     return () => timers.forEach(timer => window.clearTimeout(timer));
   }, [previewId, user?.id, menusLoaded, warmDacp, warmOnline]);
-  const settingsLabel = menusLoaded && user ? systemSettingsLabel(user, systemMenus) : undefined;
 
   const resources = useMemo(() => new Map(menus.filter(menu => menu.resourceId).map(menu => [menu.id, menu])), [menus]);
   const agentAllowed = menusLoaded && systemMenus?.some(item => item.page === 'agent' && item.id === 'page:agent');
@@ -459,7 +459,6 @@ function Application() {
     switch (pageRoute) {
       case 'todos': return <PersonalTodos active={active} />;
       case 'knowledge': case 'tasks': case 'feedback': case 'menu-requests': return <Collaboration api={api} page={pageRoute} user={user} />;
-      case 'system-settings': return <SystemSettingsPage />;
       case 'overview': return <Overview api={api} menus={menus} preparePage={preparePage} reserveAssistantSpace={agentAllowed} navigate={navigate} openScreen={id => { requestedScreen.current = id; navigate('screens'); }} />;
       case 'screens': return <ScreenGallery api={api} permissions={user.permissions} requestedScreen={requestedScreen} />;
       case 'data': return <DataWorkspace {...props} />;
@@ -527,7 +526,7 @@ function Application() {
             ...(canDevelop ? [{ key: 'runtime', label: '运行组件', icon: <SettingOutlined /> }] : []),
             { key: 'profile', label: '个人资料', icon: <UserOutlined /> },
             { key: 'connection', label: '连接设置', icon: <ApiOutlined /> },
-            ...(settingsLabel ? [{ key: 'system-settings', label: settingsLabel, icon: <SettingOutlined /> }] : []),
+            { key: 'system-settings', label: '系统设置', icon: <SettingOutlined /> },
             { key: 'password', label: '修改密码', icon: <LockOutlined /> },
             { key: 'updates', label: '检查更新', icon: <SyncOutlined /> },
             { type: 'divider' },
@@ -537,7 +536,7 @@ function Application() {
             if (key === 'runtime') setRuntimeOpen(true);
             else if (key === 'profile') setProfileOpen(true);
             else if (key === 'connection') openConnectionSettings();
-            else if (key === 'system-settings') navigate('system-settings');
+            else if (key === 'system-settings') setSystemSettingsOpen(true);
             else if (key === 'updates') setUpdatesOpen(true);
             else if (key === 'password') setPasswordOpen(true);
             else if (key === 'logout') void logout();
@@ -547,7 +546,7 @@ function Application() {
       <ConfigProvider theme={contentTheme}>
         <Layout.Content className={`app-content${route === 'dacp' ? ' dacp-content' : ''}`} style={contentTypography}>
           {loginFailure}
-          <AccountOverlay.Provider value={drawer || searchOpen || runtimeOpen || profileOpen || settingsOpen || passwordOpen || updatesOpen}>
+          <AccountOverlay.Provider value={drawer || searchOpen || runtimeOpen || systemSettingsOpen || profileOpen || settingsOpen || passwordOpen || updatesOpen}>
             {!contextBlocked && visibleRoutes.map(pageRoute => <WorkspacePage key={pageRoute} pageRoute={pageRoute} active={pageRoute === route} revision={revision} renderRoute={renderRoute} />)}
           </AccountOverlay.Provider>
         </Layout.Content>
@@ -563,6 +562,9 @@ function Application() {
           else navigate('screens');
         } else navigate('resource:' + item.id);
       }} />}
+    {systemSettingsOpen && user && <Modal open centered title="系统设置" width={820} footer={null} onCancel={() => setSystemSettingsOpen(false)}>
+      <SystemSettingsPage />
+    </Modal>}
     {runtimeOpen && <Modal open title="运行组件" centered onCancel={() => setRuntimeOpen(false)} footer={null}>
       {runtime.error ? <Space>{runtime.error}<Button onClick={loadRuntime}>重试</Button></Space> : !runtime.version ? <span>正在准备 DuckDB 和扩展…</span> :
         <div style={{display:'grid',gap:12}}><strong>DuckDB　v{runtime.version}</strong>{runtime.loaded?.map(file => <span key={file}>{file}　已加载</span>)}<Input readOnly value={runtime.path} aria-label="组件目录" /><Button onClick={loadRuntime}>重新加载</Button></div>}

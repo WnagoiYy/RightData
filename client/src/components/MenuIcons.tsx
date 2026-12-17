@@ -11,7 +11,6 @@ import type { PageKey, DynamicMenu } from '../lib/navigation';
 import type { ResourceKind } from '../features/config/types';
 
 const pageIcons: Record<PageKey, typeof HomeOutlined> = {
-  'system-settings': SettingOutlined,
   overview: HomeOutlined,
   screens: DesktopOutlined,
   todos: CheckCircleOutlined,

@@ -1,6 +1,6 @@
 .rd-system-settings {
   container-type: inline-size;
-  height: 100%;
+  max-height: min(680px, 100dvh - 150px);
   min-height: 0;
   overflow: auto;
   display: grid;

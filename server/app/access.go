@@ -48,7 +48,6 @@ var permissionPages = []PermissionMenu{
 	{ID: "page:development", Name: "数据开发", ParentID: "group:data-management", Permissions: []string{"data.write", "data.read"}},
 	{ID: "page:databases", Name: "数据库运维", ParentID: "group:data-management", Permissions: []string{"datasets.manage"}},
 	{ID: "page:collector", Name: "流程开发", ParentID: "group:data-management", Permissions: []string{"data.write"}},
-	{ID: "page:system-settings", Name: "系统设置", ParentID: "group:config", Permissions: []string{"config.write"}},
 	{ID: "page:access-log", Name: "访问日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:relay-log", Name: "中转日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:query-log", Name: "查询日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},

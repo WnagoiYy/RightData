@@ -41,7 +41,7 @@ CI 固定使用已验证的 Rust 1.99.1。网络服务缓存放在 `client/netwo
 
 在 Windows 项目根目录执行 `./deploy/release-and-deploy.ps1` 可构建 x64 安装包和 Linux ARM64 服务端包，部署到手机并通过 EasyTier 核对运行版本，然后推送已审查的发布提交及版本标签。执行前需在发布检出目录提交同版本源码。只打包及部署本地端时使用 `-LocalOnly`。
 
-推送后，GitHub Actions 把三个客户端安装包、两个 Mac 自动更新包和三个服务端包通过 HTTPS 上传到 `39.106.128.14`。镜像按可信发布公钥校验全部包及签名，再切换 `/rightdata-updates/current/`，历史版本仍按 `/rightdata-updates/releases/v<version>/` 提供。脚本等待工作流结束并核对线上清单。`-MirrorOnly` 只等待并核对已有标签的镜像。上传失败时重新运行 GitHub Actions 中失败的任务。
+推送后，GitHub Actions 把三个客户端安装包、两个 Mac 自动更新包和三个服务端包通过 HTTPS 上传到 `39.106.128.14`。镜像按可信发布公钥校验全部包及签名，再切换 `/rightdata-updates/current/`，成功后仅保留当前版和上一版，上一版按 `/rightdata-updates/releases/v<version>/` 提供。更早版本可从 GitHub Releases 下载。脚本等待工作流结束并核对线上清单。`-MirrorOnly` 只等待并核对已有标签的镜像。上传失败时重新运行 GitHub Actions 中失败的任务。
 
 镜像上传任务使用仓库 Secret `RIGHTDATA_MIRROR_UPLOAD_TOKEN`。服务端使用同一令牌，令牌只授权上传镜像。一次性安装入口为 `install-mirror-http.sh`，安装目录需同时提供 `mirror-server.mjs`、`mirror-files.mjs`、`update-public-key.pub` 和权限受限的 `upload.token`。公网通过 OpenResty 的 HTTPS 路径访问，上传服务监听本机回环接口。
 

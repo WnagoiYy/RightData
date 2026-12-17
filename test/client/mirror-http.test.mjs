@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { spawn } from 'node:child_process';
 import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
-import { mkdir, mkdtemp, readlink, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readlink, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -40,9 +40,13 @@ test('HTTPS mirror backend authorizes writes, verifies every asset and activates
       await delay(50);
     }
     const files = mirrorFiles(version);
+    const releases = join(root, 'releases');
+    const prior = ['archive', 'v0.1.10', 'v0.1.12', 'v0.1.9'];
+    for (const name of prior) await mkdir(join(releases, name));
     assert.equal((await put(files[0].packageName, 'ignored', {})).status, 401);
     assert.equal((await put('unlisted.exe', 'ignored')).status, 404);
     assert.equal((await activate(version)).status, 422);
+    assert.deepEqual((await readdir(releases)).sort(), prior);
     await assert.rejects(readlink(join(root, 'current')), { code: 'ENOENT' });
 
     for (const file of files) {
@@ -69,6 +73,7 @@ test('HTTPS mirror backend authorizes writes, verifies every asset and activates
     await assert.rejects(readlink(join(root, 'current')), { code: 'ENOENT' });
     assert.equal((await put(files[0].packageName, files[0].packageName)).status, 200);
     assert.equal((await activate(version)).status, 200);
+    assert.deepEqual((await readdir(releases)).sort(), ['archive', 'v0.1.10', 'v0.1.11', 'v0.1.12']);
     assert.equal((await readlink(join(root, 'current'))).replaceAll('\\', '/'), `releases/v${version}`);
     assert.equal((await put(files[0].packageName, 'replacement')).status, 200);
     assert.equal((await activate(version)).status, 200);

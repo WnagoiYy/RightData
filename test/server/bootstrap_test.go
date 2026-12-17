@@ -223,14 +223,14 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 	if len(adminMenus.Items) != 0 {
 		t.Fatalf("hidden example menus leaked into dynamic navigation: %#v", adminMenus.Items)
 	}
-	for _, required := range []string{"group:config", "page:overview", "page:screens", "page:screen-resources", "page:system-settings"} {
+	for _, required := range []string{"group:config", "page:overview", "page:screens", "page:screen-resources", "page:todos"} {
 		if !slices.Contains(bootstrapIDs(adminMenus.SystemItems), required) {
 			t.Fatalf("administrator navigation is missing %s: %#v", required, adminMenus.SystemItems)
 		}
 	}
 	for _, item := range adminMenus.SystemItems {
-		if item.ID == "page:system-settings" && (item.Hidden || item.Name != "系统设置") {
-			t.Fatalf("expected settings to be visible in the sidebar: %#v", item)
+		if item.ID == "page:system-settings" {
+			t.Fatalf("unexpected local settings in the sidebar: %#v", item)
 		}
 		if (item.ID == "page:overview" || item.ID == "page:screens") && item.ParentID != "" {
 			t.Fatalf("expected a top-level menu: %#v", item)
@@ -484,6 +484,15 @@ func TestRestartPreservesEditedMenuAndRejectsOldSchema(t *testing.T) {
 	if _, err = a.DB.Exec("UPDATE configs SET name='系统管理',version=7 WHERE id='group:admin'"); err != nil {
 		t.Fatal(err)
 	}
+	for _, query := range []string{
+		"DROP TABLE personal_todos", "DROP TABLE personal_todo_files",
+		"UPDATE configs SET id='page:system-settings' WHERE id='page:todos'",
+		`UPDATE configs SET body=replace(body,'page:todos','page:system-settings') WHERE kind='role'`,
+	} {
+		if _, err = a.DB.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err = a.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -492,8 +501,35 @@ func TestRestartPreservesEditedMenuAndRejectsOldSchema(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := bootstrapConfig(t, a, "group:admin", nil)
+	var ordinary bootstrapRolePolicy
+	bootstrapConfig(t, a, "role:user", &ordinary)
+	if !slices.Contains(ordinary.MenuIDs, "page:todos") || slices.Contains(ordinary.MenuIDs, "page:system-settings") {
+		t.Fatal(ordinary.MenuIDs)
+	}
+	bootstrapConfig(t, a, "page:todos", nil)
+	for _, table := range []string{"personal_todos", "personal_todo_files"} {
+		var count int
+		if err = a.DB.QueryRow("SELECT count(*) FROM " + table).Scan(&count); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if item.Name != "系统管理" || item.Version != 7 {
 		t.Error("重启改写了用户菜单")
+	}
+	// A later explicit revocation must survive subsequent restarts.
+	if _, err = a.DB.Exec(`UPDATE configs SET body='{"enabled":true,"menuIds":["page:overview"]}' WHERE id='role:user'`); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Close(); err != nil {
+		t.Fatal(err)
+	}
+	a, err = app.Open(ctx, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bootstrapConfig(t, a, "role:user", &ordinary)
+	if !slices.Equal(ordinary.MenuIDs, []string{"page:overview"}) {
+		t.Fatal("重启覆盖了已调整的普通用户菜单权限")
 	}
 	if _, err = a.DB.Exec("UPDATE metadata SET value='1' WHERE key='schema_version'"); err != nil {
 		t.Fatal(err)

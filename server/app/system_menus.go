@@ -51,6 +51,81 @@ func systemMenuDefinition(id string) (menuRecord, bool) {
 	return menuRecord{}, false
 }
 
+// A restored system database can predate a built-in page even at the same schema version.
+func (a *App) syncBuiltinMenus(ctx context.Context) error {
+	tx, err := a.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, ddl := range []string{todoSchema, todoFileSchema} {
+		if _, err = tx.ExecContext(ctx, ddl); err != nil {
+			return err
+		}
+	}
+	var hasTodos, hasSettings bool
+	if err = tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM configs WHERE id='page:todos'),
+		EXISTS(SELECT 1 FROM configs WHERE id='page:system-settings')`).Scan(&hasTodos, &hasSettings); err != nil {
+		return err
+	}
+	if hasTodos && !hasSettings {
+		return tx.Commit()
+	}
+	var owner string
+	if err = tx.QueryRowContext(ctx, "SELECT id FROM users ORDER BY created_at,id LIMIT 1").Scan(&owner); err != nil {
+		return err
+	}
+	if err = initializeSystemMenus(ctx, tx, owner); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, "DELETE FROM configs WHERE kind='menu' AND id='page:system-settings'"); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, "SELECT id,body FROM configs WHERE kind='role'")
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	updates := map[string]string{}
+	for rows.Next() {
+		var id, raw string
+		if err = rows.Scan(&id, &raw); err != nil {
+			return err
+		}
+		var body map[string]json.RawMessage
+		var ids []string
+		if json.Unmarshal([]byte(raw), &body) != nil || json.Unmarshal(body["menuIds"], &ids) != nil || ids == nil {
+			continue
+		}
+		before := slices.Clone(ids)
+		ids = slices.DeleteFunc(ids, func(v string) bool { return v == "page:system-settings" })
+		if !hasTodos && (id == "role:user" || id == "role:administrator") && !slices.Contains(ids, "page:todos") {
+			ids = append(ids, "page:todos")
+		}
+		if slices.Equal(before, ids) {
+			continue
+		}
+		body["menuIds"], _ = json.Marshal(ids)
+		encoded, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		updates[id] = string(encoded)
+	}
+	if err = rows.Err(); err != nil {
+		return err
+	}
+	for id, body := range updates {
+		if _, err = tx.ExecContext(ctx, "UPDATE configs SET body=?,version=version+1,updated_at=? WHERE id=?", body, time.Now().UTC(), id); err != nil {
+			return err
+		}
+	}
+	if err = bumpAuthorization(ctx, tx); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func initializeSystemMenus(ctx context.Context, tx *sql.Tx, ownerID string) error {
 	var missing, names, bodies []any
 	for _, item := range systemMenuCatalog {

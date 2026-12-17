@@ -1,6 +1,6 @@
 import { createHash, createPublicKey, randomUUID, timingSafeEqual, verify } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, readFile, readlink, rename, rm, stat, symlink } from 'node:fs/promises';
+import { mkdir, readdir, readFile, readlink, rename, rm, stat, symlink } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -68,6 +68,19 @@ async function verifyFiles(directory, version, files) {
   }
 }
 
+async function pruneReleases(version) {
+  const older = (await readdir(releases, { withFileTypes: true }))
+    .filter(entry => entry.isDirectory() && /^v\d{1,6}\.\d{1,6}\.\d{1,6}$/.test(entry.name))
+    .map(entry => entry.name.slice(1))
+    .filter(candidate => compareVersion(candidate, version) < 0)
+    .sort((a, b) => compareVersion(b, a));
+  for (const candidate of older.slice(1)) {
+    const active = await readlink(join(root, 'current'));
+    if (active.replaceAll('\\', '/') !== `releases/v${version}`) return;
+    await rm(join(releases, `v${candidate}`), { recursive: true });
+  }
+}
+
 async function activate(version, files, staging, release) {
   const current = join(root, 'current');
   const active = await readlink(current).catch(error => {
@@ -114,8 +127,10 @@ const service = createServer({ requestTimeout: 900_000 }, async (request, respon
     if (activating) return reply(response, 409, 'activation_in_progress');
     activating = true;
     try {
-      if (await activate(version, files, staging, release)) return reply(response, 200, 'active');
-      return reply(response, 409, 'version_conflict');
+      if (!await activate(version, files, staging, release)) return reply(response, 409, 'version_conflict');
+      // The release is already live. Retry cleanup on the next successful activation.
+      await pruneReleases(version).catch(error => console.error('Mirror cleanup failed:', error.message));
+      return reply(response, 200, 'active');
     } catch (error) {
       console.error(`v${version} activation failed: ${error.message}`);
       return reply(response, 422, 'invalid_release');

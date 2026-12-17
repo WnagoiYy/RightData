@@ -28,15 +28,25 @@ test('personal todos persist and remain usable in compact windows', async ({ pag
   } else {
     control.backendRequest = async (input) => {
       if (input.path.includes('/todos') && input.body) board = { ...input.body.board, version: board.version + 1 };
-      const data = input.path.includes('/todos')
+      const navigation = { items: [], systemItems: [
+        { id: 'page:overview', name: '系统概览', page: 'overview', system: true },
+        { id: 'group:collaboration', name: '协作事务', system: true },
+        { id: 'page:todos', name: '个人待办', parentId: 'group:collaboration', page: 'todos', system: true },
+      ] };
+      const data = input.path.endsWith('/overview')
+        ? { counts: { connections: 0, reports: 0, users: 1, dashboards: 0, bulletins: 0, screens: 0 }, days: [], items: [] }
+        : input.path.includes('/todos')
         ? board
         : input.path.endsWith('/me')
-          ? { ...control.user, navigation: { items: [] } }
-          : { items: [] };
+          ? { ...control.user, navigation }
+          : input.path.endsWith('/menus') ? navigation : { items: [] };
       return { status: 200, data: { code: 'ok', data }, headers: {} };
     };
   }
-  await page.goto('/#todos');
+  await page.goto('/#overview');
+  await page.locator('.side-menu').getByText('协作事务', { exact: true }).click();
+  await page.locator('.side-menu').getByText('个人待办', { exact: true }).click();
+  await expect(page).toHaveURL(/#todos$/);
   const area = page.locator('.td-board');
   const add = async (text) => {
     await area.getByPlaceholder('添加任务').fill(text);

@@ -368,7 +368,10 @@ func checkSchema(ctx context.Context, db *sql.DB) error {
 
 func (a *App) initializeSchema(ctx context.Context, firstStartup bool) error {
 	if !firstStartup {
-		return checkSchema(ctx, a.DB)
+		if err := checkSchema(ctx, a.DB); err != nil {
+			return err
+		}
+		return a.syncBuiltinMenus(ctx)
 	}
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {

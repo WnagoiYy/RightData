@@ -32,7 +32,7 @@ Requires=docker.service
 After=docker.service
 
 [Service]
-ExecStart=/usr/bin/docker run --rm --name rightdata-mirror-upload --network host --user $uid:$gid --read-only --cap-drop ALL --security-opt no-new-privileges -v $runtime:/app:ro -v $root:/mirror -e RIGHTDATA_MIRROR_ROOT=/mirror -e RIGHTDATA_MIRROR_URL=https://39.106.128.14/rightdata-updates -e RIGHTDATA_MIRROR_TOKEN_FILE=/app/upload.token -e RIGHTDATA_MIRROR_KEY_FILE=/app/update-public-key.pub $image node /app/mirror-server.mjs
+ExecStart=/usr/bin/docker run --rm --name rightdata-mirror-upload --log-opt max-size=10m --log-opt max-file=3 --network host --user $uid:$gid --read-only --cap-drop ALL --security-opt no-new-privileges -v $runtime:/app:ro -v $root:/mirror -e RIGHTDATA_MIRROR_ROOT=/mirror -e RIGHTDATA_MIRROR_URL=https://39.106.128.14/rightdata-updates -e RIGHTDATA_MIRROR_TOKEN_FILE=/app/upload.token -e RIGHTDATA_MIRROR_KEY_FILE=/app/update-public-key.pub $image node /app/mirror-server.mjs
 ExecStop=/usr/bin/docker stop rightdata-mirror-upload
 Restart=on-failure
 RestartSec=3

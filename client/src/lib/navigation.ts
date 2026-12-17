@@ -1,7 +1,7 @@
 import type { User } from './api';
 import { hasPermission } from './api';
 
-export type PageKey = 'system-settings' | 'todos' | 'knowledge' | 'tasks' | 'feedback' | 'menu-requests' | 'overview' | 'screens' | 'screen-resources' | 'users' | 'roles' | 'user-roles' | 'menu-permissions' | 'connections' | 'reports' | 'dashboards' | 'menus' | 'bulletins' | 'queries' | 'files' | 'mcp' | 'docs' | 'online-links' | 'data' | 'table-info' | 'dacp' | 'import' | 'databases' | 'development' | 'collection-log' | 'collector' | 'access-log' | 'relay-log' | 'query-log' | 'import-log' | 'export-log' | 'collector-log';
+export type PageKey = 'todos' | 'knowledge' | 'tasks' | 'feedback' | 'menu-requests' | 'overview' | 'screens' | 'screen-resources' | 'users' | 'roles' | 'user-roles' | 'menu-permissions' | 'connections' | 'reports' | 'dashboards' | 'menus' | 'bulletins' | 'queries' | 'files' | 'mcp' | 'docs' | 'online-links' | 'data' | 'table-info' | 'dacp' | 'import' | 'databases' | 'development' | 'collection-log' | 'collector' | 'access-log' | 'relay-log' | 'query-log' | 'import-log' | 'export-log' | 'collector-log';
 export type NavEntry = { key: PageKey; label: string; permission?: string };
 export const primaryPages: NavEntry[] = [
   { key: 'overview', label: '系统概览' },
@@ -20,7 +20,6 @@ export const navGroups: { key: string; label: string; groups: { key: string; lab
       { key: 'reports', label: '报表配置', permission: 'config.write' },
       { key: 'dashboards', label: '看板管理', permission: 'config.write' },
       { key: 'bulletins', label: '通报配置', permission: 'config.write' },
-      { key: 'system-settings', label: '系统设置', permission: 'config.write' },
     ] },
   ] },
   { key: 'development', label: '开发与运维', groups: [
@@ -45,16 +44,6 @@ export type SystemMenu = { id: string; name: string; parentId?: string; order?: 
 export type MenuResponse = { items: DynamicMenu[]; systemItems?: SystemMenu[] };
 export function systemPageLabel(page: string | undefined, fallback: string) {
   return page === 'collector' ? '流程开发' : page === 'collector-log' ? '流程日志' : fallback;
-}
-export function systemSettingsLabel(user: User, systemItems?: SystemMenu[]) {
-  if (systemItems !== undefined) {
-    const item = systemItems.find(entry => entry.id === 'page:system-settings' && entry.page === 'system-settings');
-    if (!item) return undefined;
-    return item.name === '系统配置' ? '系统设置' : item.name;
-  }
-  const granted = hasPermission(user.permissions, 'config.write') &&
-    (!user.menuIds || hasPermission(user.permissions, '*') || user.menuIds.includes('page:system-settings'));
-  return granted ? '系统设置' : undefined;
 }
 export function allowedPages(user: User, systemItems?: SystemMenu[]) {
   if (systemItems !== undefined) return systemItems.flatMap(item => {

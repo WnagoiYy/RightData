@@ -9,14 +9,14 @@ async function openSettings(page) {
   return dialog;
 }
 
-test('侧栏打开系统设置内容页，支持自动保存和窄窗口滚动', async ({ page }) => {
+test('头像打开系统设置弹窗，支持自动保存和窄窗口滚动', async ({ page }) => {
   const control = await installNativeMock(page);
   control.environment = Object.fromEntries(Array.from({ length: 16 }, (_, i) => ['WORKFLOW_DATABASE_CONNECTION_' + i, 'mock']));
   await page.goto('/#reports');
-  await page.locator('.side-menu').getByText('系统设置',{exact:true}).click();
-  const settings=page.locator('.rd-system-settings:visible');
-  await expect(page).toHaveURL(/#system-settings$/);
-  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await expect(page.locator('.side-menu')).not.toContainText('系统设置');
+  const settings = await openSettings(page);
+  await expect(page).toHaveURL(/#reports$/);
+  await expect(page.getByRole('dialog', { name: '系统设置' })).toBeVisible();
   await expect(settings.getByRole('heading', { level: 3 })).toHaveText(['Python 环境', 'AI 接口', '环境变量']);
   const fields = settings.locator('.rd-settings-fields > label');
   const rows = () => fields.evaluateAll(items => new Set(items.map(item => item.getBoundingClientRect().top)).size);
@@ -26,7 +26,7 @@ test('侧栏打开系统设置内容页，支持自动保存和窄窗口滚动',
   await path.press('Tab');
   await expect.poll(() => control.pythonPath).toBe('C:/tools/python.exe');
   expect(control.requests.some(item => item.command === 'ai_settings_save')).toBe(false);
-  await page.locator('.side-menu').getByText('报表配置',{exact:true}).click();
+  await page.locator('.ant-modal-close:visible').click();
   await expect(settings).toHaveCount(0);
   await expect(page.locator('.ant-breadcrumb')).toContainText('报表配置');
   await openSettings(page);
@@ -41,62 +41,42 @@ test('侧栏打开系统设置内容页，支持自动保存和窄窗口滚动',
   }
 });
 
-test('直接打开设置页，菜单授权撤销后入口和页面同时消失', async ({ page }) => {
-  const control = await installNativeMock(page);
-  control.systemItems = [
-    { id: 'page:overview', page: 'overview', name: '系统概览' },
-    { id: 'group:config', name: '应用配置' },
-    { id: 'page:system-settings', page: 'system-settings', name: '系统设置', parentId: 'group:config', hidden: true },
-  ];
-  await page.goto('/#system-settings');
-  await expect(page.locator('.rd-system-settings:visible')).toBeVisible();
-  await expect(page).toHaveURL(/#system-settings$/);
-  await expect(page.locator('.side-menu')).not.toContainText('应用配置');
-
-  control.systemItems.pop();
-  await page.reload();
-  await expect(page.locator('.rd-system-settings')).toHaveCount(0);
-  await page.locator('.user-button').hover();
-  await expect(page.getByRole('menuitem', { name: /个人资料$/ })).toBeVisible();
-  await expect(page.locator('.ant-dropdown:visible').getByRole('menuitem', { name: /系统设置$/ })).toHaveCount(0);
-});
-
-test('旧服务限制菜单时不能通过头像或旧链接访问设置', async ({ page }) => {
-  const control = await installNativeMock(page, { permissions: ['config.write'] });
+test('普通用户无需配置或菜单授权即可打开本机设置', async ({ page }) => {
+  const control = await installNativeMock(page, { permissions: [] });
   control.user.menuIds = ['page:overview'];
-  await page.goto('/#system-settings');
-  await expect(page.getByText('无权访问此页面')).toBeVisible();
-  await page.locator('.user-button').hover();
-  await expect(page.getByRole('menuitem', { name: /个人资料$/ })).toBeVisible();
-  await expect(page.locator('.ant-dropdown:visible').getByRole('menuitem', { name: /系统设置$/ })).toHaveCount(0);
+  control.systemItems = [{ id: 'page:overview', page: 'overview', name: '系统概览' }];
+  await page.goto('/#overview');
+  await openSettings(page);
+  await expect(page).toHaveURL(/#overview$/);
+  await page.locator('.ant-modal-close:visible').click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
-  expect(control.requests.some(item => item.command === 'ai_settings_get')).toBe(false);
 });
 
-test('DACP 内嵌页在进入设置页时隐藏，返回后恢复', async ({ page }) => {
+test('从 DACP 返回概览打开设置，再返回时恢复内嵌页', async ({ page }) => {
   const control = await installNativeMock(page);
   control.dacpCredential = 'existing-session';
   await page.goto('/#dacp');
   await expect(page.locator('.dacp-embed-host.is-open')).toBeVisible();
   const visible = () => control.requests.filter(item => item.command === 'dacp_set_visible').at(-1)?.visible;
-  await page.evaluate(() => { location.hash = '#system-settings'; });
-  await expect(page.locator('.rd-system-settings:visible')).toBeVisible();
+  await page.getByRole('button', { name: '返回系统概览' }).click();
+  await openSettings(page);
   await expect.poll(visible).toBe(false);
+  await page.locator('.ant-modal-close:visible').click();
   await page.goBack();
   await expect.poll(visible).toBe(true);
   expect(control.requests.filter(item => item.command === 'dacp_open')).toHaveLength(1);
 });
 
-test('打开系统设置时暂停显示在线链接，关闭后返回原链接', async ({ page }) => {
+test('从在线链接返回概览打开设置，再返回时恢复原链接', async ({ page }) => {
   const control = await installNativeMock(page);
   await page.goto('/#online-links');
   await page.getByRole('link', { name: control.onlineLinks[0].url, exact: true }).first().click();
   await expect.poll(() => control.onlineLinkOpen?.id).toBe(control.onlineLinks[0].id);
   const visible = () => control.requests.filter(item => item.command === 'online_link_set_visible').at(-1)?.visible;
-  await page.evaluate(() => { location.hash = '#system-settings'; });
-  const dialog = page.locator('.rd-system-settings:visible');
-  await expect(dialog).toBeVisible();
+  await page.getByRole('button', { name: '返回系统概览' }).click();
+  await openSettings(page);
   await expect.poll(visible).toBe(false);
+  await page.locator('.ant-modal-close:visible').click();
   await page.goBack();
   await expect.poll(visible).toBe(true);
   expect(control.requests.filter(item => item.command === 'online_link_open')).toHaveLength(1);
@@ -132,7 +112,7 @@ test('DACP 和自定义变量分别自动保存且只显示配置状态', async 
   await page.getByRole('button', { name: '删除 WORKFLOW_DSN', exact: true }).click();
   await page.getByRole('button', { name: '删除', exact: true }).click();
   await expect(variable).toHaveCount(0);
-  await page.keyboard.press('Escape');
+  await page.locator('.ant-modal-close:visible').click();
   await page.goto('/#dacp');
   await expect(page.locator('.dacp-embed-host.is-open')).toBeVisible();
   expect(control.requests.find(item => item.command === 'dacp_open')?.credential).toBeUndefined();
@@ -177,7 +157,8 @@ test('减少动态效果时下拉选项仍在输入框旁显示', async ({ page 
 
 test('空凭证首次填写后立即显示掩码，重新进入不回填明文', async ({page})=>{
   const control=await installNativeMock(page);
-  await page.goto('/#system-settings');
+  await page.goto('/#overview');
+  await openSettings(page);
   const key=page.getByLabel('API Key',{exact:true});
   const session=page.getByLabel('DACP_JSESSIONID',{exact:true});
   for(const input of [key,session]){
@@ -189,6 +170,7 @@ test('空凭证首次填写后立即显示掩码，重新进入不回填明文',
     await expect(input).toHaveAttribute('placeholder','••••••••');
   }
   await page.reload();
+  await openSettings(page);
   for(const input of [key,session]){
     await expect(input).toHaveAttribute('placeholder','••••••••');
     await expect(input).toHaveValue('');
