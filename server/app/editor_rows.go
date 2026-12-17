@@ -193,7 +193,7 @@ func (c *ResourceController) MutateRecords(ctx context.Context, req *ResourceMut
 	if err != nil {
 		return nil, err
 	}
-	if err = RequireTableOperation(ctx, source.Table, "write"); err != nil {
+	if err = validatePublicIdentifier(source.Table, "表"); err != nil {
 		return nil, err
 	}
 	key := requestIdempotencyKey(ctx, req.IdempotencyKey)

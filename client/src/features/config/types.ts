@@ -220,7 +220,6 @@ export type MenuBody = {
   system?: boolean
   page?: string
   hidden?: boolean
-  roleIds?: string[]
   enabled: boolean
   parentId: string
   order: number
@@ -237,7 +236,6 @@ export type QueryDefinitionBody = {
 export type RoleBody = {
   menuIds?: string[]
   enabled?: boolean
-  permissions: string[]
   description?: string
 }
 

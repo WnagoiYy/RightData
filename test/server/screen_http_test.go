@@ -34,11 +34,9 @@ type screenResourceView struct {
 func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 	a, base, client := screenStartServer(t)
 	admin := screenLogin(t, client, base, "admin", screenAdminPassword)
-	writer, writerSession := screenCreateUser(t, client, base, admin.AccessToken, "screen-writer", "config.read", "config.write")
-	reader, readerSession := screenCreateUser(t, client, base, admin.AccessToken, "screen-reader",
-		"resources.read", "data.read",
-	)
-	filesOnly, filesOnlySession := screenCreateUser(t, client, base, admin.AccessToken, "screen-files-only", "files.read", "files.write")
+	writer, writerSession := screenCreateUser(t, client, base, admin.AccessToken, "screen-writer", "page:screen-resources")
+	reader, readerSession := screenCreateUser(t, client, base, admin.AccessToken, "screen-reader")
+	filesOnly, filesOnlySession := screenCreateUser(t, client, base, admin.AccessToken, "screen-files-only", "page:files")
 	screenAssertNoFilePermissions(t, writer)
 	screenAssertNoFilePermissions(t, reader)
 	if !screenContainsPermission(filesOnly.Permissions, "files.read") || screenContainsPermission(filesOnly.Permissions, "config.write") {
@@ -63,7 +61,7 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 	}
 	screenInsertConfig(t, a, "sales-screen", "screen", "Sales screen", screenBody)
 	screenInsertConfig(t, a, "screen-viewer-role", "role", "Screen viewer", map[string]any{
-		"enabled": true, "permissions": []string{},
+		"enabled": true, "menuIds": []string{"menu:screen-entry"},
 	})
 	screenJSON(t, client, http.MethodPatch, base+"/api/v1/users/"+reader.ID, admin.AccessToken, nil,
 		map[string]any{"roleIds": []string{"screen-viewer-role"}}, http.StatusOK)
@@ -71,7 +69,7 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 		"enabled": true, "permissions": []string{"menu.parent"}, "order": 1,
 	})
 	screenInsertConfig(t, a, "screen-entry", "menu", "Sales", map[string]any{
-		"enabled": true, "roleIds": []string{"screen-viewer-role"}, "parentId": "screen-parent", "order": 2,
+		"enabled": true, "parentId": "screen-parent", "order": 2,
 		"resourceId": "sales-screen", "resourceKind": "screen",
 	})
 
@@ -271,10 +269,9 @@ func TestScreenHTTPVersionLifecycleAuthorizationAndBinding(t *testing.T) {
 		t.Fatal("re-enabled resource did not restore its unchanged published ZIP")
 	}
 
-	// Keep operation capabilities while revoking the menu's required role.
-	revokedPermissions := []string{"resources.read", "data.read"}
+	// Revoke the menu while retaining the login session.
 	revoked := screenJSON(t, client, http.MethodPut, base+"/api/v1/users/"+reader.ID, admin.AccessToken, nil, map[string]any{
-		"permissions": revokedPermissions, "roleIds": []string{}, "disabled": false,
+		"roleIds": []string{}, "disabled": false,
 	}, http.StatusOK)
 	if revoked.Code != "ok" {
 		t.Fatalf("permission revoke failed: %#v", revoked)

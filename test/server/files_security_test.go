@@ -6,7 +6,7 @@ import (
 	"server/app"
 )
 
-func TestDataFilesAreOwnerScopedAndDataReadDoesNotRevealFiles(t *testing.T) {
+func TestSharedBusinessDatabasesAndAdminOnlySecrets(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "alice-db")
 	prepareImportDataset(t, a, "bob-db")
@@ -24,27 +24,31 @@ func TestDataFilesAreOwnerScopedAndDataReadDoesNotRevealFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(listed.Items) != 1 || listed.Items[0].ID != "alice-db" {
-		t.Fatalf("Alice can enumerate another owner's data files: %#v", listed.Items)
+	found := map[string]bool{}
+	for _, f := range listed.Items {
+		found[f.ID] = true
+		if f.Kind == "system" {
+			t.Fatal("system file exposed")
+		}
 	}
-	if _, err = files.DataFilePassword(aliceCtx, &app.DataFilePasswordReq{ID: "bob-db"}); err == nil {
-		t.Fatal("Alice retrieved Bob's database password")
-	} else {
+	if !found["alice-db"] || !found["bob-db"] {
+		t.Fatal("missing shared business databases")
+	}
+	for _, id := range []string{"alice-db", "bob-db", "system"} {
+		_, err = files.DataFilePassword(aliceCtx, &app.DataFilePasswordReq{ID: id})
+		requireAPIError(t, err, 403, "forbidden")
+		_, err = files.DownloadDataFile(aliceCtx, &app.DownloadDataFileReq{ID: id})
 		requireAPIError(t, err, 403, "forbidden")
 	}
-	if _, err = files.BackupDataFile(aliceCtx, &app.BackupDataFileReq{ID: "bob-db", IdempotencyKey: "foreign-backup"}); err == nil {
-		t.Fatal("Alice submitted a backup of Bob's database")
-	} else {
-		requireAPIError(t, err, 403, "forbidden")
+	if _, err = files.BackupDataFile(aliceCtx, &app.BackupDataFileReq{ID: "system", IdempotencyKey: "system-denied"}); err == nil {
+		t.Fatal("ordinary user backed up system database")
 	}
 	aliceConnection, err := files.CreateConnection(aliceCtx, &app.CreateConnectionReq{FileID: "alice-db", Name: "Alice connection"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = files.CreateConnection(aliceCtx, &app.CreateConnectionReq{FileID: "bob-db", Name: "Foreign connection"}); err == nil {
-		t.Fatal("Alice registered Bob's database as her connection")
-	} else {
-		requireAPIError(t, err, 403, "forbidden")
+	if _, err = files.CreateConnection(aliceCtx, &app.CreateConnectionReq{FileID: "bob-db", Name: "Shared connection"}); err != nil {
+		t.Fatal(err)
 	}
 	bobConnection, err := files.CreateConnection(userContext(t, bob), &app.CreateConnectionReq{FileID: "bob-db", Name: "Bob connection"})
 	if err != nil {
@@ -54,18 +58,19 @@ func TestDataFilesAreOwnerScopedAndDataReadDoesNotRevealFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(connections.Items) != 1 || connections.Items[0].ID != aliceConnection.ID {
-		t.Fatalf("Alice can enumerate Bob's connections: %#v", connections.Items)
+	if len(connections.Items) < 3 {
+		t.Fatal("missing shared connections")
 	}
-	if _, err = files.UpdateConnection(aliceCtx, &app.UpdateConnectionReq{ID: bobConnection.ID, Name: "stolen"}); err == nil {
-		t.Fatal("Alice renamed Bob's connection")
-	} else {
-		requireAPIError(t, err, 403, "forbidden")
+	for _, conn := range connections.Items {
+		if conn.FileID == "system" {
+			t.Fatal("system connection exposed")
+		}
 	}
-	if _, err = files.DeleteConnection(aliceCtx, &app.DeleteConnectionReq{ID: bobConnection.ID}); err == nil {
-		t.Fatal("Alice deleted Bob's connection")
-	} else {
-		requireAPIError(t, err, 403, "forbidden")
+	if _, err = files.UpdateConnection(aliceCtx, &app.UpdateConnectionReq{ID: bobConnection.ID, Name: "shared"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = files.DeleteConnection(aliceCtx, &app.DeleteConnectionReq{ID: bobConnection.ID}); err != nil {
+		t.Fatal(err)
 	}
 	updated, err := files.UpdateConnection(aliceCtx, &app.UpdateConnectionReq{ID: aliceConnection.ID, Name: "Alice renamed"})
 	if err != nil || updated.Name != "Alice renamed" {

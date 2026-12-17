@@ -37,7 +37,8 @@ test('connection settings are available after login only; public relay is disabl
   await expect(page.getByLabel('服务端地址')).toHaveValue('rd1:aHR0cDovLzEyNy4wLjAuMTo4MDAz');
   await page.getByLabel('服务端地址').fill('http://127.0.0.1:18003');
   await page.getByRole('button', { name: '保存并连接' }).click();
-  await expect(page.getByRole('dialog')).not.toBeVisible();
+  await page.getByRole('dialog', { name: /切换服务端后需要重新登录/ }).getByRole('button', { name: /切\s*换/ }).click();
+  await expect(page.getByRole('dialog', { name: '连接设置' })).not.toBeVisible();
   expect(control.settings.serverUrl).toBe('http://127.0.0.1:18003');
   expect(control.settings.allowPublicRelay).toBe(false);
   await page.locator('.connection-button').click();
@@ -49,7 +50,8 @@ test('connection settings are available after login only; public relay is disabl
   await page.getByLabel('服务端地址').fill('rd1:' + Buffer.from('http://127.0.0.1:19003').toString('base64url'));
   await page.getByLabel('节点发现地址').fill('');
   await page.getByRole('button', { name: '保存并连接' }).click();
-  await expect(page.getByRole('dialog')).not.toBeVisible();
+  await page.getByRole('dialog', { name: /切换服务端后需要重新登录/ }).getByRole('button', { name: /切\s*换/ }).click();
+  await expect(page.getByRole('dialog', { name: '连接设置' })).not.toBeVisible();
   expect(control.settings.serverUrl).toBe('http://127.0.0.1:19003');
   expect(control.settings.discoveryUrl).toBeUndefined();
 });
@@ -142,7 +144,7 @@ test('business table loads exact BIGINT values through the native bridge', async
 });
 
 test('dynamic resource reads use resource endpoints and revocation clears displayed data', async ({ page }) => {
-  const control = await installNativeMock(page, { permissions: ['resources.read', 'data.read'] });
+  const control = await installNativeMock(page, { menuIds: ['page:overview','page:data'], permissions: ['resources.read', 'data.read'] });
   await page.goto('/#resource:daily-menu');
   await expect(page.getByText('9007199254740993', { exact: true })).toBeVisible();
   expect(control.requests.some(request => request.path === '/api/v1/resources/daily-report')).toBe(true);
@@ -167,7 +169,7 @@ test('file rename and download use the file API and native destination selection
 });
 
 test('row grant revision clears old rows even when function permissions are unchanged', async ({ page }) => {
-  const control = await installNativeMock(page, { permissions: ['data.read'] });
+  const control = await installNativeMock(page, { menuIds: ['page:overview','page:data'], permissions: ['data.read'] });
   await page.goto('/#data');
   await page.getByRole('button', { name: /查询$/ }).click();
   await expect(page.getByText('9007199254740993', { exact: true })).toBeVisible();

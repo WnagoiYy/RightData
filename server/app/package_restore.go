@@ -169,10 +169,10 @@ func validatePackage(ctx context.Context, stage, root string, m packageManifest)
 	}
 	var valid bool
 	if err = db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM data_files WHERE id='system' AND kind='system' AND password=?)
- AND EXISTS(SELECT 1 FROM users u WHERE NOT u.disabled AND (json_contains(u.permissions,'"*"') OR EXISTS(
- SELECT 1 FROM user_roles ur JOIN configs c ON c.id=ur.role_id AND c.kind='role'
- WHERE ur.user_id=u.id AND coalesce(json_extract_string(c.body,'$.enabled'),'true')='true'
- AND json_contains(json_extract(c.body,'$.permissions'),'"*"'))))
+ AND EXISTS(SELECT 1 FROM users u JOIN user_roles ur ON ur.user_id=u.id
+ JOIN configs c ON c.id=ur.role_id AND c.kind='role'
+ WHERE NOT u.disabled AND c.id='role:administrator'
+ AND coalesce(json_extract_string(c.body,'$.enabled'),'true')='true')
  AND NOT EXISTS(SELECT 1 FROM data_files WHERE kind NOT IN ('business','backup') AND id<>'system')`, m.System).Scan(&valid); err != nil || !valid {
 		return errors.New("系统库登记或管理员无效")
 	}

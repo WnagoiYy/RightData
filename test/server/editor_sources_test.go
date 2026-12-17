@@ -34,7 +34,7 @@ func TestDashboardMetricsMatchSingleWidgetsAndRespectRevocation(t *testing.T) {
 	editorMenu(t, a, "metrics-menu", "metrics", "dashboard")
 	admin := loginHTTP(t, client, base, "admin", testAdminPassword)
 	created := httpJSON(t, client, "POST", base+"/api/v1/users", admin.AccessToken, map[string]any{
-		"username": "metrics-viewer", "password": testAdminPassword, "permissions": []string{"resources.read"},
+		"username": "metrics-viewer", "password": testAdminPassword, "roleIds": httpMenuRole(t, client, base, admin.AccessToken, "metrics", "menu:metrics-menu"),
 	}, 200)
 	var account app.User
 	if err := json.Unmarshal(created.Data, &account); err != nil {
@@ -85,7 +85,7 @@ func TestDashboardMetricsMatchSingleWidgetsAndRespectRevocation(t *testing.T) {
 	} {
 		httpJSON(t, client, "POST", url+"/metrics", viewer.AccessToken, map[string]any{"version": tc.version, "widgetIds": tc.ids}, tc.status)
 	}
-	httpJSON(t, client, "PATCH", base+"/api/v1/users/"+account.ID, admin.AccessToken, map[string]any{"permissions": []string{}}, 200)
+	httpJSON(t, client, "PATCH", base+"/api/v1/users/"+account.ID, admin.AccessToken, map[string]any{"roleIds": []string{}}, 200)
 	httpJSON(t, client, "POST", url+"/metrics", viewer.AccessToken, map[string]any{"version": 1, "widgetIds": ids}, 403)
 }
 

@@ -331,13 +331,11 @@ func (a *App) dataFile(ctx context.Context, id string) (dataFileRecord, error) {
 
 func (a *App) listDataFiles(ctx context.Context, user *User) ([]DataFile, error) {
 	query := `SELECT id FROM data_files`
-	args := []any{}
-	if !HasPermission(user, "system.manage") {
-		query += ` WHERE owner_id=? AND kind <> 'system' AND NOT (kind='backup' AND source_id='system')`
-		args = append(args, user.ID)
+	if !HasPermission(user, "*") {
+		query += ` WHERE kind='business' OR (kind='backup' AND source_id<>'system')`
 	}
 	query += ` ORDER BY created_at DESC,id`
-	rows, err := a.DB.QueryContext(ctx, query, args...)
+	rows, err := a.DB.QueryContext(ctx, query)
 	if err != nil {
 		return nil, err
 	}
@@ -385,9 +383,6 @@ func (a *App) registerConnection(ctx context.Context, user *User, fileID, name s
 	if item.Kind != "business" {
 		return FileConnection{}, Error(409, "file_not_connectable", "该数据库文件不能登记为业务连接")
 	}
-	if item.OwnerID != user.ID && !HasPermission(user, "system.manage") {
-		return FileConnection{}, Error(403, "forbidden", "不能使用其他用户的数据库文件")
-	}
 	result := FileConnection{ID: NewID(), Name: name, FileID: fileID, OwnerID: user.ID, CreatedAt: time.Now().UTC()}
 	_, err = a.DB.ExecContext(ctx, `INSERT INTO connections(id,name,file_id,owner_id,created_at) VALUES(?,?,?,?,?)`, result.ID, result.Name, fileID, user.ID, result.CreatedAt)
 	if err != nil {
@@ -406,13 +401,11 @@ func (a *App) connection(ctx context.Context, id string) (FileConnection, error)
 }
 
 func (a *App) listConnections(ctx context.Context, user *User) ([]FileConnection, error) {
-	query := `SELECT id,name,file_id,owner_id,created_at FROM connections WHERE owner_id=? ORDER BY created_at DESC,id`
-	args := []any{user.ID}
-	if HasPermission(user, "system.manage") {
-		query = `SELECT id,name,file_id,owner_id,created_at FROM connections ORDER BY created_at DESC,id`
-		args = nil
+	query := "SELECT id,name,file_id,owner_id,created_at FROM connections"
+	if !HasPermission(user, "*") {
+		query += " WHERE file_id IN (SELECT id FROM data_files WHERE kind='business')"
 	}
-	rows, err := a.DB.QueryContext(ctx, query, args...)
+	rows, err := a.DB.QueryContext(ctx, query+" ORDER BY created_at DESC,id")
 	if err != nil {
 		return nil, err
 	}
@@ -433,8 +426,8 @@ func (a *App) renameConnection(ctx context.Context, user *User, id, name string)
 	if err != nil {
 		return item, err
 	}
-	if item.OwnerID != user.ID && !HasPermission(user, "system.manage") {
-		return item, Error(403, "forbidden", "不能修改其他用户的数据库连接")
+	if item.FileID == "system" && !HasPermission(user, "*") {
+		return item, Error(403, "forbidden", "仅管理员可以修改系统连接")
 	}
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 128 {
@@ -457,8 +450,8 @@ func (a *App) deleteConnection(ctx context.Context, user *User, id string) error
 	if err != nil {
 		return err
 	}
-	if item.OwnerID != user.ID && !HasPermission(user, "system.manage") {
-		return Error(403, "forbidden", "不能删除其他用户的数据库连接")
+	if item.FileID == "system" && !HasPermission(user, "*") {
+		return Error(403, "forbidden", "仅管理员可以删除系统连接")
 	}
 	_, err = a.DB.ExecContext(ctx, `DELETE FROM connections WHERE id=?`, id)
 	return err
@@ -514,7 +507,7 @@ func (a *App) createBackupWithID(ctx context.Context, user *User, sourceID, id s
 		return DataFile{}, err
 	}
 	if !canAccessDataFile(user, source) {
-		return DataFile{}, Error(403, "forbidden", "不能备份其他用户的数据库文件")
+		return DataFile{}, Error(403, "forbidden", "无权备份此数据库文件")
 	}
 	if source.Kind == "backup" {
 		return DataFile{}, Error(409, "backup_source_invalid", "备份文件不能再次生成备份")
@@ -590,11 +583,8 @@ func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 	if item.Kind == "system" {
 		return Error(409, "system_file_protected", "系统数据库不能删除")
 	}
-	if item.Kind == "backup" && item.SourceID == "system" && !HasPermission(user, "system.manage") {
+	if item.Kind == "backup" && item.SourceID == "system" && !HasPermission(user, "*") {
 		return Error(403, "forbidden", "系统数据库备份需要系统管理权限")
-	}
-	if item.OwnerID != user.ID && !HasPermission(user, "system.manage") {
-		return Error(403, "forbidden", "不能删除其他用户的数据库文件")
 	}
 	if len(item.Connections) > 0 {
 		return Error(409, "file_in_use", "数据库文件仍被连接引用")
@@ -707,16 +697,16 @@ func canAccessOwnedFile(user *User, ownerID string) bool {
 }
 
 func canAccessDataFile(user *User, item dataFileRecord) bool {
-	if user == nil {
+	if user == nil || user.Disabled {
 		return false
 	}
-	if HasPermission(user, "system.manage") {
+	if HasPermission(user, "*") {
 		return true
 	}
 	if item.Kind == "system" || item.Kind == "backup" && item.SourceID == "system" {
 		return false
 	}
-	return item.OwnerID == user.ID
+	return item.Kind == "business" || item.Kind == "backup"
 }
 
 func (a *App) replaceStoredFile(ctx context.Context, user *User, id string, upload *multipart.FileHeader) (StoredFile, error) {

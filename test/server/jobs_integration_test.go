@@ -30,7 +30,27 @@ func persistedUser(t *testing.T, a *app.App, id string, permissions ...string) *
 	); err != nil {
 		t.Fatal(err)
 	}
+	if len(permissions) == 1 && permissions[0] == "*" {
+		if _, err = a.DB.Exec("INSERT INTO user_roles VALUES (?, 'role:administrator')", id); err != nil {
+			t.Fatal(err)
+		}
+	}
 	return &app.User{ID: id, Username: id + "-name", Permissions: permissions}
+}
+
+func persistedMenuUser(t *testing.T, a *app.App, id string, menus ...string) *app.User {
+	t.Helper()
+	persistedUser(t, a, id)
+	roleID := "fixture-" + id
+	insertResourceConfig(t, a, roleID, "role", roleID, map[string]any{"menuIds": menus})
+	if _, err := a.DB.Exec("INSERT INTO user_roles VALUES (?,?)", id, roleID); err != nil {
+		t.Fatal(err)
+	}
+	user, err := a.UserByID(testContext(t), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return user
 }
 
 func grantTable(t *testing.T, a *app.App, userID, datasetID, table string, operations, columns []string, row any) {
@@ -148,7 +168,7 @@ func requireJobSucceeded(t *testing.T, job app.Job) {
 func TestCSVImportDistinguishesQuotedNullAndSupportsAllModes(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "imports-db")
-	user := persistedUser(t, a, "importer", "data.write", "jobs.read", "jobs.cancel", "schema.manage")
+	user := persistedMenuUser(t, a, "importer", "page:import")
 
 	job := createImportAndWait(t, a, user, "append-null-semantics", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "append",
@@ -252,7 +272,7 @@ func TestCSVBatchNullsTypesAndRollback(t *testing.T) {
 func TestCSVImportRejectsMoreThan1024Columns(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "imports-db")
-	user := persistedUser(t, a, "wide-importer", "data.write", "jobs.read")
+	user := persistedMenuUser(t, a, "wide-importer", "page:import")
 
 	columns := make([]string, 1025)
 	for index := range columns {
@@ -359,7 +379,7 @@ func TestCSVImportRequiresCapabilitiesAndIgnoresLegacyScopedGrant(t *testing.T) 
 	})
 	requireAPIError(t, err, 403, "forbidden")
 
-	capable := persistedUser(t, a, "capable", "data.write", "jobs.read")
+	capable := persistedMenuUser(t, a, "capable", "page:import")
 	grantTable(t, a, capable.ID, "imports-db", "imports", []string{"write"}, []string{"id", "segment"}, app.Filter{Field: "segment", Op: "eq", Value: "a"})
 	job := createImportAndWait(t, a, capable, "legacy-filter-append-inside", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "append",
@@ -372,18 +392,9 @@ func TestCSVImportRequiresCapabilitiesAndIgnoresLegacyScopedGrant(t *testing.T) 
 	})
 	requireJobSucceeded(t, job)
 
-	job = createImportAndWait(t, a, capable, "replace-without-schema-manage", app.ImportJobSpec{
-		DatasetID: "imports-db", Table: "imports", Mode: "replace_all",
-		UploadID: storeImportCSV(t, a, capable.ID, "id,segment,note\n11,b,replacement\n"),
-	})
-	if job.State != "failed" || !strings.Contains(job.Error, "没有操作权限") {
-		t.Fatalf("replace_all did not require schema.manage: state=%s error=%q", job.State, job.Error)
+	if !app.HasPermission(capable, "schema.manage") {
+		t.Fatal("import menu did not authorize replace_all")
 	}
-
-	if _, err := a.DB.Exec(`UPDATE users SET permissions='["data.write","jobs.read","schema.manage"]' WHERE id=?`, capable.ID); err != nil {
-		t.Fatal(err)
-	}
-	capable.Permissions = append(capable.Permissions, "schema.manage")
 	job = createImportAndWait(t, a, capable, "legacy-filter-replace", app.ImportJobSpec{
 		DatasetID: "imports-db", Table: "imports", Mode: "replace_all",
 		UploadID: storeImportCSV(t, a, capable.ID, "id,segment,note\n11,b,replacement\n"),
@@ -481,7 +492,7 @@ func TestCancelImportEndsInAConsistentTerminalState(t *testing.T) {
 	}
 	defer a.Close()
 	prepareImportDataset(t, a, "imports-db")
-	user := persistedUser(t, a, "cancel-user", "data.write", "jobs.read", "jobs.cancel")
+	user := persistedMenuUser(t, a, "cancel-user", "page:import")
 	var csv strings.Builder
 	csv.WriteString("id,segment,note\n")
 	for i := 1000; i < 6000; i++ {
@@ -538,7 +549,7 @@ func TestCancelImportEndsInAConsistentTerminalState(t *testing.T) {
 func TestBackupJobIsIdempotentAndProducesIndependentlyOpenableSnapshot(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareImportDataset(t, a, "imports-db")
-	user := persistedUser(t, a, "backup-user", "datasets.manage", "jobs.read")
+	user := persistedMenuUser(t, a, "backup-user", "page:databases")
 	ctx := userContext(t, user)
 	if _, err := a.DB.ExecContext(ctx, `UPDATE data_files SET owner_id=? WHERE id=?`, user.ID, "imports-db"); err != nil {
 		t.Fatal(err)
@@ -662,7 +673,7 @@ func TestExportJobRequiresCapabilityAndIgnoresLegacyScopedGrant(t *testing.T) {
 	})
 	requireAPIError(t, err, 403, "forbidden")
 
-	user := persistedUser(t, a, "export-user", "data.read", "data.export", "jobs.read")
+	user := persistedMenuUser(t, a, "export-user", "page:data")
 	grantTable(t, a, user.ID, "sales-db", "sales", []string{"read", "export"}, []string{"id", "region", "amount"}, app.Filter{Field: "region", Op: "eq", Value: "north"})
 	ctx := userContext(t, user)
 	request := &app.CreateExportJobReq{

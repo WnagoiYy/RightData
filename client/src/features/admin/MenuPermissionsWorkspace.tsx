@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { App, Button, Checkbox, Grid, Input, Tag, Tooltip, type TableProps } from 'antd';
-import { CaretDownOutlined, CaretRightOutlined, InfoCircleOutlined, LockOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
+import { CaretDownOutlined, CaretRightOutlined, LockOutlined, ReloadOutlined, SaveOutlined } from '@ant-design/icons';
 import { isAccessDenied, errorMessage, type Api } from '../../lib/api';
 import type { SystemMenu } from '../../lib/navigation';
 import { Failure, ListLoadFailure } from '../../components/Feedback';
@@ -62,7 +62,7 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
     modal.confirm({ title: '放弃未保存的菜单权限？', okText: '放弃更改', cancelText: '继续编辑', onOk: load });
   };
   const rows = useMemo(() => menuTree(catalog, systemMenus), [catalog, systemMenus]);
-  const original = useMemo(() => new Map(roles.map(role => [role.id, selectedLeaves(rows, role.body)])), [roles, rows]);
+  const original = useMemo(() => new Map(roles.map(role => [role.id, selectedLeaves(rows, role.body, role.id === 'role:administrator')])), [roles, rows]);
   const visible = useMemo(() => filterTree(rows, search.trim().toLowerCase()), [rows, search]);
   const visibleIds = useMemo(() => visible.flatMap(row => row.leaves), [visible]);
   const expanded = useMemo(() => expandedIds(visible).filter(id => !collapsed.has(id)), [visible, collapsed]);
@@ -90,7 +90,7 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
     try {
       for (const role of roles) {
         const selected = drafts.get(role.id);
-        if (!selected || role.body.permissions?.includes('*')) continue;
+        if (!selected || role.id === 'role:administrator') continue;
         try {
           const menuIds = menuGrants(rows, selected, role.body.menuIds);
           const result = await api.request<Role>(`/api/v1/roles/${encodeURIComponent(role.id)}/menus`, {
@@ -125,7 +125,7 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
       </>,
     },
     ...roles.map(role => {
-      const unrestricted = role.body.permissions?.includes('*');
+      const unrestricted = role.id === 'role:administrator';
       const selected = drafts.get(role.id) ?? original.get(role.id)!;
       const checkbox = (name: string, ids: string[]) => {
         const count = ids.reduce((total, id) => total + Number(selected.has(id)), 0);
@@ -143,15 +143,7 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
           {unrestricted && <Tooltip title="系统管理员拥有全部菜单权限"><LockOutlined aria-label="系统管理员拥有全部菜单权限" /></Tooltip>}
           {checkbox('全选', visibleIds)}
         </span>,
-        render: (_: unknown, row: MenuRow) => {
-          const restricted = !unrestricted && !!row.roleIds?.length && !row.roleIds.includes(role.id);
-          return <div className="menu-grant">
-            {checkbox(row.name, row.leaves)}
-            {restricted && <Tooltip title="此菜单另有限定角色，仅勾选该角色无法访问">
-              <InfoCircleOutlined tabIndex={0} aria-label="此菜单另有限定角色" />
-            </Tooltip>}
-          </div>;
-        },
+        render: (_: unknown, row: MenuRow) => <div className="menu-grant">{checkbox(row.name, row.leaves)}</div>,
       };
     }),
   ];

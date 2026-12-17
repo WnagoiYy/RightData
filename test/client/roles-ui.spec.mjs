@@ -1,7 +1,7 @@
 import { test, expect } from '../../client/node_modules/@playwright/test/index.mjs';
 import { installNativeMock } from './mock-native.mjs';
 
-test('role assignments stay separate from inherited permissions and menu restrictions save', async ({ page }) => {
+test('角色仅按菜单授权，编辑时清除附加权限和重复角色限制', async ({ page }) => {
   const control = await installNativeMock(page);
   const role = { id: 'analyst-role', kind: 'role', name: '分析员', version: 1, body: { enabled: true, permissions: ['resources.read', 'docs.read'] } };
   control.configs.set(role.id, role);
@@ -24,15 +24,13 @@ test('role assignments stay separate from inherited permissions and menu restric
   expect(control.requests.filter(request => request.path === '/api/v1/users' && request.method === 'GET')).toHaveLength(1);
   await page.goto('/#menus');
   await page.locator('.rd-config-name-button').filter({ hasText: '权益日常明细' }).click();
-  const roles = page.locator('.rd-config-field').filter({ has: page.locator('span').filter({ hasText: /^允许访问的角色$/ }) });
-  await roles.locator('.ant-select').click();
-  await page.locator('.ant-select-dropdown:not(.ant-select-dropdown-hidden) .ant-select-item-option').filter({ hasText: /^分析员$/ }).click();
-  await page.getByLabel('菜单名称', { exact: true }).click();
-  await page.getByRole('button', { name: '保存', exact: true }).click();
-  await expect.poll(() => control.configs.get('daily-menu').body.roleIds).toEqual([role.id]);
+  await expect(page.getByText('允许访问的角色',{exact:true})).toHaveCount(0);
+  await page.keyboard.press('Escape');
   await page.goto('/#roles');
   await page.locator('.rd-config-name-button').filter({ hasText: '分析员' }).click();
-  await expect(page.locator('.rd-config-field').filter({ hasText: '附加功能权限' })).toContainText('接口文档');
+  await expect(page.locator('.rd-config-field').filter({ hasText: '附加功能权限' })).toHaveCount(0);
+  await page.getByRole('button',{name:'保存',exact:true}).click();
+  await expect.poll(()=>control.configs.get(role.id).body.permissions).toBeUndefined();
 });
 
 

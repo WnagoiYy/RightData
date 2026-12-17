@@ -37,7 +37,7 @@ func editorMenu(t *testing.T, a *app.App, id, resource, kind string) {
 func editorRoleUser(t *testing.T, a *app.App, menus ...string) *app.User {
 	t.Helper()
 	user := persistedUser(t, a, "editor-user")
-	insertResourceConfig(t, a, "editor-role", "role", "editor-role", map[string]any{"permissions": []string{"resources.read", "data.write", "data.export", "jobs.read", "jobs.cancel"}, "menuIds": menus})
+	insertResourceConfig(t, a, "editor-role", "role", "editor-role", map[string]any{"menuIds": menus})
 	if _, err := a.DB.ExecContext(testContext(t), "INSERT INTO user_roles(user_id,role_id) VALUES(?,?)", user.ID, "editor-role"); err != nil {
 		t.Fatal(err)
 	}

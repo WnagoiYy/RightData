@@ -104,6 +104,7 @@ export function UserRolesWorkspace({ api, currentUser }: { api: Api; currentUser
     { key: 'name', title: '姓名', fixed: 'left', width: 128, ellipsis: true, render: (_, user) => userName(user) },
     { key: 'position', title: '岗位', dataIndex: 'position', fixed: 'left', width: 112, ellipsis: true, render: (value: string) => value || '—' },
     ...roles.map(role => {
+      const locked = role.id === 'role:administrator' && !currentUser.permissions.includes('*');
       const count = editable.filter(user => checked(user, role.id)).length;
       const allChecked = editable.length > 0 && count === editable.length;
       const partial = count > 0 && !allChecked;
@@ -112,13 +113,13 @@ export function UserRolesWorkspace({ api, currentUser }: { api: Api; currentUser
         title: <span className="role-column-heading">
           <span title={role.body.enabled === false ? `${role.name}（停用）` : role.name}>{role.name}</span>
           <Checkbox aria-label={`全选：${role.name}`} aria-checked={partial ? 'mixed' : allChecked}
-            checked={allChecked} indeterminate={partial} disabled={busy || !editable.length}
+            checked={allChecked} indeterminate={partial} disabled={busy || locked || !editable.length}
             onChange={event => setRole(editable, role.id, event.target.checked)} />
         </span>,
         width: 144,
         align: 'center' as const,
         render: (_: unknown, user: User) => <Checkbox aria-label={`${userName(user)}：${role.name}`} checked={checked(user, role.id)}
-          disabled={busy || user.id === currentUser.id} onChange={event => setRole([user], role.id, event.target.checked)} />,
+          disabled={busy || locked || user.id === currentUser.id} onChange={event => setRole([user], role.id, event.target.checked)} />,
       };
     }),
   ];

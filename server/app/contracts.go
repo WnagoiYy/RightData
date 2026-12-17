@@ -125,11 +125,9 @@ type User struct {
 	CreatedAt              time.Time `json:"createdAt"`
 	UpdatedAt              time.Time `json:"updatedAt"`
 	Permissions            []string  `json:"permissions"`
-	DirectPermissions      []string  `json:"directPermissions"`
 	RoleIDs                []string  `json:"roleIds"`
 	MenuIDs                []string  `json:"menuIds"`
-	activeRoles            []string
-	Disabled               bool `json:"disabled"`
+	Disabled               bool      `json:"disabled"`
 }
 type APIError struct {
 	Status  int
@@ -144,10 +142,7 @@ func HasPermission(u *User, permission string) bool {
 		return false
 	}
 	for _, p := range u.Permissions {
-		if p == "*" {
-			return true
-		}
-		if p == permission && permissionMenuAllowed(u, permission) {
+		if p == "*" || p == permission {
 			return true
 		}
 	}

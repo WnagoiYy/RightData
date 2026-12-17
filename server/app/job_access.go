@@ -55,7 +55,7 @@ func (a *App) requireJobAccess(ctx context.Context, job Job, permission string) 
 			var source dataFileRecord
 			source, err = a.dataFile(ctx, payload.Backup.SourceID)
 			if err == nil && !canAccessDataFile(user, source) {
-				err = Error(403, "forbidden", "不能操作其他用户的数据库任务")
+				err = Error(403, "forbidden", "无权操作此数据库任务")
 			}
 		}
 	default:

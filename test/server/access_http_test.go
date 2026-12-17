@@ -15,7 +15,7 @@ func TestAgentMenuAuthorizationIsHiddenAndRevocable(t *testing.T) {
 	roleURL := base + "/api/v1/configs/agent-test-role"
 	createdRole := screenJSON(t, client, http.MethodPut, roleURL, admin.AccessToken, map[string]string{"Idempotency-Key": "agent-test-role"}, map[string]any{
 		"kind": "role", "name": "Agent 测试角色", "version": 0,
-		"body": map[string]any{"enabled": true, "permissions": []string{"data.read"}, "menuIds": []string{"page:overview"}},
+		"body": map[string]any{"enabled": true, "permissions": []string{"*"}, "menuIds": []string{"page:overview"}},
 	}, 200)
 	var role app.SharedConfig
 	if err := json.Unmarshal(createdRole.Data, &role); err != nil {
@@ -65,12 +65,12 @@ func TestHTTPMenuAssignmentsEnforceAccessAndLiveRevocation(t *testing.T) {
 		return cfg
 	}
 	role := saveConfig("reader-role", "role", map[string]any{"enabled": true, "description": "preserve description", "permissions": []string{"docs.read", "resources.read"}, "menuIds": []string{}})
-	assignmentRole := saveConfig("assignment-role", "role", map[string]any{"permissions": []string{}, "menuIds": []string{"page:user-roles"}})
+	assignmentRole := saveConfig("assignment-role", "role", map[string]any{"permissions": []string{}, "menuIds": []string{"page:user-roles", "page:data"}})
 	for _, id := range []string{"one", "two"} {
 		saveConfig("report-"+id, "report", map[string]any{"enabled": true})
 		saveConfig("menu-"+id, "menu", map[string]any{"enabled": true, "resourceId": "report-" + id, "resourceKind": "report"})
 	}
-	created := httpJSON(t, client, http.MethodPost, base+"/api/v1/users", admin.AccessToken, map[string]any{"username": "scoped-reader", "password": testAdminPassword, "permissions": []string{"data.read"}}, 200)
+	created := httpJSON(t, client, http.MethodPost, base+"/api/v1/users", admin.AccessToken, map[string]any{"username": "scoped-reader", "password": testAdminPassword, "permissions": []string{"*"}}, 200)
 	var account app.User
 	if err := json.Unmarshal(created.Data, &account); err != nil {
 		t.Fatal(err)
@@ -82,6 +82,13 @@ func TestHTTPMenuAssignmentsEnforceAccessAndLiveRevocation(t *testing.T) {
 	if app.HasPermission(reader.User, "docs.read") || !app.HasPermission(reader.User, "data.read") || !slices.Contains(reader.User.MenuIDs, "page:user-roles") {
 		t.Fatalf("incorrect effective policy: %#v", reader.User)
 	}
+	target := httpJSON(t, client, http.MethodPost, base+"/api/v1/users", admin.AccessToken, map[string]any{"username": "other-account", "password": testAdminPassword}, 200)
+	var other app.User
+	if err := json.Unmarshal(target.Data, &other); err != nil {
+		t.Fatal(err)
+	}
+	httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+other.ID+"/roles", reader.AccessToken, map[string]any{"roleIds": []string{"role:administrator"}, "expectedRoleIds": []string{}}, 403)
+	httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+admin.User.ID+"/roles", reader.AccessToken, map[string]any{"roleIds": []string{}, "expectedRoleIds": []string{"role:administrator"}}, 403)
 	// An assigned user-role page can list accounts, but cannot edit accounts,
 	// rewrite roles, or enter the separate menu-permissions workflow.
 	httpJSON(t, client, http.MethodGet, base+"/api/v1/users", reader.AccessToken, nil, 200)
@@ -152,8 +159,8 @@ func TestHTTPMenuAssignmentsEnforceAccessAndLiveRevocation(t *testing.T) {
 	}
 	httpJSON(t, client, http.MethodGet, base+"/api/v1/resources/report-one", reader.AccessToken, nil, 403)
 	httpJSON(t, client, http.MethodPost, base+"/api/v1/auth/document-ticket", reader.AccessToken, nil, 403)
-	// Assignment updates preserve direct permissions and a disabled account.
-	httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+account.ID, admin.AccessToken, map[string]any{"permissions": []string{"data.read"}, "disabled": true}, 200)
+	// Obsolete account grants are ignored and role updates preserve disabled state.
+	httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+account.ID, admin.AccessToken, map[string]any{"permissions": []string{"*"}, "disabled": true}, 200)
 	httpJSON(t, client, http.MethodPut, rolesURL, admin.AccessToken, map[string]any{"roleIds": []string{role.ID}, "expectedRoleIds": []string{}}, 409)
 	httpJSON(t, client, http.MethodPut, rolesURL, admin.AccessToken, map[string]any{"roleIds": []string{}, "expectedRoleIds": assigned}, 200)
 	var permissions string
@@ -161,7 +168,7 @@ func TestHTTPMenuAssignmentsEnforceAccessAndLiveRevocation(t *testing.T) {
 	if err := a.DB.QueryRowContext(testContext(t), "SELECT permissions,disabled FROM users WHERE id=?", account.ID).Scan(&permissions, &disabled); err != nil {
 		t.Fatal(err)
 	}
-	if permissions != `["data.read"]` || !disabled {
+	if permissions != `[]` || !disabled {
 		t.Fatalf("role update clobbered user: %s %v", permissions, disabled)
 	}
 }

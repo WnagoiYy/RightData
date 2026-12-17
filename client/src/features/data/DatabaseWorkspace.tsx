@@ -118,9 +118,9 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
   const [uploadForm] = Form.useForm<{ name: string; password: string; databaseName?:string; remark?:string }>()
 
   const canManage = hasPermission(permissions, 'datasets.manage')
-  const canRevealPassword = hasPermission(permissions, 'datasets.password')
-  const canDownload = hasPermission(permissions, 'datasets.download')
-  const canReadJobs = hasPermission(permissions, 'jobs.read')
+  const canRevealPassword = permissions?.includes('*')
+  const canDownload = permissions?.includes('*')
+  const canReadJobs = canManage
 
   const loadFiles = useCallback(async (signal?: AbortSignal) => {
     if (!canManage) return

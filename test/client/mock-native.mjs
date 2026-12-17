@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 export async function installNativeMock(page, options = {}) {
   const permissions = options.permissions || ['*'];
-  const user = { id: 'test-user', username: '联调管理员', permissions, disabled: false };
+  const menuIds = options.menuIds ?? ['page:overview', 'page:todos', 'page:knowledge', 'page:tasks', 'page:feedback', 'page:menu-requests', 'page:dacp', 'page:mcp'];
+  const user = { id: 'test-user', username: '联调管理员', permissions, menuIds, disabled: false };
   const control = { requests: [], authenticated: options.authenticated !== false, unauthorized: false, downloads: [], saves: [], exportEvents: [], configs: new Map(), jobs: new Map(), collectorJobs: new Map(), collectorRuns: [], jobErrors: new Map(), jobDelays: new Map(), jobGates: new Map(), jobCompletions: [], failNext: undefined };
   control.user = user;
   control.update = { available: false, currentVersion: '0.1.0', configured: false };

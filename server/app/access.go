@@ -17,37 +17,36 @@ type PermissionMenu struct {
 	ID          string   `json:"id"`
 	Name        string   `json:"name"`
 	ParentID    string   `json:"parentId"`
-	Permissions []string `json:"permissions"`
+	Permissions []string `json:"-"`
 	Disabled    bool     `json:"disabled,omitempty"`
-	RoleIDs     []string `json:"roleIds,omitempty"`
 }
 
 var permissionPages = []PermissionMenu{
 	{ID: "page:overview", Name: "系统概览", Permissions: []string{}},
-	{ID: "page:screens", Name: "数据大屏", Permissions: []string{"resources.read"}},
+	{ID: "page:screens", Name: "数据大屏", Permissions: []string{"resources.read", "data.read"}},
 	{ID: "page:users", Name: "用户管理", ParentID: "group:admin", Permissions: []string{"users.manage"}},
 	{ID: "page:roles", Name: "角色管理", ParentID: "group:admin", Permissions: []string{"users.manage"}},
 	{ID: "page:user-roles", Name: "用户角色", ParentID: "group:admin", Permissions: []string{"users.manage"}},
 	{ID: "page:menus", Name: "菜单管理", ParentID: "group:admin", Permissions: []string{"config.write", "config.read"}},
 	{ID: "page:menu-permissions", Name: "菜单权限", ParentID: "group:admin", Permissions: []string{"users.manage"}},
-	{ID: "page:connections", Name: "连接管理", ParentID: "group:config", Permissions: []string{"datasets.manage"}},
-	{ID: "page:queries", Name: "查询定义", ParentID: "group:config", Permissions: []string{"config.write", "config.read"}},
-	{ID: "page:reports", Name: "报表配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read"}},
-	{ID: "page:dashboards", Name: "看板管理", ParentID: "group:config", Permissions: []string{"config.write", "config.read"}},
-	{ID: "page:bulletins", Name: "通报配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read"}},
-	{ID: "page:screen-resources", Name: "大屏配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read"}},
-	{ID: "page:files", Name: "文件管理", ParentID: "group:resources", Permissions: []string{"files.read"}},
+	{ID: "page:connections", Name: "连接管理", ParentID: "group:config", Permissions: []string{"datasets.manage", "data.read"}},
+	{ID: "page:queries", Name: "查询定义", ParentID: "group:config", Permissions: []string{"config.write", "config.read", "data.read"}},
+	{ID: "page:reports", Name: "报表配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read", "data.read"}},
+	{ID: "page:dashboards", Name: "看板管理", ParentID: "group:config", Permissions: []string{"config.write", "config.read", "data.read"}},
+	{ID: "page:bulletins", Name: "通报配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read", "data.read"}},
+	{ID: "page:screen-resources", Name: "大屏配置", ParentID: "group:config", Permissions: []string{"config.write", "config.read", "data.read"}},
+	{ID: "page:files", Name: "文件管理", ParentID: "group:resources", Permissions: []string{"files.read", "files.write"}},
 	{ID: "page:mcp", Name: "MCP管理", ParentID: "group:resources", Permissions: []string{}},
 	{ID: "page:agent", Name: "AI 助手", ParentID: "group:resources", Permissions: []string{"agent.use"}},
 	{ID: "page:docs", Name: "接口管理", ParentID: "group:resources", Permissions: []string{"docs.read"}},
 	{ID: "page:online-links", Name: "在线链接", ParentID: "group:resources", Permissions: []string{"resources.read"}},
-	{ID: "page:data", Name: "数据查询", ParentID: "group:data-management", Permissions: []string{"data.read"}},
+	{ID: "page:data", Name: "数据查询", ParentID: "group:data-management", Permissions: []string{"data.read", "data.export", "sql.execute"}},
 	{ID: "page:table-info", Name: "数据表信息", ParentID: "group:data-management", Permissions: []string{"data.read"}},
 	{ID: "page:dacp", Name: "DACP查询", ParentID: "group:data-management", Permissions: []string{}},
-	{ID: "page:import", Name: "数据导入", ParentID: "group:data-management", Permissions: []string{"data.write"}},
-	{ID: "page:development", Name: "数据开发", ParentID: "group:data-management", Permissions: []string{"data.write", "data.read"}},
-	{ID: "page:databases", Name: "数据库运维", ParentID: "group:data-management", Permissions: []string{"datasets.manage"}},
-	{ID: "page:collector", Name: "流程开发", ParentID: "group:data-management", Permissions: []string{"data.write"}},
+	{ID: "page:import", Name: "数据导入", ParentID: "group:data-management", Permissions: []string{"data.write", "schema.manage", "data.read"}},
+	{ID: "page:development", Name: "数据开发", ParentID: "group:data-management", Permissions: []string{"data.write", "data.read", "schema.manage", "sql.execute", "data.export"}},
+	{ID: "page:databases", Name: "数据库运维", ParentID: "group:data-management", Permissions: []string{"datasets.manage", "data.read"}},
+	{ID: "page:collector", Name: "流程开发", ParentID: "group:data-management", Permissions: []string{"data.write", "data.read", "sql.execute", "schema.manage"}},
 	{ID: "page:access-log", Name: "访问日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:relay-log", Name: "中转日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
 	{ID: "page:query-log", Name: "查询日志", ParentID: "group:logs", Permissions: []string{"logs.read"}},
@@ -62,66 +61,6 @@ var permissionPages = []PermissionMenu{
 	{ID: "page:todos", Name: "个人待办", ParentID: "group:collaboration", Permissions: []string{}},
 }
 
-// Explicit menu assignments also constrain API capabilities. Direct permissions
-// already contributed their matching menus when the user was resolved.
-func permissionMenuAllowed(user *User, permission string) bool {
-	if user.MenuIDs == nil {
-		return true
-	}
-	pages := permissionScopePages(permission)
-	if len(pages) == 0 {
-		return true
-	}
-	for _, id := range user.MenuIDs {
-		if permission == "data.read" && menuProvidesDataRead(id) {
-			return true
-		}
-		if slices.Contains(pages, id) {
-			return true
-		}
-		if strings.HasPrefix(id, "menu:") && (permission == "resources.read" || permission == "data.read" || permission == "config.read" || permission == "data.write" || permission == "data.export") {
-			return true
-		}
-	}
-	return false
-}
-
-// Data shown by an assigned page or resource is readable through that menu.
-// Writes, exports and schema changes still require their operation capabilities.
-func menuProvidesDataRead(id string) bool {
-	if strings.HasPrefix(id, "menu:") {
-		return true
-	}
-	switch id {
-	case "page:screens", "page:connections", "page:queries", "page:reports", "page:dashboards", "page:bulletins", "page:screen-resources", "page:data", "page:table-info", "page:import", "page:development", "page:databases":
-		return true
-	}
-	return false
-}
-
-// Derived from the static page catalogue only. Saved grants are resolved for
-// every request and never stored here.
-var pagesByPermission = func() map[string][]string {
-	pages := make(map[string][]string)
-	for _, page := range permissionPages {
-		for _, permission := range page.Permissions {
-			pages[permission] = append(pages[permission], page.ID)
-		}
-	}
-	for _, permission := range []string{"datasets.password", "datasets.download"} {
-		pages[permission] = append(pages[permission], "page:databases")
-	}
-	pages["files.write"] = append(pages["files.write"], "page:files")
-	for _, permission := range []string{"data.write", "data.export", "schema.manage", "sql.execute"} {
-		pages[permission] = append(pages[permission], "page:data", "page:databases")
-	}
-	return pages
-}()
-
-func permissionScopePages(permission string) []string {
-	return pagesByPermission[permission]
-}
-
 func menuPermissions(id string) []string {
 	for _, page := range permissionPages {
 		if page.ID == id {
@@ -129,29 +68,9 @@ func menuPermissions(id string) []string {
 		}
 	}
 	if strings.HasPrefix(id, "menu:") {
-		return []string{"resources.read"}
+		return []string{"resources.read", "data.read", "data.export"}
 	}
 	return nil
-}
-
-// Existing direct grants and roles without menuIds keep their previous access.
-func legacyMenuGrants(permissions []string) map[string]bool {
-	result := map[string]bool{}
-	user := &User{Permissions: permissions}
-	for _, page := range permissionPages {
-		if (len(page.Permissions) == 0 && len(permissions) > 0) || (len(page.Permissions) > 0 && HasPermission(user, page.Permissions[0])) {
-			result[page.ID] = true
-		}
-	}
-	for _, permission := range permissions {
-		for _, id := range permissionScopePages(permission) {
-			result[id] = true
-		}
-	}
-	if HasPermission(user, "resources.read") {
-		result["menu:*"] = true
-	}
-	return result
 }
 
 func HasPage(user *User, pages ...string) bool {
@@ -220,7 +139,7 @@ func (a *App) validateMenuIDs(ctx context.Context, ids []string) error {
 }
 
 func hasDynamicMenu(user *User, id string) bool {
-	return user != nil && !user.Disabled && (user.MenuIDs == nil || HasPermission(user, "*") || slices.Contains(user.MenuIDs, "menu:*") || slices.Contains(user.MenuIDs, "menu:"+id))
+	return user != nil && !user.Disabled && (user.MenuIDs == nil || HasPermission(user, "*") || slices.Contains(user.MenuIDs, "menu:"+id))
 }
 
 type PermissionMenusReq struct {
@@ -252,7 +171,7 @@ func (c *ConfigController) PermissionMenus(ctx context.Context, r *PermissionMen
 	})
 	for _, record := range ordered {
 		if record.System {
-			item := PermissionMenu{ID: record.ID, Name: record.Name, ParentID: record.ParentID, Permissions: menuPermissions(record.ID), Disabled: !record.Enabled, RoleIDs: record.RoleIDs}
+			item := PermissionMenu{ID: record.ID, Name: record.Name, ParentID: record.ParentID, Disabled: !record.Enabled}
 			if record.Page != "" {
 				res.Items = append(res.Items, item)
 			} else {
@@ -264,7 +183,7 @@ func (c *ConfigController) PermissionMenus(ctx context.Context, r *PermissionMen
 		if record.ParentID != "" {
 			parent = "menu:" + record.ParentID
 		}
-		res.Items = append(res.Items, PermissionMenu{ID: "menu:" + record.ID, Name: record.Name, ParentID: parent, Permissions: []string{"resources.read"}, Disabled: !record.Enabled, RoleIDs: record.RoleIDs})
+		res.Items = append(res.Items, PermissionMenu{ID: "menu:" + record.ID, Name: record.Name, ParentID: parent, Disabled: !record.Enabled})
 	}
 	return res, nil
 }
@@ -350,6 +269,9 @@ func (c *ConfigController) SaveRoleMenus(ctx context.Context, r *RoleMenusSaveRe
 	if _, err := RequirePage(ctx, "users.manage", "menu-permissions"); err != nil {
 		return nil, err
 	}
+	if r.ID == "role:administrator" {
+		return nil, Error(403, "forbidden", "管理员始终拥有全部菜单")
+	}
 	if r.MenuIDs == nil {
 		return nil, Error(400, "invalid_menus", "请提交菜单授权列表")
 	}
@@ -382,6 +304,7 @@ func (c *ConfigController) SaveRoleMenus(ctx context.Context, r *RoleMenusSaveRe
 	ids := slices.Clone(r.MenuIDs)
 	sort.Strings(ids)
 	ids = slices.Compact(ids)
+	delete(fields, "permissions")
 	fields["menuIds"], _ = json.Marshal(ids)
 	cfg.Body, _ = json.Marshal(fields)
 	cfg.Version++

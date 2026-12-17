@@ -33,7 +33,8 @@ func TestCapacity(t *testing.T) {
 	prepareImportDataset(t, a, "capacity")
 	user := persistedUser(t, a, "capacity-user", "*")
 	for _, query := range []string{
-		`INSERT INTO users(id,username,password_hash,permissions,created_at) SELECT 'u'||i,'user'||i,'unused','["data.read"]',now() FROM range(56) r(i)`,
+		`INSERT INTO users(id,username,password_hash,permissions,created_at) SELECT 'u'||i,'user'||i,'unused','[]',now() FROM range(56) r(i)`,
+		`INSERT INTO user_roles SELECT 'u'||i,'role:user' FROM range(56) r(i)`,
 		`INSERT INTO configs SELECT 'r'||i,'report','报表'||i,'{"enabled":true}', 'admin',1,now() FROM range(128) r(i)`,
 		`INSERT INTO configs SELECT 'm'||i,'menu','菜单'||i,'{"enabled":true,"resourceKind":"report","resourceId":"r'||i||'"}','admin',1,now() FROM range(128) r(i)`,
 		`INSERT INTO rdlog.main.query_logs SELECT 'q'||i,now()-i*INTERVAL 1 SECOND,'capacity-user','capacity','imports','api','structured','SELECT * FROM imports','success',1,'req'||i,'user' FROM range(1000) r(i)`,
@@ -49,7 +50,7 @@ func TestCapacity(t *testing.T) {
 	if sustained {
 		// Only the disposable fixture uses this password hash. Each account
 		// still logs in through the normal HTTP endpoint.
-		if _, err := a.DB.Exec(`UPDATE users SET permissions='["*"]',
+		if _, err := a.DB.Exec(`INSERT INTO user_roles SELECT 'u'||i,'role:administrator' FROM range(8) r(i); UPDATE users SET
 			password_hash=(SELECT password_hash FROM users WHERE username='admin')
 			WHERE id IN ('u0','u1','u2','u3','u4','u5','u6','u7')`); err != nil {
 			t.Fatal(err)

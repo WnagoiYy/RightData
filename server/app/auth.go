@@ -8,7 +8,6 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"hash/maphash"
 	"slices"
@@ -336,7 +335,6 @@ type SaveUserReq struct {
 	g.Meta      `path:"/api/v1/users" method:"post" tags:"权限管理" summary:"创建用户"`
 	Username    string   `json:"username" v:"required|length:1,100"`
 	Password    string   `json:"password" v:"required|length:12,256"`
-	Permissions []string `json:"permissions"`
 	RoleIDs     []string `json:"roleIds"`
 	Disabled    bool     `json:"disabled"`
 	DisplayName string   `json:"displayName"`
@@ -352,9 +350,6 @@ func (c *AuthController) CreateUser(ctx context.Context, r *SaveUserReq) (*User,
 	if _, err := RequirePage(ctx, "users.manage", "users"); err != nil {
 		return nil, err
 	}
-	if err := validatePermissions(r.Permissions); err != nil {
-		return nil, err
-	}
 	profile, err := normalizedProfile(userProfileValues{
 		DisplayName: r.DisplayName, Phone: r.Phone, Email: r.Email, Company: r.Company, Department: r.Department, Section: r.Section, Position: r.Position,
 	})
@@ -365,12 +360,11 @@ func (c *AuthController) CreateUser(ctx context.Context, r *SaveUserReq) (*User,
 	if username == "" || utf8.RuneCountInString(username) > 100 {
 		return nil, Error(400, "invalid_username", "用户名不能为空且长度不能超过100个字符")
 	}
-	u := &User{ID: NewID(), Username: username, Permissions: r.Permissions}
+	u := &User{ID: NewID(), Username: username}
 	hash, err := hashPassword(r.Password)
 	if err != nil {
 		return nil, err
 	}
-	p, _ := json.Marshal(r.Permissions)
 	c.App.authMu.Lock()
 	defer c.App.authMu.Unlock()
 	var usernameCount int
@@ -392,7 +386,7 @@ func (c *AuthController) CreateUser(ctx context.Context, r *SaveUserReq) (*User,
 	_, err = tx.ExecContext(ctx, `INSERT INTO users(
 		id,username,password_hash,permissions,disabled,created_at,nickname,phone,email,company,department,section,position,updated_at
 	) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		u.ID, u.Username, hash, string(p), r.Disabled, now, profile.DisplayName, profile.Phone, profile.Email, profile.Company, profile.Department, profile.Section, profile.Position, now)
+		u.ID, u.Username, hash, "[]", r.Disabled, now, profile.DisplayName, profile.Phone, profile.Email, profile.Company, profile.Department, profile.Section, profile.Position, now)
 	if err != nil {
 		return nil, Error(409, "user_conflict", "用户已存在或内容无效")
 	}
@@ -406,11 +400,10 @@ func (c *AuthController) CreateUser(ctx context.Context, r *SaveUserReq) (*User,
 }
 
 type UpdateUserReq struct {
-	g.Meta      `path:"/api/v1/users/{id}" method:"put" tags:"权限管理" summary:"更新用户授权及启用状态"`
-	ID          string   `json:"id" in:"path"`
-	Permissions []string `json:"permissions"`
-	RoleIDs     []string `json:"roleIds"`
-	Disabled    bool     `json:"disabled"`
+	g.Meta   `path:"/api/v1/users/{id}" method:"put" tags:"权限管理" summary:"更新用户授权及启用状态"`
+	ID       string   `json:"id" in:"path"`
+	RoleIDs  []string `json:"roleIds"`
+	Disabled bool     `json:"disabled"`
 }
 
 func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Empty, error) {
@@ -421,10 +414,6 @@ func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Emp
 	if u.ID == r.ID {
 		return nil, Error(409, "self_admin_change", "不能通过此接口撤销自己的管理权限")
 	}
-	if err = validatePermissions(r.Permissions); err != nil {
-		return nil, err
-	}
-	p, _ := json.Marshal(r.Permissions)
 	c.App.authMu.Lock()
 	defer c.App.authMu.Unlock()
 	tx, err := c.App.DB.BeginTx(ctx, nil)
@@ -432,7 +421,7 @@ func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Emp
 		return nil, err
 	}
 	defer tx.Rollback()
-	res, err := tx.ExecContext(ctx, "UPDATE users SET permissions=?,disabled=?,updated_at=? WHERE id=?", string(p), r.Disabled, time.Now().UTC(), r.ID)
+	res, err := tx.ExecContext(ctx, "UPDATE users SET disabled=?,updated_at=? WHERE id=?", r.Disabled, time.Now().UTC(), r.ID)
 	if err != nil {
 		return nil, err
 	}
@@ -457,7 +446,6 @@ func (c *AuthController) UpdateUser(ctx context.Context, r *UpdateUserReq) (*Emp
 type PatchUserReq struct {
 	g.Meta      `path:"/api/v1/users/{id}" method:"patch" tags:"权限管理" summary:"按字段更新用户"`
 	ID          string    `json:"id" in:"path" v:"required"`
-	Permissions *[]string `json:"permissions"`
 	RoleIDs     *[]string `json:"roleIds"`
 	Disabled    *bool     `json:"disabled"`
 	DisplayName *string   `json:"displayName"`
@@ -476,18 +464,13 @@ func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User,
 	if current == nil {
 		return nil, Error(401, "unauthenticated", "请先登录")
 	}
-	authChanged := r.Permissions != nil || r.RoleIDs != nil || r.Disabled != nil
+	authChanged := r.RoleIDs != nil || r.Disabled != nil
 	if current.ID == r.ID {
 		if authChanged {
 			return nil, Error(409, "self_admin_change", "不能通过此接口撤销自己的管理权限")
 		}
 	} else if _, err := RequirePage(ctx, "users.manage", "users"); err != nil {
 		return nil, err
-	}
-	if r.Permissions != nil {
-		if err := validatePermissions(*r.Permissions); err != nil {
-			return nil, err
-		}
 	}
 	patch := userProfilePatch{DisplayName: r.DisplayName, Phone: r.Phone, Email: r.Email, Company: r.Company, Department: r.Department, Section: r.Section, Position: r.Position}
 	a := c.App
@@ -550,21 +533,16 @@ func (c *AuthController) PatchUser(ctx context.Context, r *PatchUserReq) (*User,
 		}
 		return updated, nil
 	}
-	permissions := existing.Permissions
-	if r.Permissions != nil {
-		permissions = *r.Permissions
-	}
 	disabled := existing.Disabled
 	if r.Disabled != nil {
 		disabled = *r.Disabled
 	}
-	permissionsJSON, _ := json.Marshal(permissions)
 	tx, err := a.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE users SET nickname=?,phone=?,email=?,company=?,department=?,section=?,position=?,updated_at=?,permissions=?,disabled=? WHERE id=?`, profile.DisplayName, profile.Phone, profile.Email, profile.Company, profile.Department, profile.Section, profile.Position, time.Now().UTC(), string(permissionsJSON), disabled, r.ID)
+	result, err := tx.ExecContext(ctx, `UPDATE users SET nickname=?,phone=?,email=?,company=?,department=?,section=?,position=?,updated_at=?,disabled=? WHERE id=?`, profile.DisplayName, profile.Phone, profile.Email, profile.Company, profile.Department, profile.Section, profile.Position, time.Now().UTC(), disabled, r.ID)
 	if err != nil {
 		return nil, err
 	}

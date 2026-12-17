@@ -62,7 +62,7 @@ func TestResourceNumbersHTTP(t *testing.T) {
 	_, base, client := screenStartServer(t)
 	admin := screenLogin(t, client, base, "admin", screenAdminPassword).AccessToken
 	url := base + "/api/v1/resource-series"
-	httpJSON(t, client, "POST", base+"/api/v1/users", admin, map[string]any{"username": "series-reader", "password": testAdminPassword, "permissions": []string{"data.read"}}, 200)
+	httpJSON(t, client, "POST", base+"/api/v1/users", admin, map[string]any{"username": "series-reader", "password": testAdminPassword, "roleIds": httpMenuRole(t, client, base, admin, "series", "page:menu-requests")}, 200)
 	reader := screenLogin(t, client, base, "series-reader", testAdminPassword).AccessToken
 	for _, id := range []string{"group:platform-management", "page:resource-series", "page:collaboration-settings"} {
 		httpJSON(t, client, "PUT", base+"/api/v1/roles/role:user/menus", admin, map[string]any{"menuIds": []string{id}, "version": 1}, 400)

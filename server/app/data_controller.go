@@ -8,6 +8,12 @@ import (
 
 type DataController struct{ App *App }
 
+// Published resources execute their bound queries internally. Their viewers
+// cannot use the generic HTTP endpoints to browse arbitrary business tables.
+func requireDatasetPage(ctx context.Context) (*User, error) {
+	return RequirePage(ctx, "data.read", "data", "import", "development", "collector", "table-info", "databases", "connections", "queries", "reports", "dashboards", "bulletins", "screen-resources")
+}
+
 type DatasetsAPIRequest struct {
 	g.Meta       `path:"/api/v1/datasets" method:"get" tags:"Data" summary:"List accessible business datasets"`
 	IncludeFirst bool `json:"includeFirst,omitempty" in:"query"`
@@ -30,7 +36,7 @@ type ReadConnectionsResponse struct {
 }
 
 func (c *DataController) ReadConnections(ctx context.Context, _ *ReadConnectionsRequest) (*ReadConnectionsResponse, error) {
-	user, err := Require(ctx, "data.read")
+	user, err := requireDatasetPage(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -121,9 +127,15 @@ type ControlledSQLAPIRequest struct {
 }
 
 func (c *DataController) Tables(ctx context.Context, req *TablesAPIRequest) (*TablesAPIResponse, error) {
+	if _, err := requireDatasetPage(ctx); err != nil {
+		return nil, err
+	}
 	return c.App.tableSelection(ctx, req.DatasetID, req.Preferred, req.IncludeSchema, false)
 }
 func (c *DataController) Datasets(ctx context.Context, req *DatasetsAPIRequest) (*DatasetsAPIResponse, error) {
+	if _, err := requireDatasetPage(ctx); err != nil {
+		return nil, err
+	}
 	items, err := c.App.ListDatasets(ctx)
 	if err != nil {
 		return nil, err
@@ -136,6 +148,9 @@ func (c *DataController) Datasets(ctx context.Context, req *DatasetsAPIRequest) 
 	return res, nil
 }
 func (c *DataController) Schema(ctx context.Context, req *SchemaAPIRequest) (*SchemaAPIResponse, error) {
+	if _, err := requireDatasetPage(ctx); err != nil {
+		return nil, err
+	}
 	fields, err := c.App.Schema(ctx, req.DatasetID, req.Table)
 	if err != nil {
 		return nil, err
@@ -143,6 +158,9 @@ func (c *DataController) Schema(ctx context.Context, req *SchemaAPIRequest) (*Sc
 	return &SchemaAPIResponse{Fields: fields}, nil
 }
 func (c *DataController) Query(ctx context.Context, req *QueryAPIRequest) (*QueryResult, error) {
+	if _, err := requireDatasetPage(ctx); err != nil {
+		return nil, err
+	}
 	result, err := c.App.Query(ctx, QueryRequest{DatasetID: req.DatasetID, Table: req.Table, Fields: req.Fields, Filters: req.Filters, GroupBy: req.GroupBy, Aggregates: req.Aggregates, OrderBy: req.OrderBy, Limit: req.Limit, Offset: req.Offset})
 	if err != nil {
 		return nil, err

@@ -24,8 +24,8 @@ test('database package requires confirmation and uses a single native file opera
 })
 
 test('ordinary database managers cannot export server credentials', async ({ page }) => {
-  await installNativeMock(page, { permissions: ['datasets.manage', 'datasets.download'] })
+  await installNativeMock(page, { menuIds: ['page:databases'], permissions: ['datasets.manage', 'datasets.download', 'datasets.password', 'system.manage'] })
   await page.goto('/#databases')
   await expect(page.getByRole('button', { name: '上传数据库' })).toBeVisible()
-  await expect(page.getByRole('button', { name: /一键导出|一键上传/ })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /一键导出|一键上传|^密码$|^下载$/ })).toHaveCount(0)
 })

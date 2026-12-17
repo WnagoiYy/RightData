@@ -13,26 +13,27 @@ func TestRolesEnforceMenuAccessAndLiveRevocation(t *testing.T) {
 	ctx := userContext(t, admin)
 	configs := &app.ConfigController{App: a}
 	auth := &app.AuthController{App: a}
-	save := &app.ConfigSaveReq{ID: "analyst-role", Kind: "role", Name: "分析员", Body: json.RawMessage(`{"enabled":true,"permissions":["resources.read","docs.read"]}`), IdempotencyKey: "role-create"}
+	insertResourceConfig(t, a, "role-report", "report", "Report", app.ResourcePolicy{Enabled: true})
+	insertResourceConfig(t, a, "role-menu", "menu", "Menu", app.MenuPolicy{Enabled: true, ResourceID: "role-report", ResourceKind: "report"})
+	save := &app.ConfigSaveReq{ID: "analyst-role", Kind: "role", Name: "分析员", Body: json.RawMessage(`{"enabled":true,"menuIds":["page:docs","menu:role-menu"],"permissions":["*"]}`), IdempotencyKey: "role-create"}
 	role, err := configs.Save(ctx, save)
 	if err != nil {
 		t.Fatal(err)
 	}
-	user, err := auth.CreateUser(ctx, &app.SaveUserReq{Username: "role-reader", Password: testAdminPassword, Permissions: []string{"data.read"}, RoleIDs: []string{role.ID}})
+	user, err := auth.CreateUser(ctx, &app.SaveUserReq{Username: "role-reader", Password: testAdminPassword, RoleIDs: []string{role.ID}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !app.HasPermission(user, "docs.read") || len(user.DirectPermissions) != 1 || len(user.RoleIDs) != 1 {
+	if app.HasPermission(user, "*") || !app.HasPermission(user, "docs.read") || len(user.RoleIDs) != 1 {
 		t.Fatalf("role not resolved: %#v", user)
 	}
-	insertResourceConfig(t, a, "role-report", "report", "Report", app.ResourcePolicy{Enabled: true})
-	insertResourceConfig(t, a, "role-menu", "menu", "Menu", app.MenuPolicy{Enabled: true, RoleIDs: []string{role.ID}, ResourceID: "role-report", ResourceKind: "report"})
 	resources := &app.ResourceController{App: a}
 	menus, err := resources.Menus(userContext(t, user), &app.MenuListReq{})
 	if err != nil || len(menus.Items) != 1 {
 		t.Fatalf("assigned menu unavailable: %#v %v", menus, err)
 	}
 	outsider := persistedUser(t, a, "role-outsider", "resources.read")
+	outsider.MenuIDs = []string{"page:screens"}
 	checkListedRoles := func() {
 		t.Helper()
 		list, err := auth.Users(ctx, &app.UsersReq{})
@@ -69,7 +70,7 @@ func TestRolesEnforceMenuAccessAndLiveRevocation(t *testing.T) {
 	}
 	save.Version = role.Version
 	save.IdempotencyKey = "role-disable"
-	save.Body = json.RawMessage(`{"enabled":false,"permissions":["resources.read","docs.read"]}`)
+	save.Body = json.RawMessage(`{"enabled":false,"menuIds":["page:docs","menu:role-menu"]}`)
 	role, err = configs.Save(ctx, save)
 	if err != nil {
 		t.Fatal(err)
@@ -78,7 +79,7 @@ func TestRolesEnforceMenuAccessAndLiveRevocation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if app.HasPermission(current, "docs.read") || !app.HasPermission(current, "data.read") {
+	if app.HasPermission(current, "docs.read") || app.HasPermission(current, "data.read") {
 		t.Fatalf("disabled role still effective: %#v", current)
 	}
 	checkListedRoles()
@@ -86,8 +87,8 @@ func TestRolesEnforceMenuAccessAndLiveRevocation(t *testing.T) {
 	if revision == nextRevision {
 		t.Fatal("role revocation did not invalidate authorization")
 	}
-	// Removing assignments leaves direct permissions intact and is atomic.
-	_, err = auth.UpdateUser(ctx, &app.UpdateUserReq{ID: user.ID, Permissions: []string{"data.read"}, RoleIDs: []string{}})
+	// Removing assignments leaves no menu access.
+	_, err = auth.UpdateUser(ctx, &app.UpdateUserReq{ID: user.ID, RoleIDs: []string{}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,7 +96,7 @@ func TestRolesEnforceMenuAccessAndLiveRevocation(t *testing.T) {
 	if err != nil || len(current.RoleIDs) != 0 {
 		t.Fatalf("assignment not removed: %#v %v", current, err)
 	}
-	_, err = auth.UpdateUser(ctx, &app.UpdateUserReq{ID: user.ID, Permissions: []string{"*"}, RoleIDs: []string{"missing"}})
+	_, err = auth.UpdateUser(ctx, &app.UpdateUserReq{ID: user.ID, RoleIDs: []string{"missing"}})
 	requireAPIError(t, err, 400, "invalid_roles")
 	current, _ = a.UserByID(ctx, user.ID)
 	if app.HasPermission(current, "*") {

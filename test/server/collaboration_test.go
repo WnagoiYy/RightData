@@ -97,7 +97,7 @@ func TestCollaboration(t *testing.T) {
 func TestCollaborationMenuApproval(t *testing.T) {
 	_, base, client := screenStartServer(t)
 	admin := screenLogin(t, client, base, "admin", screenAdminPassword)
-	user := httpJSON(t, client, http.MethodPost, base+"/api/v1/users", admin.AccessToken, map[string]any{"username": "apply-user", "password": testAdminPassword, "permissions": []string{"data.read"}}, 200)
+	user := httpJSON(t, client, http.MethodPost, base+"/api/v1/users", admin.AccessToken, map[string]any{"username": "apply-user", "password": testAdminPassword, "roleIds": httpMenuRole(t, client, base, admin.AccessToken, "apply", "page:menu-requests")}, 200)
 	if len(user.Data) == 0 {
 		t.Fatal("missing account")
 	}
@@ -140,7 +140,7 @@ func TestCollaborationPersonalMenuGrants(t *testing.T) {
 	admin := screenLogin(t, client, base, "admin", screenAdminPassword)
 	endpoint := base + "/api/v1/collaboration"
 	create := func(username string) app.SessionResult {
-		httpJSON(t, client, "POST", base+"/api/v1/users", admin.AccessToken, map[string]any{"username": username, "password": testAdminPassword, "permissions": []string{"data.read"}}, 200)
+		httpJSON(t, client, "POST", base+"/api/v1/users", admin.AccessToken, map[string]any{"username": username, "password": testAdminPassword, "roleIds": httpMenuRole(t, client, base, admin.AccessToken, username, "page:menu-requests")}, 200)
 		return screenLogin(t, client, base, username, testAdminPassword)
 	}
 	a, b := create("grant-user-a"), create("grant-user-b")
@@ -236,7 +236,7 @@ func TestCollaborationReportGrantWithRole(t *testing.T) {
 	saveConfig("grant-report", "report", map[string]any{"enabled": true})
 	saveConfig("grant-menu", "menu", map[string]any{"enabled": true, "resourceKind": "report", "resourceId": "grant-report"})
 	saveConfig("grant-role", "role", map[string]any{"enabled": true, "permissions": []string{}, "menuIds": []string{"menu:grant-menu"}})
-	httpJSON(t, client, "POST", base+"/api/v1/users", admin.AccessToken, map[string]any{"username": "report-reader", "password": testAdminPassword, "permissions": []string{"data.read"}}, 200)
+	httpJSON(t, client, "POST", base+"/api/v1/users", admin.AccessToken, map[string]any{"username": "report-reader", "password": testAdminPassword}, 200)
 	reader := screenLogin(t, client, base, "report-reader", testAdminPassword)
 	check := func(status int) {
 		t.Helper()

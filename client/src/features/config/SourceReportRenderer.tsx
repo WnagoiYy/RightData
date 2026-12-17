@@ -61,7 +61,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const visible = fields.filter(field => field.isShow)
   const searchFields = body.canSearch !== false ? fields.filter(field => field.searchType && field.searchType !== '无') : []
   const canExportAll = body.canDownload !== false && !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.export'))
-  const canWrite = !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.write'))
+  const canWrite = !preview && !!api
   const activeFilters = useMemo(() => analysisFilters ? [...analysisFilters, ...filters] : filters, [analysisFilters, filters])
   const requestKey = useMemo(() => JSON.stringify({ body, activeFilters, sorts, page, pageSize, revision }), [body, activeFilters, sorts, page, pageSize, revision])
   useEffect(() => {

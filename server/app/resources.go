@@ -21,15 +21,15 @@ type ResourcePolicy struct {
 }
 
 type MenuPolicy struct {
-	System       bool     `json:"system,omitempty"`
-	Page         string   `json:"page,omitempty"`
-	Hidden       bool     `json:"hidden,omitempty"`
-	Enabled      bool     `json:"enabled"`
-	RoleIDs      []string `json:"roleIds"`
-	ParentID     string   `json:"parentId"`
-	Order        int      `json:"order"`
-	ResourceID   string   `json:"resourceId"`
-	ResourceKind string   `json:"resourceKind"`
+	System  bool   `json:"system,omitempty"`
+	Page    string `json:"page,omitempty"`
+	Hidden  bool   `json:"hidden,omitempty"`
+	Enabled bool   `json:"enabled"`
+
+	ParentID     string `json:"parentId"`
+	Order        int    `json:"order"`
+	ResourceID   string `json:"resourceId"`
+	ResourceKind string `json:"resourceKind"`
 }
 
 func isResourceKind(kind string) bool {
@@ -42,7 +42,7 @@ func validateResourceConfig(kind string, body json.RawMessage) error {
 		if !strings.HasPrefix(strings.TrimSpace(string(body)), "{") || json.Unmarshal(body, &role) != nil {
 			return Error(400, "invalid_role", "角色配置无效")
 		}
-		return validatePermissions(role.Permissions)
+		return nil
 	}
 	if !isResourceKind(kind) && kind != "menu" {
 		return nil
@@ -86,9 +86,6 @@ func parseMenuPolicy(body json.RawMessage) (MenuPolicy, error) {
 	}
 	if err := validateDefinitionIDs(menu.DefinitionIDs); err != nil {
 		return MenuPolicy{}, err
-	}
-	if err := validatePermissions(menu.RoleIDs); err != nil {
-		return MenuPolicy{}, Error(400, "invalid_roles", "菜单角色配置无效")
 	}
 	return menu.MenuPolicy, nil
 }
@@ -163,19 +160,6 @@ func menuAccessible(user *User, id string, records map[string]menuRecord) bool {
 		menu, ok := records[id]
 		if !ok || seen[id] || len(seen) >= 64 || !menu.Enabled || user == nil || user.Disabled {
 			return false
-		}
-		if len(menu.RoleIDs) > 0 && !HasPermission(user, "*") {
-			allowed := false
-			for _, roleID := range menu.RoleIDs {
-				for _, assigned := range user.activeRoles {
-					if roleID == assigned {
-						allowed = true
-					}
-				}
-			}
-			if !allowed {
-				return false
-			}
 		}
 		seen[id] = true
 		id = menu.ParentID
@@ -298,7 +282,7 @@ func (c *ResourceController) Menus(ctx context.Context, req *MenuListReq) (*Menu
 				item := menuItem(menu)
 				item.CanExport = resource.download && HasPermission(u, "data.export")
 				item.CanDrill = resource.drill && HasPermission(u, "data.read")
-				item.CanMutate = resource.mutate && HasPermission(u, "data.write")
+				item.CanMutate = resource.mutate
 				bindings[menu.ID] = item
 			}
 			for id := menu.ID; id != ""; id = records[id].ParentID {

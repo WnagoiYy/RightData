@@ -150,14 +150,13 @@ func (a *App) ensureExampleScreenConfigs(ctx context.Context, dataset exampleDat
 	}
 	menuBody := func(screenID string, order int) ([]byte, error) {
 		return json.Marshal(struct {
-			Enabled      bool     `json:"enabled"`
-			Hidden       bool     `json:"hidden"`
-			RoleIDs      []string `json:"roleIds"`
-			ParentID     string   `json:"parentId"`
-			Order        int      `json:"order"`
-			ResourceID   string   `json:"resourceId"`
-			ResourceKind string   `json:"resourceKind"`
-		}{true, true, []string{}, "", order, screenID, "screen"})
+			Enabled      bool   `json:"enabled"`
+			Hidden       bool   `json:"hidden"`
+			ParentID     string `json:"parentId"`
+			Order        int    `json:"order"`
+			ResourceID   string `json:"resourceId"`
+			ResourceKind string `json:"resourceKind"`
+		}{true, true, "", order, screenID, "screen"})
 	}
 	defaultBody, err := json.Marshal(struct {
 		ScreenID string `json:"screenId"`

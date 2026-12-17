@@ -193,16 +193,13 @@ func (c *FilesController) UploadDataFile(ctx context.Context, req *UploadDataFil
 }
 
 func (c *FilesController) DataFilePassword(ctx context.Context, req *DataFilePasswordReq) (*DataFilePasswordRes, error) {
-	user, err := RequirePage(ctx, "datasets.password", "databases")
+	user, err := Require(ctx, "*")
 	if err != nil {
 		return nil, err
 	}
 	item, err := c.App.dataFile(ctx, req.ID)
 	if err != nil {
 		return nil, safePublicError(err, "读取数据库密码失败")
-	}
-	if !canAccessDataFile(user, item) {
-		return nil, Error(403, "forbidden", "不能读取其他用户的数据库密码")
 	}
 	c.App.Audit(ctx, user.ID, "data_file", "password_reveal", item.ID, "success", 0)
 	return &DataFilePasswordRes{Password: item.Password}, nil
@@ -218,7 +215,7 @@ func (c *FilesController) BackupDataFile(ctx context.Context, req *BackupDataFil
 		return nil, safePublicError(err, "读取数据库文件失败")
 	}
 	if !canAccessDataFile(user, source) {
-		return nil, Error(403, "forbidden", "不能备份其他用户的数据库文件")
+		return nil, Error(403, "forbidden", "仅管理员可备份系统库")
 	}
 	if source.Kind == "backup" {
 		return nil, Error(409, "backup_source_invalid", "备份文件不能再次生成备份")
@@ -237,16 +234,13 @@ func (c *FilesController) BackupDataFile(ctx context.Context, req *BackupDataFil
 }
 
 func (c *FilesController) DownloadDataFile(ctx context.Context, req *DownloadDataFileReq) (*DownloadDataFileRes, error) {
-	user, err := RequirePage(ctx, "datasets.download", "databases")
+	user, err := Require(ctx, "*")
 	if err != nil {
 		return nil, err
 	}
 	item, err := c.App.dataFile(ctx, req.ID)
 	if err != nil {
 		return nil, safePublicError(err, "读取数据库文件失败")
-	}
-	if !canAccessDataFile(user, item) {
-		return nil, Error(403, "forbidden", "不能下载其他用户的数据库文件")
 	}
 	path, name := item.Path, item.Name
 	var temporary string

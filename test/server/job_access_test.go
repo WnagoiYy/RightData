@@ -43,7 +43,7 @@ func waitBusinessHTTPJob(t *testing.T, client *http.Client, base, token, id stri
 func TestBusinessExportOwnerCanTrackCancelDownloadAndReportWithoutJobPermissions(t *testing.T) {
 	a, base, client := screenStartServer(t)
 	prepareBusinessDataset(t, a, "editor-db")
-	roleBody := map[string]any{"enabled": true, "permissions": []string{"data.export"}, "menuIds": []string{"page:data"}}
+	roleBody := map[string]any{"enabled": true, "menuIds": []string{"page:data"}}
 	editorSave(t, a, "job-export-role", "role", roleBody, 0)
 	owner := businessJobUser(t, a, client, base, "job-export-owner", "job-export-role")
 	other := businessJobUser(t, a, client, base, "job-export-other", "job-export-role")
@@ -84,7 +84,7 @@ func TestBusinessExportOwnerCanTrackCancelDownloadAndReportWithoutJobPermissions
 		t.Fatalf("client report missing: %#v", report)
 	}
 	// The same login must lose the business fallback when the role changes.
-	roleBody["permissions"] = []string{}
+	roleBody["menuIds"] = []string{}
 	editorSave(t, a, "job-export-role", "role", roleBody, 1)
 	for _, suffix := range []string{"", "/download"} {
 		httpJSON(t, client, http.MethodGet, base+"/api/v1/jobs/"+job.ID+suffix, owner.AccessToken, nil, http.StatusForbidden)
@@ -99,7 +99,7 @@ func TestReportOnlyJobOwnerAccessTracksMenuAndDownloadPolicy(t *testing.T) {
 	editorSave(t, a, "job-report", "report", report, 0)
 	menu := app.MenuPolicy{Enabled: true, ResourceID: "job-report", ResourceKind: "report"}
 	editorSave(t, a, "job-report-menu", "menu", menu, 0)
-	editorSave(t, a, "job-report-role", "role", map[string]any{"enabled": true, "permissions": []string{"resources.read", "data.export"}, "menuIds": []string{"menu:job-report-menu"}}, 0)
+	editorSave(t, a, "job-report-role", "role", map[string]any{"enabled": true, "menuIds": []string{"menu:job-report-menu"}}, 0)
 	owner := businessJobUser(t, a, client, base, "job-report-owner", "job-report-role")
 	if app.HasPage(owner.User, "data") || app.HasPage(owner.User, "databases") {
 		t.Fatal("fixture has a generic data page")
@@ -137,7 +137,7 @@ func TestReportOnlyJobOwnerAccessTracksMenuAndDownloadPolicy(t *testing.T) {
 func TestImportAndBackupOwnersUseCurrentBusinessAccess(t *testing.T) {
 	a, base, client := screenStartServer(t)
 	prepareImportDataset(t, a, "imports-db")
-	roleBody := map[string]any{"enabled": true, "permissions": []string{"data.write", "datasets.manage"}, "menuIds": []string{"page:import", "page:databases"}}
+	roleBody := map[string]any{"enabled": true, "menuIds": []string{"page:import", "page:databases"}}
 	editorSave(t, a, "job-maintenance-role", "role", roleBody, 0)
 	owner := businessJobUser(t, a, client, base, "job-maintenance-owner", "job-maintenance-role")
 	if _, err := a.DB.ExecContext(testContext(t), `UPDATE data_files SET owner_id=? WHERE id='imports-db'`, owner.User.ID); err != nil {
@@ -156,7 +156,6 @@ func TestImportAndBackupOwnersUseCurrentBusinessAccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	requireJobSucceeded(t, waitBusinessHTTPJob(t, client, base, owner.AccessToken, backup.JobID).Job)
-	roleBody["permissions"] = []string{}
 	// These management menus themselves provide their required capability.
 	// Removing both grants models an actual revocation of business access.
 	roleBody["menuIds"] = []string{}

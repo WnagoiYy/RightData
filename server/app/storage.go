@@ -437,7 +437,7 @@ func (a *App) initializeSchema(ctx context.Context, firstStartup bool) error {
 		if e != nil {
 			return e
 		}
-		if _, err = tx.ExecContext(ctx, "INSERT INTO users(id,username,password_hash,permissions,disabled,created_at) VALUES (?, ?, ?, ?, false, ?)", NewID(), a.Config.AdminUsername, hash, `["*"]`, time.Now().UTC()); err != nil {
+		if _, err = tx.ExecContext(ctx, "INSERT INTO users(id,username,password_hash,permissions,disabled,created_at) VALUES (?, ?, ?, ?, false, ?)", NewID(), a.Config.AdminUsername, hash, `[]`, time.Now().UTC()); err != nil {
 			return err
 		}
 	}

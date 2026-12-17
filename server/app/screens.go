@@ -56,9 +56,8 @@ func requireScreenManager(user *User) error {
 // The system database has one connection. A mutation checks both current authority
 // and the resource in its transaction, without trying to acquire authMu afterward.
 func checkScreenMutation(ctx context.Context, tx *sql.Tx, actorID, screenID string) error {
-	var permissions string
 	var disabled bool
-	err := tx.QueryRowContext(ctx, `SELECT permissions,disabled FROM users WHERE id=?`, actorID).Scan(&permissions, &disabled)
+	err := tx.QueryRowContext(ctx, `SELECT disabled FROM users WHERE id=?`, actorID).Scan(&disabled)
 	if errors.Is(err, sql.ErrNoRows) || disabled {
 		return Error(401, "unauthenticated", "用户会话已失效")
 	}
@@ -66,9 +65,6 @@ func checkScreenMutation(ctx context.Context, tx *sql.Tx, actorID, screenID stri
 		return err
 	}
 	user := &User{ID: actorID}
-	if json.Unmarshal([]byte(permissions), &user.Permissions) != nil {
-		return Error(403, "forbidden", "没有大屏管理权限")
-	}
 	if err = resolveUserRolesWith(ctx, tx, user); err != nil {
 		return err
 	}

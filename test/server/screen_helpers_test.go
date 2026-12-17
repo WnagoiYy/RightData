@@ -207,10 +207,10 @@ func screenLogin(t *testing.T, client *http.Client, base, username, password str
 	return result
 }
 
-func screenCreateUser(t *testing.T, client *http.Client, base, adminToken, username string, permissions ...string) (app.User, app.SessionResult) {
+func screenCreateUser(t *testing.T, client *http.Client, base, adminToken, username string, menus ...string) (app.User, app.SessionResult) {
 	t.Helper()
 	envelope := screenJSON(t, client, http.MethodPost, base+"/api/v1/users", adminToken, nil, map[string]any{
-		"username": username, "password": screenAdminPassword, "permissions": permissions,
+		"username": username, "password": screenAdminPassword, "roleIds": httpMenuRole(t, client, base, adminToken, username, menus...),
 	}, http.StatusOK)
 	var user app.User
 	if err := json.Unmarshal(envelope.Data, &user); err != nil || user.ID == "" {

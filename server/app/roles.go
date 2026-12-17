@@ -10,21 +10,8 @@ import (
 )
 
 type rolePolicy struct {
-	Enabled     *bool    `json:"enabled"`
-	Permissions []string `json:"permissions"`
-	MenuIDs     []string `json:"menuIds"`
-}
-
-func validatePermissions(permissions []string) error {
-	if len(permissions) > 100 {
-		return Error(400, "invalid_permissions", "权限数量超限")
-	}
-	for _, permission := range permissions {
-		if strings.TrimSpace(permission) != permission || permission == "" || len(permission) > 100 {
-			return Error(400, "invalid_permissions", "权限标识无效")
-		}
-	}
-	return nil
+	Enabled *bool    `json:"enabled"`
+	MenuIDs []string `json:"menuIds"`
 }
 
 func (a *App) resolveUserRoles(ctx context.Context, user *User) error {
@@ -90,24 +77,12 @@ func resolveRoles(ctx context.Context, queryer roleQueryer, users []*User, userI
 		return err
 	}
 	approved.Close()
-	// Wildcard and direct grants only need built-in page/group state here.
 	// Explicit dynamic grants also depend on their saved ancestor chains.
 	dynamic := false
 	for _, user := range users {
-		collectUserGrants(user, assignments[user.ID])
-		for _, menu := range extra[user.ID] {
-			if !slices.Contains(user.MenuIDs, menu) {
-				user.MenuIDs = append(user.MenuIDs, menu)
-			}
-			for _, p := range menuPermissions(menu) {
-				if !slices.Contains(user.Permissions, p) {
-					user.Permissions = append(user.Permissions, p)
-				}
-			}
-		}
-		sort.Strings(user.MenuIDs)
+		collectUserGrants(user, assignments[user.ID], extra[user.ID])
 		for _, id := range user.MenuIDs {
-			if id != "menu:*" && strings.HasPrefix(id, "menu:") {
+			if strings.HasPrefix(id, "menu:") {
 				dynamic = true
 				break
 			}
@@ -123,41 +98,25 @@ func resolveRoles(ctx context.Context, queryer roleQueryer, users []*User, userI
 	return nil
 }
 
-func collectUserGrants(user *User, roles []assignedRole) {
-	user.DirectPermissions = append([]string{}, user.Permissions...)
+func collectUserGrants(user *User, roles []assignedRole, approved []string) {
+	user.Permissions = nil
 	user.RoleIDs = []string{}
-	user.activeRoles = nil
-	effective := map[string]bool{}
-	menus := legacyMenuGrants(user.DirectPermissions)
-	for _, permission := range user.DirectPermissions {
-		effective[permission] = true
+	menus := map[string]bool{}
+	for _, id := range approved {
+		menus[id] = true
 	}
 	for _, assignment := range roles {
 		user.RoleIDs = append(user.RoleIDs, assignment.id)
 		var role rolePolicy
-		if json.Unmarshal([]byte(assignment.body), &role) != nil || validatePermissions(role.Permissions) != nil || (role.Enabled != nil && !*role.Enabled) {
+		if json.Unmarshal([]byte(assignment.body), &role) != nil || (role.Enabled != nil && !*role.Enabled) {
 			continue
 		}
-		user.activeRoles = append(user.activeRoles, assignment.id)
-		for _, permission := range role.Permissions {
-			effective[permission] = true
+		if assignment.id == "role:administrator" {
+			user.Permissions = append(user.Permissions, "*")
 		}
-		if role.MenuIDs == nil {
-			for id := range legacyMenuGrants(role.Permissions) {
-				menus[id] = true
-			}
-		} else {
-			for _, id := range role.MenuIDs {
-				menus[id] = true
-				for _, permission := range menuPermissions(id) {
-					effective[permission] = true
-				}
-			}
+		for _, id := range role.MenuIDs {
+			menus[id] = true
 		}
-	}
-	user.Permissions = []string{}
-	for permission := range effective {
-		user.Permissions = append(user.Permissions, permission)
 	}
 	user.MenuIDs = []string{}
 	for id := range menus {
@@ -168,31 +127,38 @@ func collectUserGrants(user *User, roles []assignedRole) {
 
 func filterUserGrants(user *User, records map[string]menuRecord) {
 	filterSystemMenuGrants(user, records)
+	capabilities := map[string]bool{}
 	for _, id := range user.MenuIDs {
-		if menuProvidesDataRead(id) {
-			if !slices.Contains(user.Permissions, "data.read") {
-				user.Permissions = append(user.Permissions, "data.read")
-			}
-			break
+		for _, p := range menuPermissions(id) {
+			capabilities[p] = true
 		}
 	}
-	filtered := []string{}
-	for _, permission := range user.Permissions {
-		if permission == "*" || permissionMenuAllowed(user, permission) {
-			filtered = append(filtered, permission)
-		}
+	if slices.Contains(user.Permissions, "*") {
+		capabilities["*"] = true
 	}
-	user.Permissions = filtered
+	user.Permissions = []string{}
+	for p := range capabilities {
+		user.Permissions = append(user.Permissions, p)
+	}
 	sort.Strings(user.Permissions)
 }
 
-// A missing roleIds field preserves assignments for older clients.
+// A missing roleIds field preserves assignments on partial updates.
 func saveUserRoles(ctx context.Context, tx *sql.Tx, userID string, roleIDs []string) error {
 	if roleIDs == nil {
 		return nil
 	}
 	if len(roleIDs) > 100 {
 		return Error(400, "invalid_roles", "角色数量超限")
+	}
+	if !HasPermission(CurrentUser(ctx), "*") {
+		var admin bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM user_roles WHERE user_id=? AND role_id='role:administrator')", userID).Scan(&admin); err != nil {
+			return err
+		}
+		if admin != slices.Contains(roleIDs, "role:administrator") {
+			return Error(403, "forbidden", "仅管理员可变更管理员角色")
+		}
 	}
 	seen := map[string]bool{}
 	for _, id := range roleIDs {

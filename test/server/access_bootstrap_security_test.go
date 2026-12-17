@@ -78,10 +78,15 @@ func TestAccessBootstrapSecurityBoundaries(t *testing.T) {
 		t.Fatalf("disabled dynamic menu left residual resources.read permission: %#v", current.User)
 	}
 
+	opsRole := createRole("business-ops-role", "page:databases")
+	ops := createRoleUser("business-ops", opsRole.ID)
+	httpJSON(t, client, http.MethodGet, base+"/api/v1/data-files/package/download", ops.AccessToken, nil, http.StatusForbidden)
+	httpJSON(t, client, http.MethodPost, base+"/api/v1/data-files/package/restore", ops.AccessToken, map[string]any{}, http.StatusForbidden)
+
 	exampleRole := createRole("example-screen-reader-role", "menu:example-menu-sales-pulse")
 	exampleReader := createRoleUser("example-screen-reader", exampleRole.ID)
 	exampleAccess := readMe(exampleReader.AccessToken)
-	if len(exampleAccess.DirectPermissions) != 0 || !app.HasPermission(exampleAccess.User, "resources.read") || !app.HasPermission(exampleAccess.User, "data.read") {
+	if !app.HasPermission(exampleAccess.User, "resources.read") || !app.HasPermission(exampleAccess.User, "data.read") {
 		t.Fatalf("resource-only role did not derive read capabilities from its menu: %#v", exampleAccess.User)
 	}
 	if slices.Contains(exampleAccess.MenuIDs, "page:data") || !slices.Contains(exampleAccess.MenuIDs, "menu:example-menu-sales-pulse") {
@@ -107,6 +112,8 @@ func TestAccessBootstrapSecurityBoundaries(t *testing.T) {
 	if exampleRows.Total != 120 || len(exampleRows.Rows) != 120 {
 		t.Fatalf("resource-only role query returned total=%d rows=%d, want 120", exampleRows.Total, len(exampleRows.Rows))
 	}
+	httpJSON(t, client, http.MethodGet, base+"/api/v1/datasets", exampleReader.AccessToken, nil, http.StatusForbidden)
+	httpJSON(t, client, http.MethodPost, base+"/api/v1/datasets/example/tables/sales/query", exampleReader.AccessToken, map[string]any{}, http.StatusForbidden)
 	revokedExampleRole := screenJSON(t, client, http.MethodPut, base+"/api/v1/roles/"+exampleRole.ID+"/menus", admin.AccessToken, nil,
 		map[string]any{"menuIds": []string{}, "version": exampleRole.Version}, http.StatusOK)
 	if revokedExampleRole.Code != "ok" {
@@ -137,7 +144,7 @@ func TestAccessBootstrapSecurityBoundaries(t *testing.T) {
 	})
 	screenRole := createRole("screen-manager-role", "page:screen-resources")
 	screenManager := createRoleUser("role-screen-manager", screenRole.ID)
-	if len(screenManager.User.DirectPermissions) != 0 || !app.HasPermission(screenManager.User, "config.write") {
+	if !app.HasPermission(screenManager.User, "config.write") {
 		t.Fatalf("screen manager did not receive config.write only through its role: %#v", screenManager.User)
 	}
 
@@ -223,7 +230,7 @@ func TestMenuPageScopesForFilesAndLogs(t *testing.T) {
 		requireAPIError(t, err, http.StatusForbidden, "forbidden")
 	}
 	listed, err := files.ListDataFiles(connectionsCtx, &app.ListDataFilesReq{})
-	if err != nil || len(listed.Items) != 1 || listed.Items[0].ID != "connections-owned-db" {
+	if err != nil || !slices.ContainsFunc(listed.Items, func(item app.DataFile) bool { return item.ID == "connections-owned-db" }) {
 		t.Fatalf("connections page could not list its owned database: %#v err=%v", listed, err)
 	}
 	connection, err := files.CreateConnection(connectionsCtx, &app.CreateConnectionReq{FileID: "connections-owned-db", Name: "Owned database"})
@@ -287,8 +294,8 @@ func TestMenuPageScopesForFilesAndLogs(t *testing.T) {
 		userID := "direct-" + permission
 		persistedUser(t, a, userID, permission)
 		resolved, resolveErr := a.UserByID(testContext(t), userID)
-		if resolveErr != nil || !app.HasPermission(resolved, permission) {
-			t.Fatalf("UserByID stripped direct permission %s: %#v err=%v", permission, resolved, resolveErr)
+		if resolveErr != nil || app.HasPermission(resolved, permission) {
+			t.Fatalf("UserByID retained obsolete permission %s: %#v err=%v", permission, resolved, resolveErr)
 		}
 	}
 }
@@ -369,8 +376,8 @@ func TestPermissionMenuCatalogSeparatesSystemGroups(t *testing.T) {
 	if configGroup.Name != "业务配置目录" || !configGroup.Disabled {
 		t.Fatalf("permission menu group lost saved name or disabled state: %#v", configGroup)
 	}
-	if len(configGroup.RoleIDs) != 1 || configGroup.RoleIDs[0] != markerRole.ID {
-		t.Fatalf("permission menu group lost saved role IDs: %#v", configGroup)
+	if bytes.Contains(catalogEnvelope.Data, []byte(`"roleIds"`)) {
+		t.Fatal("obsolete role filter still in menu catalog")
 	}
 	for _, item := range catalog.Items {
 		if strings.HasPrefix(item.ID, "group:") {

@@ -31,7 +31,7 @@ test('import and export logs use job audit records and distinguish submission fr
 });
 
 test('read-only logs show and filter names across client exports, queries and access without user lookups', async ({ page }) => {
-  const control = await installNativeMock(page, { permissions: ['logs.read'] });
+  const control = await installNativeMock(page, { menuIds: ['page:access-log','page:relay-log','page:query-log','page:import-log','page:export-log','page:collection-log','page:collector-log'], permissions: ['logs.read'] });
   const names = { actorId: 'raw-user-id', actorName: '报表审核员', targetName: '权益业务库 / 月度明细' };
   control.clientEvents = [{ ...names, eventId: 'client-event', occurredAt: '2026-10-23T00:00:00Z', receivedAt: '2026-10-23T00:00:01Z', action: 'file_generation', targetId: 'raw-job-id', outcome: 'success', applied: true }];
   await page.goto('/#export-log');
@@ -54,7 +54,7 @@ test('read-only logs show and filter names across client exports, queries and ac
 });
 
 test('job log paging retains the next page when category filtering reduces visible rows', async ({ page }) => {
-  const control = await installNativeMock(page, { permissions: ['logs.read'] });
+  const control = await installNativeMock(page, { menuIds: ['page:access-log','page:relay-log','page:query-log','page:import-log','page:export-log','page:collection-log','page:collector-log'], permissions: ['logs.read'] });
   control.logs = Array.from({ length: 50 }, (_, index) => ({ id: `log-${index}`, category: 'job', action: index === 0 ? 'submit_import' : 'submit_export', target: `job-${index}`, outcome: 'success', createdAt: '2026-10-23T00:00:00Z' }));
   await page.goto('/#import-log');
   await expect(page.getByText('提交导入', { exact: true })).toBeVisible();

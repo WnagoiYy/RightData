@@ -101,9 +101,8 @@ func TestHTTPHeaderIdempotencyAndAuthorizationRevision(t *testing.T) {
 		t.Fatalf("invalid replayed config version: %s: %v", secondConfig.Data, err)
 	}
 	roleBody := map[string]any{
-		"enabled":     true,
-		"permissions": []string{"data.read", "data.export", "jobs.read"},
-		"menuIds":     []string{"page:data"},
+		"enabled": true,
+		"menuIds": []string{"page:data"},
 	}
 	createdRole := request(http.MethodPut, "/api/v1/configs/revision-viewer-role", "revision-viewer-role-create", map[string]any{
 		"kind": "role", "name": "Revision viewer", "version": 0, "body": roleBody,
@@ -155,7 +154,7 @@ func TestHTTPHeaderIdempotencyAndAuthorizationRevision(t *testing.T) {
 		return me
 	}
 	beforeRevocation := readMe()
-	if !app.HasPermission(beforeRevocation.User, "data.read") || !app.HasPermission(beforeRevocation.User, "data.export") || !app.HasPermission(beforeRevocation.User, "jobs.read") || !slices.Contains(beforeRevocation.MenuIDs, "page:data") {
+	if !app.HasPermission(beforeRevocation.User, "data.read") || !app.HasPermission(beforeRevocation.User, "data.export") || app.HasPermission(beforeRevocation.User, "jobs.read") || !slices.Contains(beforeRevocation.MenuIDs, "page:data") {
 		t.Fatalf("viewer role did not provide the expected access: %#v", beforeRevocation)
 	}
 	readRows := func() int64 {
@@ -222,9 +221,8 @@ func TestHTTPHeaderIdempotencyAndAuthorizationRevision(t *testing.T) {
 	}
 
 	revokedRoleBody := map[string]any{
-		"enabled":     true,
-		"permissions": []string{"data.read", "jobs.read"},
-		"menuIds":     []string{"page:data"},
+		"enabled": true,
+		"menuIds": []string{"page:table-info"},
 	}
 	revokedRoleEnvelope := request(http.MethodPut, "/api/v1/configs/revision-viewer-role", "revision-viewer-role-revoke-export", map[string]any{
 		"kind": "role", "name": viewerRole.Name, "version": viewerRole.Version, "body": revokedRoleBody,
@@ -234,7 +232,7 @@ func TestHTTPHeaderIdempotencyAndAuthorizationRevision(t *testing.T) {
 		t.Fatal(err)
 	}
 	afterRevocation := readMe()
-	if afterRevocation.AuthzRevision == beforeRevocation.AuthzRevision || app.HasPermission(afterRevocation.User, "data.export") || !app.HasPermission(afterRevocation.User, "data.read") || !app.HasPermission(afterRevocation.User, "jobs.read") {
+	if afterRevocation.AuthzRevision == beforeRevocation.AuthzRevision || app.HasPermission(afterRevocation.User, "data.export") || !app.HasPermission(afterRevocation.User, "data.read") || app.HasPermission(afterRevocation.User, "jobs.read") {
 		t.Fatalf("role export revocation did not update effective authorization: before=%#v after=%#v", beforeRevocation, afterRevocation)
 	}
 	deniedExport := httpJSON(t, client, http.MethodPost, base+"/api/v1/export-jobs", viewerSession.AccessToken, map[string]any{

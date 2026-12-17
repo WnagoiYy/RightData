@@ -95,6 +95,7 @@ func TestResourceUserExecutesBoundQueryWithoutConfigRead(t *testing.T) {
 func TestResourceExecutionRejectsInaccessibleBindings(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	reader := persistedUser(t, a, "binding-reader", "resources.read", "resource.view", "definition.use")
+	reader.MenuIDs = []string{"menu:visible-menu", "menu:disabled-menu", "menu:enabled-child", "menu:disabled-resource-menu"}
 	controller := &app.ResourceController{App: a}
 
 	insertResourceConfig(t, a, "bound-query", "query", "Bound query", resourceQueryDefinition("unused", []string{"id"}, "definition.use"))
@@ -127,7 +128,7 @@ func TestResourceExecutionRejectsInaccessibleBindings(t *testing.T) {
 		Enabled: true, ParentID: "disabled-parent", ResourceID: "disabled-ancestor-resource", ResourceKind: "report",
 	})
 	insertResourceConfig(t, a, "permission-menu", "menu", "Permission entry", app.MenuPolicy{
-		Enabled: true, RoleIDs: []string{"restricted-role"}, ResourceID: "permission-resource", ResourceKind: "report",
+		Enabled: true, ResourceID: "permission-resource", ResourceKind: "report",
 	})
 	insertResourceConfig(t, a, "visible-menu", "menu", "Visible entry", app.MenuPolicy{
 		Enabled: true, ResourceID: "visible-resource", ResourceKind: "report",

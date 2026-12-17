@@ -17,9 +17,9 @@ type grantMemo struct {
 }
 
 type resolvedGrants struct {
-	direct, effective, roles, active, menus []string
-	disabled                                bool
-	size                                    int
+	effective, roles, menus []string
+	disabled                bool
+	size                    int
 }
 
 // Caller holds authMu while reading the revision and resolving any misses.
@@ -46,19 +46,17 @@ func (m *grantMemo) apply(revision string, users []*User) bool {
 		return false
 	}
 	// Check all inputs before modifying any user. A miss resolves the list in
-	// one query, with each user's original direct permissions still intact.
+	// one query.
 	for _, u := range users {
 		entry, ok := m.entries[u.ID]
-		if !ok || entry.disabled != u.Disabled || !slices.Equal(entry.direct, u.Permissions) {
+		if !ok || entry.disabled != u.Disabled {
 			return false
 		}
 	}
 	for _, u := range users {
 		entry := m.entries[u.ID]
-		u.DirectPermissions = slices.Clone(entry.direct)
 		u.Permissions = slices.Clone(entry.effective)
 		u.RoleIDs = slices.Clone(entry.roles)
-		u.activeRoles = slices.Clone(entry.active)
 		u.MenuIDs = slices.Clone(entry.menus)
 	}
 	return true
@@ -80,7 +78,7 @@ func (m *grantMemo) remember(revision string, users []*User) {
 			m.size -= old.size
 		}
 		size := len(u.ID) + 160
-		for _, values := range [][]string{u.DirectPermissions, u.Permissions, u.RoleIDs, u.activeRoles, u.MenuIDs} {
+		for _, values := range [][]string{u.Permissions, u.RoleIDs, u.MenuIDs} {
 			for _, value := range values {
 				size += len(value) + 16
 			}
@@ -90,10 +88,10 @@ func (m *grantMemo) remember(revision string, users []*User) {
 			return
 		}
 		m.entries[u.ID] = resolvedGrants{
-			size:   size,
-			direct: slices.Clone(u.DirectPermissions), effective: slices.Clone(u.Permissions),
-			roles: slices.Clone(u.RoleIDs), active: slices.Clone(u.activeRoles),
-			menus: slices.Clone(u.MenuIDs), disabled: u.Disabled,
+			size:      size,
+			effective: slices.Clone(u.Permissions),
+			roles:     slices.Clone(u.RoleIDs),
+			menus:     slices.Clone(u.MenuIDs), disabled: u.Disabled,
 		}
 		m.size += size
 	}

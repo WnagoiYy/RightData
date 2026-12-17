@@ -19,7 +19,7 @@ func TestProfileConcurrentPatchesAndGrantIsolation(t *testing.T) {
 	ctx := userContext(t, persistedUser(t, a, "profile-admin", "*"))
 	const n = 12
 	for i := range n {
-		persistedUser(t, a, fmt.Sprint("target-", i), "data.read")
+		persistedMenuUser(t, a, fmt.Sprint("target-", i), "page:data")
 	}
 	for _, name := range []string{"Z测试", "A", "a", "东", "中"} {
 		persistedUser(t, a, name, "data.read")
@@ -52,7 +52,6 @@ func TestProfileConcurrentPatchesAndGrantIsolation(t *testing.T) {
 	for _, u := range list.Items {
 		if u.ID == "target-0" {
 			u.Permissions[0] = "*"
-			u.DirectPermissions[0] = "*"
 			u.MenuIDs[0] = "page:users"
 		}
 	}
@@ -93,7 +92,7 @@ func TestProfileConcurrentPatchesAndGrantIsolation(t *testing.T) {
 		}
 		u := list.Items[index]
 		if u.Company != "company"+id || u.Department != "department"+id || app.HasPermission(u, "*") ||
-			!slices.Equal(u.DirectPermissions, []string{"data.read"}) || slices.Contains(u.MenuIDs, "page:users") {
+			!app.HasPermission(u, "data.read") || slices.Contains(u.MenuIDs, "page:users") {
 			t.Fatalf("concurrent edits or permissions changed: %+v", u)
 		}
 	}
@@ -127,7 +126,7 @@ func TestHTTPIdentityAlwaysChecksLiveAccountAndSession(t *testing.T) {
 	a, base, client := startClientEventServer(t)
 	admin := loginHTTP(t, client, base, "admin", testAdminPassword)
 	created := httpJSON(t, client, "POST", base+"/api/v1/users", admin.AccessToken, map[string]any{
-		"username": "revision-reader", "password": testAdminPassword, "permissions": []string{"users.manage"},
+		"username": "revision-reader", "password": testAdminPassword, "roleIds": httpMenuRole(t, client, base, admin.AccessToken, "revision", "page:users"),
 	}, 200)
 	var user app.User
 	if err := json.Unmarshal(created.Data, &user); err != nil {
@@ -156,9 +155,9 @@ func TestHTTPIdentityAlwaysChecksLiveAccountAndSession(t *testing.T) {
 	for range 2 {
 		httpJSON(t, client, "GET", base+"/api/v1/users", account.AccessToken, nil, 200)
 	}
-	// Account fields and direct permissions are live even if the version did
-	// not move. Session expiry is always checked individually too.
-	if _, err := a.DB.Exec(`UPDATE users SET permissions='[]',nickname='新姓名' WHERE id=?`, user.ID); err != nil {
+	// Role changes must invalidate cached access. Profile fields stay live.
+	httpJSON(t, client, "PATCH", base+"/api/v1/users/"+user.ID, admin.AccessToken, map[string]any{"roleIds": []string{}}, 200)
+	if _, err := a.DB.Exec(`UPDATE users SET nickname='新姓名' WHERE id=?`, user.ID); err != nil {
 		t.Fatal(err)
 	}
 	httpJSON(t, client, "GET", base+"/api/v1/users", account.AccessToken, nil, 403)
@@ -211,7 +210,7 @@ func TestUserProfileCreateLoginPatchAndConflicts(t *testing.T) {
 		"company":     "示例公司",
 		"department":  "研发部",
 		"section":     "数据科",
-		"permissions": []string{"docs.read"},
+		"roleIds":     httpMenuRole(t, client, base, admin.AccessToken, "profile", "page:docs"),
 	}, http.StatusOK)
 	var fields map[string]any
 	if err := json.Unmarshal(createdEnvelope.Data, &fields); err != nil {
@@ -280,7 +279,7 @@ func TestUserProfileCreateLoginPatchAndConflicts(t *testing.T) {
 	}
 
 	forbidden := httpJSON(t, client, http.MethodPatch, base+"/api/v1/users/"+created.ID, session.AccessToken, map[string]any{
-		"permissions": []string{"*"},
+		"roleIds": []string{"role:administrator"},
 	}, http.StatusConflict)
 	if forbidden.Code != "self_admin_change" {
 		t.Fatalf("self authorization patch returned %q", forbidden.Code)

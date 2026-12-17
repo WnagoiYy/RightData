@@ -132,7 +132,7 @@ func TestHTTPAuthenticationAuthorizationAndDocumentSession(t *testing.T) {
 	}
 
 	created := httpJSON(t, client, http.MethodPost, base+"/api/v1/users", admin.AccessToken, map[string]any{
-		"username": "docs-only", "password": "docs-password-at-least-12", "permissions": []string{"docs.read"},
+		"username": "docs-only", "password": "docs-password-at-least-12", "roleIds": httpMenuRole(t, client, base, admin.AccessToken, "docs", "page:docs"),
 	}, http.StatusOK)
 	if created.Code != "ok" {
 		t.Fatalf("create user failed: %#v", created)
@@ -192,7 +192,7 @@ func TestHTTPAuthenticationAuthorizationAndDocumentSession(t *testing.T) {
 		t.Fatalf("document ticket was reusable: %#v", reused)
 	}
 	if got := httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+docsUser.ID, admin.AccessToken, map[string]any{
-		"permissions": []string{}, "disabled": false,
+		"roleIds": []string{}, "disabled": false,
 	}, http.StatusOK); got.Code != "ok" {
 		t.Fatalf("permission revoke failed: %#v", got)
 	}
@@ -200,7 +200,7 @@ func TestHTTPAuthenticationAuthorizationAndDocumentSession(t *testing.T) {
 		t.Fatalf("document cookie survived permission revoke: %#v", got)
 	}
 	if got := httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+docsUser.ID, admin.AccessToken, map[string]any{
-		"permissions": []string{"docs.read"}, "disabled": false,
+		"roleIds": docsUser.RoleIDs, "disabled": false,
 	}, http.StatusOK); got.Code != "ok" {
 		t.Fatalf("permission restore failed: %#v", got)
 	}

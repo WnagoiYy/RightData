@@ -283,7 +283,7 @@ test('切换到其他页面后拒绝过期画布操作', async ({ page }) => {
 });
 
 test('只有授权角色能打开助手，重新登录后按最新授权展示', async ({ page }) => {
-  const control = await installNativeMock(page, { permissions: ['data.read'] });
+  const control = await installNativeMock(page, { menuIds: ['page:overview','page:data'], permissions: ['data.read'] });
   control.systemItems = [{ id: 'page:overview', page: 'overview', name: '系统概览' }];
   await page.goto('/#overview');
   const refresh = page.getByRole('button', { name: '刷新权限和菜单' });

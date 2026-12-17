@@ -70,6 +70,9 @@ type ConfigSaveReq struct {
 }
 
 func (c *ConfigController) Save(ctx context.Context, r *ConfigSaveReq) (*SharedConfig, error) {
+	if r.ID == "role:administrator" && !HasPermission(CurrentUser(ctx), "*") {
+		return nil, Error(403, "forbidden", "仅管理员可修改管理员角色")
+	}
 	permission := "config.write"
 	if r.Kind == "role" {
 		permission = "users.manage"
@@ -119,7 +122,12 @@ func (c *ConfigController) Save(ctx context.Context, r *ConfigSaveReq) (*SharedC
 	defer c.App.authMu.Unlock()
 	if r.Kind == "role" {
 		var role rolePolicy
-		_ = json.Unmarshal(r.Body, &role)
+		if err = json.Unmarshal(r.Body, &role); err != nil {
+			return nil, Error(400, "invalid_role", "角色配置无效")
+		}
+		if r.ID == "role:administrator" && role.Enabled != nil && !*role.Enabled {
+			return nil, Error(409, "administrator_required", "内置管理员角色不能停用")
+		}
 		if err = c.App.validateMenuIDs(ctx, role.MenuIDs); err != nil {
 			return nil, err
 		}
@@ -206,6 +214,9 @@ type ConfigDeleteReq struct {
 }
 
 func (c *ConfigController) Delete(ctx context.Context, r *ConfigDeleteReq) (*Empty, error) {
+	if r.ID == "role:administrator" {
+		return nil, Error(403, "forbidden", "内置管理员角色不可删除")
+	}
 	c.App.authMu.Lock()
 	defer c.App.authMu.Unlock()
 	tx, err := c.App.DB.BeginTx(ctx, nil)

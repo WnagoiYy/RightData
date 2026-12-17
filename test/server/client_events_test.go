@@ -38,11 +38,11 @@ func startClientEventServer(t *testing.T) (*app.App, string, *http.Client) {
 	return a, fmt.Sprintf("http://127.0.0.1:%d", server.GetListenedPort()), &http.Client{Timeout: 10 * time.Second}
 }
 
-func createClientEventUser(t *testing.T, client *http.Client, base, adminToken, username string, permissions ...string) app.SessionResult {
+func createClientEventUser(t *testing.T, client *http.Client, base, adminToken, username string) app.SessionResult {
 	t.Helper()
 	password := username + "-password-at-least-12"
 	created := httpJSON(t, client, http.MethodPost, base+"/api/v1/users", adminToken, map[string]any{
-		"username": username, "password": password, "permissions": permissions,
+		"username": username, "password": password, "roleIds": httpMenuRole(t, client, base, adminToken, username, "page:data"),
 	}, http.StatusOK)
 	var user app.User
 	if err := json.Unmarshal(created.Data, &user); err != nil || user.ID == "" {
@@ -92,7 +92,7 @@ func readHTTPJob(t *testing.T, client *http.Client, base, token, jobID string) a
 func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 	a, base, client := startClientEventServer(t)
 	admin := loginHTTP(t, client, base, "admin", testAdminPassword)
-	owner := createClientEventUser(t, client, base, admin.AccessToken, "event-owner", "jobs.read")
+	owner := createClientEventUser(t, client, base, admin.AccessToken, "event-owner")
 	seedClientEventJob(t, a, "owner-export", owner.User.ID, "export", "succeeded")
 	seedClientEventJob(t, a, "owner-import", owner.User.ID, "import", "succeeded")
 	seedClientEventJob(t, a, "admin-export", admin.User.ID, "export", "succeeded")
@@ -102,7 +102,7 @@ func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 		t.Fatalf("unreported export did not expose unknown client stage: %#v", before)
 	}
 	if got := httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+owner.User.ID, admin.AccessToken, map[string]any{
-		"permissions": []string{}, "disabled": false,
+		"roleIds": []string{}, "disabled": false,
 	}, http.StatusOK); got.Code != "ok" {
 		t.Fatalf("could not revoke owner permissions before offline report: %#v", got)
 	}
@@ -199,9 +199,9 @@ func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 		t.Fatalf("another user's receipt leaked through actor-scoped eventId: %#v", envelope)
 	}
 	if got := httpJSON(t, client, http.MethodPut, base+"/api/v1/users/"+owner.User.ID, admin.AccessToken, map[string]any{
-		"permissions": []string{"jobs.read"}, "disabled": false,
+		"roleIds": owner.User.RoleIDs, "disabled": false,
 	}, http.StatusOK); got.Code != "ok" {
-		t.Fatalf("could not restore jobs.read for report query: %#v", got)
+		t.Fatalf("could not restore the data menu for report query: %#v", got)
 	}
 
 	after := readHTTPJob(t, client, base, owner.AccessToken, "owner-export")
@@ -229,7 +229,7 @@ func TestClientEventHTTPIdempotencyIdentityAndOwnership(t *testing.T) {
 func TestClientEventLatestReportIsDeterministicForOutOfOrderDelivery(t *testing.T) {
 	a, base, client := startClientEventServer(t)
 	admin := loginHTTP(t, client, base, "admin", testAdminPassword)
-	owner := createClientEventUser(t, client, base, admin.AccessToken, "ordered-owner", "jobs.read")
+	owner := createClientEventUser(t, client, base, admin.AccessToken, "ordered-owner")
 	seedClientEventJob(t, a, "ordered-export", owner.User.ID, "export", "succeeded")
 
 	post := func(eventID, occurredAt, outcome string) *app.ClientEventReceipt {

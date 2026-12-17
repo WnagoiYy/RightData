@@ -3,15 +3,13 @@ package app
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
 	"net/mail"
 	"regexp"
 	"strings"
 	"unicode/utf8"
 )
 
-const userSelectColumns = `id,username,nickname,phone,email,company,department,section,position,builtin,created_at,updated_at,permissions,disabled`
+const userSelectColumns = `id,username,nickname,phone,email,company,department,section,position,builtin,created_at,updated_at,disabled`
 
 const usersDefinition = `(id VARCHAR PRIMARY KEY, username VARCHAR UNIQUE NOT NULL, password_hash VARCHAR NOT NULL,
  permissions VARCHAR NOT NULL, disabled BOOLEAN NOT NULL DEFAULT false, created_at TIMESTAMP NOT NULL,
@@ -47,20 +45,16 @@ type userProfilePatch struct {
 
 func scanUser(scanner userScanner, extra ...any) (*User, error) {
 	var (
-		u           User
-		permissions string
-		updatedAt   sql.NullTime
+		u         User
+		updatedAt sql.NullTime
 	)
 	// Reserve the trailing revision and session columns in the same scan slice.
 	dest := make([]any, 0, 14+len(extra))
 	dest = append(dest,
-		&u.ID, &u.Username, &u.DisplayName, &u.Phone, &u.Email, &u.Company, &u.Department, &u.Section, &u.Position, &u.Builtin, &u.CreatedAt, &updatedAt, &permissions, &u.Disabled,
+		&u.ID, &u.Username, &u.DisplayName, &u.Phone, &u.Email, &u.Company, &u.Department, &u.Section, &u.Position, &u.Builtin, &u.CreatedAt, &updatedAt, &u.Disabled,
 	)
 	if err := scanner.Scan(append(dest, extra...)...); err != nil {
 		return nil, err
-	}
-	if json.Unmarshal([]byte(permissions), &u.Permissions) != nil {
-		return nil, errors.New("用户权限配置无效")
 	}
 	if updatedAt.Valid {
 		u.UpdatedAt = updatedAt.Time

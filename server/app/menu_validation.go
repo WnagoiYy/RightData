@@ -53,15 +53,6 @@ func validateMenuMutation(ctx context.Context, tx *sql.Tx, id, kind, previousKin
 			return Error(400, "invalid_menu_resource", "菜单绑定的资源类型不一致")
 		}
 	}
-	for _, roleID := range menu.RoleIDs {
-		var exists bool
-		if err = tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM configs WHERE id=? AND kind='role')", roleID).Scan(&exists); err != nil {
-			return err
-		}
-		if !exists {
-			return Error(400, "invalid_roles", "菜单所选角色不存在")
-		}
-	}
 	return nil
 }
 

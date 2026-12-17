@@ -97,7 +97,7 @@ export function policyOf(body: unknown): ResourcePolicy {
 
 export function emptyBody(kind: Exclude<WorkspaceKind, 'all'>): ReportBody | DashboardBody | ScreenBody | MenuBody | BulletinBody | QueryDefinitionBody | RoleBody {
   if (kind === 'query') return { datasetId: '', sql: 'SELECT 1 AS value' }
-  if (kind === 'role') return { description: '', permissions: [], menuIds: [] }
+  if (kind === 'role') return { description: '', menuIds: [] }
   if (kind === 'menu') {
     return { enabled: true, parentId: '', order: 0, resourceId: '', resourceKind: '' }
   }

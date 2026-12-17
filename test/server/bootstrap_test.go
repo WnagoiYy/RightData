@@ -126,11 +126,12 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 	if testSession.User.DisplayName != "测试用户" || !testSession.User.Builtin {
 		t.Fatalf("unexpected test profile: %#v", testSession.User)
 	}
-	requireStringSet(t, admin.User.DirectPermissions, []string{"*"})
+	if !app.HasPermission(admin.User, "*") {
+		t.Fatal("missing administrator role")
+	}
 	requireStringSet(t, admin.User.RoleIDs, []string{"role:administrator"})
-	requireStringSet(t, testSession.User.DirectPermissions, []string{})
 	requireStringSet(t, testSession.User.RoleIDs, []string{"role:user"})
-	requireStringSet(t, testSession.User.Permissions, []string{"data.read", "resources.read"})
+	requireStringSet(t, testSession.User.Permissions, []string{"data.read", "resources.read", "data.export", "sql.execute"})
 	requireStringSet(t, testSession.User.MenuIDs, []string{
 		"menu:example-menu-fulfillment-board",
 		"menu:example-menu-sales-pulse",
@@ -149,13 +150,13 @@ func TestFreshInstanceBootstrapsAccountsRolesMenusAndScreens(t *testing.T) {
 	if userRole.Kind != "role" || userRole.Name != "普通用户" || ordinary.Enabled == nil || !*ordinary.Enabled {
 		t.Fatalf("unexpected ordinary role: %#v %#v", userRole, ordinary)
 	}
-	requireStringSet(t, administrator.Permissions, []string{"*"})
+	requireStringSet(t, administrator.Permissions, nil)
 	for _, required := range []string{"page:overview", "page:screens", "page:data", "page:users", "page:screen-resources", "menu:example-menu-sales-pulse", "menu:example-menu-fulfillment-board"} {
 		if !slices.Contains(administrator.MenuIDs, required) {
 			t.Fatalf("administrator role is missing menu %s: %v", required, administrator.MenuIDs)
 		}
 	}
-	requireStringSet(t, ordinary.Permissions, []string{"data.read", "resources.read"})
+	requireStringSet(t, ordinary.Permissions, nil)
 	requireStringSet(t, ordinary.MenuIDs, testSession.User.MenuIDs)
 
 	var exampleState struct {
@@ -486,6 +487,8 @@ func TestRestartPreservesEditedMenuAndRejectsOldSchema(t *testing.T) {
 	}
 	for _, query := range []string{
 		"DROP TABLE personal_todos", "DROP TABLE personal_todo_files",
+		`UPDATE configs SET body=json_merge_patch(body,'{"permissions":["*"],"description":"keep"}') WHERE id='role:user'`,
+		`UPDATE configs SET body=json_merge_patch(body,'{"roleIds":["obsolete"]}') WHERE id='example-menu-sales-pulse'`,
 		"UPDATE configs SET id='page:system-settings' WHERE id='page:todos'",
 		`UPDATE configs SET body=replace(body,'page:todos','page:system-settings') WHERE kind='role'`,
 	} {
@@ -503,6 +506,10 @@ func TestRestartPreservesEditedMenuAndRejectsOldSchema(t *testing.T) {
 	item := bootstrapConfig(t, a, "group:admin", nil)
 	var ordinary bootstrapRolePolicy
 	bootstrapConfig(t, a, "role:user", &ordinary)
+	var oldFields int
+	if err = a.DB.QueryRow(`SELECT count(*) FROM configs WHERE (id='role:user' AND (contains(body,'"permissions"') OR NOT contains(body,'"keep"'))) OR (id='example-menu-sales-pulse' AND contains(body,'"roleIds"'))`).Scan(&oldFields); err != nil || oldFields != 0 {
+		t.Fatalf("obsolete access fields or lost description: %d %v", oldFields, err)
+	}
 	if !slices.Contains(ordinary.MenuIDs, "page:todos") || slices.Contains(ordinary.MenuIDs, "page:system-settings") {
 		t.Fatal(ordinary.MenuIDs)
 	}

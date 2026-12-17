@@ -3,7 +3,6 @@ import { groupByParent, isPrimaryPage, menuTableTree } from '../../lib/navigatio
 import type { ExecuteOptions } from './types'
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { FilterField } from '../../components/FilterField';
-import { permissionNames } from '../../lib/permissions'
 import { Failure, ListLoadFailure } from '../../components/Feedback'
 import { isAccessDenied } from '../../lib/api'
 import { ActivePage } from '../../lib/page-visibility'
@@ -194,7 +193,7 @@ function ParameterEditor({ value, onChange }: { value: ResourceParameter[]; onCh
   </div>
 }
 
-function MenuEditor({ id, value, menus, resources, roles, onChange }: { id: string; value: MenuBody; menus: SharedConfig[]; resources: SharedConfig[]; roles: SharedConfig[]; onChange: (value: MenuBody) => void }) {
+function MenuEditor({ id, value, menus, resources, onChange }: { id: string; value: MenuBody; menus: SharedConfig[]; resources: SharedConfig[]; onChange: (value: MenuBody) => void }) {
   const resource = resources.find((item) => item.id === value.resourceId)
   const children = groupByParent(menus, menu => String(menu.body.parentId || ''))
   const descendants = new Set([id])
@@ -221,7 +220,6 @@ function MenuEditor({ id, value, menus, resources, roles, onChange }: { id: stri
       onChange({ ...value, resourceId: resourceId ?? '', resourceKind: (next?.kind ?? '') as MenuBody['resourceKind'] })
     }} /></Field>}
     {value.enabled && resource && resource.body.enabled !== true && <Alert className="rd-config-field-wide" type="warning" showIcon message="绑定资源已停用，此菜单暂不显示在侧栏" />}
-    <Field label="允许访问的角色" wide><Select mode="multiple" allowClear optionFilterProp="label" value={value.roleIds ?? []} options={roles.map(role => ({ value: role.id, label: role.name }))} placeholder="不限制角色" onChange={roleIds => onChange({ ...value, roleIds })} /></Field>
     {!value.system && <><Field label="资源类型"><Input disabled value={resource ? KIND_LABELS[toWorkspaceKind(resource.kind)] : '目录'} /></Field><Field label="隐藏导航入口"><Switch checked={value.hidden === true} onChange={hidden => onChange({ ...value, hidden })} /></Field></>}
   </div>
 }
@@ -241,8 +239,8 @@ function QueryEditor({ value, onChange }: { value: QueryDefinitionBody; onChange
   </div>
 }
 
-function RoleEditor({ value, onChange }: { value: RoleBody; onChange: (value: RoleBody) => void }) {
-  return <div className="rd-config-form-grid"><Field label="说明" wide><Input.TextArea rows={3} value={value.description} onChange={(event) => onChange({ ...value, description: event.target.value })} /></Field><Field label="启用"><Switch checked={value.enabled !== false} onChange={enabled => onChange({ ...value, enabled })} /></Field><Field label="附加功能权限" wide><Select mode="tags" optionFilterProp="label" value={value.permissions ?? []} options={Object.entries(permissionNames).map(([value, label]) => ({ value, label }))} onChange={permissions => onChange({ ...value, permissions })} /></Field></div>
+function RoleEditor({ value, onChange, builtin }: { builtin: boolean; value: RoleBody; onChange: (value: RoleBody) => void }) {
+  return <div className="rd-config-form-grid"><Field label="说明" wide><Input.TextArea rows={3} value={value.description} onChange={(event) => onChange({ ...value, description: event.target.value })} /></Field><Field label="启用"><Switch disabled={builtin} checked={value.enabled !== false} onChange={enabled => onChange({ ...value, enabled })} /></Field></div>
 }
 
 function EditorBody({ api, draft, items, definitions, previewParams, executePreview, onChange, onSave, bulletinPanel, onBulletinPanelChange }: {
@@ -263,9 +261,9 @@ function EditorBody({ api, draft, items, definitions, previewParams, executePrev
   if (workspaceKind === 'dashboard') return <DashboardStudio api={api} value={body} execute={executePreview} onChange={onChange} />
   if (workspaceKind === 'screen') return <ParameterEditor value={(body as ScreenBody).parameters ?? []} onChange={(parameters) => onChange({ ...body, parameters })} />
   if (workspaceKind === 'bulletin') return <BulletinEditor panel={bulletinPanel} onPanelChange={onBulletinPanelChange} api={api} value={body as BulletinBody} definitions={definitions} params={previewParams} execute={executePreview} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} onSave={onSave} />
-  if (workspaceKind === 'menu') return <MenuEditor id={draft.id} value={body as MenuBody} roles={items.filter(item => item.kind === 'role')} menus={items.filter((item) => item.kind === 'menu')} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
+  if (workspaceKind === 'menu') return <MenuEditor id={draft.id} value={body as MenuBody} menus={items.filter((item) => item.kind === 'menu')} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   if (workspaceKind === 'query') return <QueryEditor value={body as QueryDefinitionBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
-  return <RoleEditor value={body as RoleBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
+  return <RoleEditor builtin={draft.id === 'role:administrator'} value={body as RoleBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
 }
 
 
@@ -292,8 +290,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
   useIdlePreload(editor?.preload)
 
   const cleanConfig = (item: SharedConfig): SharedConfig => {
-    if (item.kind === 'role') return item
-    const body = { ...item.body }; delete body.permissions
+    const body = { ...item.body }; delete body.permissions; if (item.kind === 'menu') delete body.roleIds
     return { ...item, body }
   }
   // Menu, report, screen and bulletin editors also need other kinds for bindings.
@@ -390,7 +387,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     return () => window.removeEventListener('rightdata:before-navigate', beforeNavigate)
   }, [active, dirty, !!draft])
   const protectedBody = (current: Draft, next: Record<string, unknown>) => current.kind === 'menu' && current.body.system === true
-    ? { ...current.body, ...Object.fromEntries(['enabled', 'parentId', 'order', 'roleIds'].filter(key => key in next).map(key => [key, next[key]])) }
+    ? { ...current.body, ...Object.fromEntries(['enabled', 'parentId', 'order'].filter(key => key in next).map(key => [key, next[key]])) }
     : next
   const changeBody = (body: Record<string, unknown>) => { setDraft((current) => current ? { ...current, body: protectedBody(current, body) } : current); setDirty(true); setConflict(false) }
   const changeName = (name: string) => { setDraft((current) => current ? { ...current, name } : current); setDirty(true); setConflict(false) }
@@ -485,7 +482,7 @@ export function ConfigWorkspace({ api, kind = 'all', onOpenResource, historyScop
     { title: '创建人', dataIndex: 'ownerName', width: 120, ellipsis: true, render: (value, record) => value || record.ownerId || '—' },
     { title: '版本', dataIndex: 'version', width: 72, render: (version) => <span className="rd-config-version">V{version}</span> },
     { title: '更新时间', dataIndex: 'updatedAt', width: 172, render: dateText },
-    { title: '操作', width: 224, fixed: 'right', render: (_, record) => <Space size={0}>{record.kind === 'menu' && !record.body.page && !record.body.resourceId && <Button type="link" size="small" onClick={() => create(record.id)}>添加子菜单</Button>}<Button type="link" size="small" onClick={() => open(record)}>编辑</Button>{['report', 'dashboard', 'h5'].includes(record.kind) && <Button type="link" size="small" onClick={() => duplicate(record)}>复制</Button>}{['report', 'dashboard', 'h5'].includes(record.kind) && onOpenResource ? <Button type="link" size="small" onClick={() => onOpenResource(record, {})}>打开</Button> : null}{!(record.kind === 'menu' && asObject(record.body).system === true) && <Popconfirm title="确认删除此配置？" onConfirm={() => void remove(record)}><Button danger type="link" size="small">删除</Button></Popconfirm>}</Space> },
+    { title: '操作', width: 224, fixed: 'right', render: (_, record) => <Space size={0}>{record.kind === 'menu' && !record.body.page && !record.body.resourceId && <Button type="link" size="small" onClick={() => create(record.id)}>添加子菜单</Button>}<Button type="link" size="small" onClick={() => open(record)}>编辑</Button>{['report', 'dashboard', 'h5'].includes(record.kind) && <Button type="link" size="small" onClick={() => duplicate(record)}>复制</Button>}{['report', 'dashboard', 'h5'].includes(record.kind) && onOpenResource ? <Button type="link" size="small" onClick={() => onOpenResource(record, {})}>打开</Button> : null}{record.id !== 'role:administrator' && !(record.kind === 'menu' && asObject(record.body).system === true) && <Popconfirm title="确认删除此配置？" onConfirm={() => void remove(record)}><Button danger type="link" size="small">删除</Button></Popconfirm>}</Space> },
   ]
 
   const menuTree = useMemo(() => activeKind === 'menu'

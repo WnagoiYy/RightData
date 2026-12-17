@@ -666,12 +666,6 @@ func (c *CollaborationController) MenuGrants(ctx context.Context, r *MenuGrantsR
 		changed = true
 		return writeCollaborationItem(ctx, tx, &item, kind, "", now)
 	}
-	var restrictions [][]string
-	for key := menu.ConfigID; key != ""; key = records[key].ParentID {
-		if roles := records[key].RoleIDs; len(roles) > 0 {
-			restrictions = append(restrictions, roles)
-		}
-	}
 	lookup := tx.StmtContext(ctx, c.App.userByID)
 	selected := map[string]bool{}
 	for _, id := range r.Users {
@@ -692,16 +686,6 @@ func (c *CollaborationController) MenuGrants(ctx context.Context, r *MenuGrantsR
 		}
 		if e != nil {
 			return nil, e
-		}
-		if len(restrictions) > 0 {
-			if err = resolveUserRolesWith(ctx, tx, candidate); err != nil {
-				return nil, err
-			}
-		}
-		for _, roles := range restrictions {
-			if !roleRestrictionAllows(candidate, roles) {
-				return nil, Error(400, "role_restricted", candidate.Username+" 不符合菜单的限定角色")
-			}
 		}
 		if item.ID == "" {
 			item = CollaborationItem{ID: NewID(), Owner: id, CreatedAt: now, Title: menu.Name, Menu: r.Menu}

@@ -5,9 +5,7 @@ export type PermissionMenu = {
   id: string;
   name: string;
   parentId?: string;
-  permissions?: string[];
   disabled?: boolean;
-  roleIds?: string[];
 };
 export type MenuCatalog = { items: PermissionMenu[]; groups?: PermissionMenu[] };
 export type MenuRow = PermissionMenu & { children?: MenuRow[]; leaves: string[] };
@@ -48,13 +46,11 @@ export function filterTree(rows: MenuRow[], query: string): MenuRow[] {
   });
 }
 
-export function selectedLeaves(rows: MenuRow[], role: RoleBody) {
+export function selectedLeaves(rows: MenuRow[], role: RoleBody, administrator = false) {
   const explicit = role.menuIds && new Set(role.menuIds);
-  const permissions = new Set(role.permissions);
   const selected = new Set<string>();
   const visit = (row: MenuRow) => {
-    const inherited = !explicit && !!row.permissions?.length && permissions.has(row.permissions[0]);
-    if (permissions.has('*') || (!row.id.startsWith('group:') && (explicit?.has(row.id) || inherited))) {
+    if (administrator || (!row.id.startsWith('group:') && explicit?.has(row.id))) {
       for (const id of row.leaves) selected.add(id);
     } else row.children?.forEach(visit);
   };

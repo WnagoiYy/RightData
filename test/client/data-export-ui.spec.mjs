@@ -4,7 +4,7 @@ import XLSX from '../../client/node_modules/xlsx/dist/xlsx.full.min.js'
 
 for (const report of [false, true]) {
   test(`${report ? '报表' : '数据查询'}一键导出 Excel，通知反馈且不重复保存`, async ({ page }, testInfo) => {
-    const control = await installNativeMock(page, { permissions: ['data.read', 'data.export', 'resources.read'] })
+    const control = await installNativeMock(page, { menuIds: ['page:overview','page:data'], permissions: ['data.read', 'data.export', 'resources.read'] })
     control.user.menuIds = report ? ['menu:daily-menu'] : ['page:data']
     if (report) Object.assign(control.configs.get('daily-report').body, { source: { datasetId: 'rights-db', table: '权益明细' }, fields: [{ fieldName: '编号', labelName: '编号', dataType: 'BIGINT', isShow: true }], canDownload: true })
     control.jobs.set('export-test', { id: 'export-test', kind: 'export', datasetId: 'rights-db', state: 'succeeded', progress: { percent: 100 }, createdAt: '2026-10-24T00:00:00Z' })
@@ -42,7 +42,7 @@ for (const report of [false, true]) {
 }
 
 test('大文件转换期间界面仍可绘制，转换后关闭线程，校验失败不保存', async ({ page }) => {
-  const control = await installNativeMock(page, { permissions: ['data.read', 'data.export'] })
+  const control = await installNativeMock(page, { menuIds: ['page:overview','page:data'], permissions: ['data.read', 'data.export'] })
   control.user.menuIds = ['page:data']
   control.jobs.set('export-test', { id: 'export-test', kind: 'export', datasetId: 'rights-db', state: 'succeeded', progress: { percent: 100 } })
   await page.addInitScript(() => {
@@ -117,7 +117,7 @@ test('大文件转换期间界面仍可绘制，转换后关闭线程，校验�
 
 for (const report of [false, true]) {
   test(`${report ? '报表' : '数据查询'}导出只在首次状态请求等待服务器通知`, async ({ page }) => {
-    const control = await installNativeMock(page, { permissions: ['data.read', 'data.export', 'resources.read'] })
+    const control = await installNativeMock(page, { menuIds: ['page:overview','page:data'], permissions: ['data.read', 'data.export', 'resources.read'] })
     control.user.menuIds = report ? ['menu:daily-menu'] : ['page:data']
     if (report) Object.assign(control.configs.get('daily-report').body, {
       source: { datasetId: 'rights-db', table: '权益明细' },
