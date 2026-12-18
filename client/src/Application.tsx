@@ -477,7 +477,7 @@ function Application() {
       case 'screens': return <ScreenGallery api={api} permissions={user.permissions} requestedScreen={requestedScreen} />;
       case 'data': return <DataWorkspace {...props} />;
       case 'table-info': return <TableInfoWorkspace api={api} />;
-      case 'dacp': return <DacpWorkspace active={active} />;
+      case 'dacp': return <DacpWorkspace active={active} onSettings={() => setSystemSettingsOpen(true)} />;
       case 'import': return <ImportWorkspace {...props} />;
       case 'databases': return <DatabaseWorkspace {...props} />;
       case 'development': case 'collection-log': return <Development key={pageRoute} api={api} logsOnly={pageRoute === 'collection-log'} />;

@@ -206,3 +206,34 @@ test('长表头省略并展示完整名称，缩放和横向滚动后仍与数�
   await expect.poll(() => body.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await aligned(false);
 });
+
+test('报表筛选恢复配置的多字段排序，手动排序仅在本次分页内保留', async ({page}) => {
+  const control = await installNativeMock(page);
+  control.queryTotal = 80;
+  const defaults = [{field:'渠道类型', direction:'asc'}, {field:'地市ID', direction:'desc'}];
+  control.configs.get('daily-report').body = {
+    enabled:true, definitionIds:[], source:{datasetId:'rights-db',table:'权益明细'}, pageSize:20,
+    canSearch:true, sortRules:['渠道类型 asc','地市ID desc'],
+    fields:['数据日期','渠道类型','地市ID','地市'].map(fieldName => ({
+      fieldName, labelName:fieldName, isShow:true, dataType:'VARCHAR', width:140, showType:'文本',
+      searchType:fieldName === '数据日期' ? '文本精确匹配' : '无',
+    })),
+  };
+  const query = () => control.requests.filter(item => item.path?.endsWith('/execute')).at(-1)?.body;
+  await page.goto('/#resource:daily-menu');
+  await expect.poll(query).toMatchObject({orderBy:defaults, offset:0});
+  const table = page.locator('.rd-report-runtime');
+  const city = table.getByRole('columnheader').filter({hasText:/^地市$/});
+  await city.click();
+  const manual = [{field:'地市',direction:'asc'}];
+  await expect.poll(query).toMatchObject({orderBy:manual});
+  await table.locator('.ant-pagination-item-2').click();
+  await expect.poll(query).toMatchObject({orderBy:manual,offset:20});
+  await table.getByRole('textbox',{name:'数据日期',exact:true}).fill('2026-12-16');
+  await table.getByRole('button',{name:'查询',exact:true}).click();
+  await expect.poll(query).toMatchObject({orderBy:defaults,offset:0,filters:[{field:'数据日期',op:'eq',value:'2026-12-16'}]});
+  await city.click();
+  await expect.poll(query).toMatchObject({orderBy:manual});
+  await table.getByRole('button',{name:/重\s*置/}).click();
+  await expect.poll(query).toMatchObject({orderBy:defaults,filters:[],offset:0});
+});

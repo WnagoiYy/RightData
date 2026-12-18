@@ -477,7 +477,10 @@ export async function installNativeMock(page, options = {}) {
         callback({index:1,message:{nodeId:node.id,state:'succeeded',detail:{rowCount:1,sample:'[{"地市":"贵阳"}]'}}});
         return {taskdate:args.request.date};
       }
-      if (command === 'plugin:event|listen') return ++callbackId;
+      if (command === 'plugin:event|listen') {
+        if (args.event === 'dacp-feedback') window.emitDacpFeedback = payload => callbacks.get(args.handler)?.({ payload });
+        return ++callbackId;
+      }
       if (command === 'plugin:event|unlisten') return;
       if (command === 'api_upload' || command === 'desktop_save_file') {
         args = { request: window.__rightdataFileRequest(args) };

@@ -25,3 +25,8 @@
 .dacp-embed-host:not(.is-open) {
   background: #f7fbff;
 }
+
+.dacp-embed-host:not(.is-open) {
+  display: grid;
+  place-items: center;
+}

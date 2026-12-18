@@ -313,3 +313,31 @@ func TestEditorReportExportUsesConfiguredScope(t *testing.T) {
 	_, err = jobs.DownloadJob(ctx, &app.DownloadJobReq{ID: created.JobID})
 	requireAPIError(t, err, 403, "report_export_forbidden")
 }
+
+func TestFilteredReportOrder(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "editor-db")
+	db, err := a.DatasetDB(userContext(t, editorAdmin()), "editor-db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.ExecContext(testContext(t), `INSERT INTO main.sales VALUES (9007199254740995,'north',30.00,'third'),(9007199254740996,'south',15.00,'fourth')`); err != nil {
+		t.Fatal(err)
+	}
+	report := editorReport()
+	report.FixedFilters = nil
+	report.SortRules = []string{"region asc", "amount desc"}
+	editorSave(t, a, "ordered-report", "report", report, 0)
+	editorMenu(t, a, "ordered-menu", "ordered-report", "report")
+	ctx := userContext(t, editorRoleUser(t, a, "menu:ordered-menu"))
+	c := &app.ResourceController{App: a}
+	for i, expected := range []string{"30", "10.25", "20.5", "15"} {
+		page, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "ordered-report", Filters: []app.Filter{{Field: "amount", Op: "gte", Value: "10"}}, Limit: 1, Offset: i})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Rows) != 1 || page.Rows[0]["amount"] != expected {
+			t.Fatalf("page %d: %#v", i, page.Rows)
+		}
+	}
+}

@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::webview::{Cookie, DownloadEvent, NewWindowResponse, PageLoadEvent, WebviewBuilder};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, LogicalSize, Manager, Webview, WebviewUrl, WebviewWindow,
@@ -59,6 +60,7 @@ impl DownloadSource {
 pub struct DacpManager {
     root: PathBuf,
     opening: tokio::sync::Mutex<()>,
+    session: AtomicU64,
     extensions: std::sync::OnceLock<PathBuf>,
     downloads: Mutex<HashMap<(DownloadSource, url::Url), PathBuf>>,
 }
@@ -116,6 +118,7 @@ impl DacpManager {
         Self {
             root,
             opening: tokio::sync::Mutex::new(()),
+            session: AtomicU64::new(0),
             extensions: Default::default(),
             downloads: Mutex::new(HashMap::new()),
         }
@@ -673,7 +676,39 @@ fn allowed_online_url(url: &url::Url) -> bool {
         || (matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
 }
 
+fn login_url(url: &url::Url) -> bool {
+    url.origin().ascii_serialization() == ORIGIN && url.path().starts_with("/dacp/login")
+}
+
+// Every popup shares the embedded view's generation. The first login redirect
+// retires the whole group before any more windows can be created.
+fn retire_session(current: &AtomicU64, session: u64) -> bool {
+    current.compare_exchange(session, session + 1, Ordering::AcqRel, Ordering::Acquire).is_ok()
+}
+
+fn allow_session_navigation(app: &AppHandle, session: u64, url: &url::Url) -> bool {
+    let manager = app.state::<DacpManager>();
+    if !login_url(url) {
+        return manager.session.load(Ordering::Acquire) == session && allowed_url(url);
+    }
+    if retire_session(&manager.session, session) {
+        let app = app.clone();
+        // Closing a WebView synchronously inside its navigation callback can
+        // block the Windows event loop, including the tray's Exit command.
+        tauri::async_runtime::spawn(async move {
+            let manager = app.state::<DacpManager>();
+            let _opening = manager.opening.lock().await;
+            if manager.session.load(Ordering::Acquire) == session + 1 {
+                close_dacp(&app);
+                feedback(&app, "dacp-login", "error", "DACP 登录已失效，请在系统设置中更新 DACP_JSESSIONID");
+            }
+        });
+    }
+    false
+}
+
 fn close_dacp(app: &AppHandle) {
+    app.state::<DacpManager>().session.fetch_add(1, Ordering::AcqRel);
     if let Some(view) = app.get_webview(EMBED_LABEL) {
         let _ = view.close();
     }
@@ -752,9 +787,11 @@ fn build_window(
     label: &str,
     profile: &Path,
     extensions: &Path,
+    session: u64,
     features: Option<tauri::webview::NewWindowFeatures>,
 ) -> Result<WebviewWindow> {
     let handle = app.clone();
+    let navigation = app.clone();
     let popup_profile = profile.to_owned();
     let popup_extensions = extensions.to_owned();
     let mut builder = WebviewWindowBuilder::new(
@@ -763,6 +800,7 @@ fn build_window(
         WebviewUrl::External("about:blank".parse().unwrap()),
     )
     .initialization_script_for_all_frames(DISABLE_NATIVE_CONTEXT_MENU)
+    .initialization_script_for_all_frames(include_str!("dacp-expiry.js"))
     .title("DACP查询")
     .inner_size(1360.0, 860.0)
     .min_inner_size(980.0, 640.0)
@@ -771,9 +809,9 @@ fn build_window(
     .browser_extensions_enabled(true)
     .extensions_path(extensions)
     .disable_drag_drop_handler()
-    .on_navigation(allowed_url)
+    .on_navigation(move |url| allow_session_navigation(&navigation, session, url))
     .on_new_window(move |url, features| {
-        if !allowed_url(&url) {
+        if !allow_session_navigation(&handle, session, &url) {
             return NewWindowResponse::Deny;
         }
         let label = format!("dacp-popup-{}", uuid::Uuid::new_v4());
@@ -782,26 +820,16 @@ fn build_window(
             &label,
             &popup_profile,
             &popup_extensions,
+            session,
             Some(features),
         ) {
             Ok(window) => NewWindowResponse::Create { window },
             Err(_) => NewWindowResponse::Deny,
         }
     })
-    .on_page_load(|window, payload| {
-        if matches!(payload.event(), PageLoadEvent::Finished)
-            && payload.url().path().starts_with("/dacp/login")
-        {
-            feedback(
-                window.app_handle(),
-                "dacp-login",
-                "error",
-                "DACP 凭证已失效，请更新后重试",
-            );
-            if let Some(main) = window.app_handle().get_window("main") {
-                let _ = main.show();
-                let _ = main.set_focus();
-            }
+    .on_page_load(move |view, payload| {
+        if matches!(payload.event(), PageLoadEvent::Started) && login_url(payload.url()) {
+            allow_session_navigation(view.app_handle(), session, payload.url());
         }
     })
     .on_download(|webview, event| handle_download(webview.app_handle(), DownloadSource::Dacp, event));
@@ -830,7 +858,9 @@ fn build_child(
     profile: &Path,
     extensions: &Path,
 ) -> Result<Webview> {
+    let session = app.state::<DacpManager>().session.fetch_add(1, Ordering::AcqRel) + 1;
     let handle = app.clone();
+    let navigation = app.clone();
     let popup_profile = profile.to_owned();
     let popup_extensions = extensions.to_owned();
     let builder = WebviewBuilder::new(
@@ -844,11 +874,12 @@ fn build_child(
     .focused(false)
     .zoom_hotkeys_enabled(true)
     .auto_resize()
-    .on_navigation(allowed_url)
+    .on_navigation(move |url| allow_session_navigation(&navigation, session, url))
     .initialization_script_for_all_frames(DISABLE_NATIVE_CONTEXT_MENU)
+    .initialization_script_for_all_frames(include_str!("dacp-expiry.js"))
     .initialization_script_for_all_frames(include_str!("dacp-recovery.js"))
     .on_new_window(move |url, features| {
-        if !allowed_url(&url) {
+        if !allow_session_navigation(&handle, session, &url) {
             return NewWindowResponse::Deny;
         }
         let label = format!("dacp-popup-{}", uuid::Uuid::new_v4());
@@ -857,26 +888,16 @@ fn build_child(
             &label,
             &popup_profile,
             &popup_extensions,
+            session,
             Some(features),
         ) {
             Ok(window) => NewWindowResponse::Create { window },
             Err(_) => NewWindowResponse::Deny,
         }
     })
-    .on_page_load(|webview, payload| {
-        if matches!(payload.event(), PageLoadEvent::Finished)
-            && payload.url().path().starts_with("/dacp/login")
-        {
-            feedback(
-                webview.app_handle(),
-                "dacp-login",
-                "error",
-                "DACP 跳转到了登录页，请检查系统设置中的会话凭证",
-            );
-            if let Some(main) = webview.app_handle().get_window("main") {
-                let _ = main.show();
-                let _ = main.set_focus();
-            }
+    .on_page_load(move |view, payload| {
+        if matches!(payload.event(), PageLoadEvent::Started) && login_url(payload.url()) {
+            allow_session_navigation(view.app_handle(), session, payload.url());
         }
     })
     .on_download(|webview, event| handle_download(webview.app_handle(), DownloadSource::Dacp, event));
@@ -1076,6 +1097,19 @@ mod tests {
         }
         assert!(validate_credential(&"x".repeat(513)).is_err());
     }
+    #[test]
+    fn expiry_is_handled_once_and_stale_popups_cannot_retire_a_new_view() {
+        let current = AtomicU64::new(1);
+        assert!(login_url(&format!("{ORIGIN}/dacp/login?redirect=1").parse().unwrap()));
+        assert!(!login_url(&ENTRY.parse().unwrap()));
+        assert!(!login_url(&"https://example.org/dacp/login".parse().unwrap()));
+        assert!(retire_session(&current, 1));
+        assert!(!retire_session(&current, 1));
+        current.store(3, Ordering::Release);
+        assert!(!retire_session(&current, 1));
+        assert!(retire_session(&current, 3));
+    }
+
     #[test]
     fn remote_navigation_stays_in_dacp_and_cannot_reach_local_app() {
         assert!(allowed_url(&ENTRY.parse().unwrap()));

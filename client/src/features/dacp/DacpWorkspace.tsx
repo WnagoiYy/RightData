@@ -1,14 +1,16 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { AccountOverlay } from '../../lib/page-visibility';
-import { App } from 'antd';
+import { App, Button, Empty } from 'antd';
 import { errorMessage, native } from '../../lib/api';
 import './dacp.css';
 
 type DacpBounds = { x: number; y: number; width: number; height: number };
 
-export default function DacpWorkspace({ active = true }: { active?: boolean }) {
+export default function DacpWorkspace({ active = true, onSettings }: { active?: boolean; onSettings: () => void }) {
   const { notification } = App.useApp();
   const [credentialVersion, setCredentialVersion] = useState(0);
+  const [expired, setExpired] = useState(false);
+  const expiredRef = useRef(false);
   const [embedded, setEmbedded] = useState(false);
   const covered = useContext(AccountOverlay);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -69,7 +71,7 @@ export default function DacpWorkspace({ active = true }: { active?: boolean }) {
   }, [active, covered, embedded, resize]);
 
   useEffect(() => {
-    if (!active || embedded || openingRef.current || embeddedRef.current) return;
+    if (!active || expired || embedded || openingRef.current || embeddedRef.current) return;
     let alive = true;
     let frame: number | undefined;
     openingRef.current = true;
@@ -82,6 +84,7 @@ export default function DacpWorkspace({ active = true }: { active?: boolean }) {
       }
       try {
         await native('dacp_open', { request: { bounds } });
+        if (expiredRef.current) return;
         if (!alive) {
           void native('dacp_close').catch(() => {});
           return;
@@ -91,7 +94,7 @@ export default function DacpWorkspace({ active = true }: { active?: boolean }) {
         setEmbedded(true);
         void resize(bounds);
       } catch (error) {
-        if (alive) notification.error({ key: 'dacp-login', title: errorMessage(error), placement: 'bottomRight' });
+        if (alive && !expiredRef.current) notification.error({ key: 'dacp-login', title: errorMessage(error), placement: 'bottomRight' });
       } finally {
         if (alive) openingRef.current = false;
       }
@@ -102,17 +105,30 @@ export default function DacpWorkspace({ active = true }: { active?: boolean }) {
       openingRef.current = false;
       if (frame !== undefined) window.cancelAnimationFrame(frame);
     };
-  }, [active, embedded, credentialVersion, notification, readBounds, resize]);
+  }, [active, expired, embedded, credentialVersion, notification, readBounds, resize]);
 
   useEffect(() => {
+    const expire = () => {
+      expiredRef.current = true;
+      embeddedRef.current = false;
+      setExpired(true);
+      setEmbedded(false);
+    };
     const reset = () => {
+      expiredRef.current = false;
+      setExpired(false);
+      notification.destroy('dacp-login');
       embeddedRef.current = false;
       setEmbedded(false);
       setCredentialVersion(value => value + 1);
     };
     window.addEventListener('rightdata:dacp-credential', reset);
-    return () => window.removeEventListener('rightdata:dacp-credential', reset);
-  }, []);
+    window.addEventListener('rightdata:dacp-expired', expire);
+    return () => {
+      window.removeEventListener('rightdata:dacp-credential', reset);
+      window.removeEventListener('rightdata:dacp-expired', expire);
+    };
+  }, [notification]);
 
   useEffect(() => () => {
     if (!embeddedRef.current) return;
@@ -122,6 +138,10 @@ export default function DacpWorkspace({ active = true }: { active?: boolean }) {
   }, []);
 
   return <div className={`dacp-workspace${active ? ' is-active' : ''}`}>
-    <div ref={hostRef} className={`dacp-embed-host${embedded ? ' is-open' : ''}`} aria-label="DACP查询内容区" />
+    <div ref={hostRef} className={`dacp-embed-host${embedded ? ' is-open' : ''}`} aria-label="DACP查询内容区">
+      {expired && <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="DACP 登录已失效">
+        <Button type="primary" onClick={onSettings}>更新 DACP 凭证</Button>
+      </Empty>}
+    </div>
   </div>;
 }

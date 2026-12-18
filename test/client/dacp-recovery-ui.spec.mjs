@@ -39,3 +39,27 @@ test('入口持续返回 404 时只重试一次', async ({ page }) => {
   await page.waitForTimeout(2000);
   expect(visits).toBe(2);
 });
+
+test('失效警告不阻塞窗口，正常确认框仍可使用', async ({page}) => {
+  await page.addInitScript({ path: fileURLToPath(new URL('../../client/src-tauri/src/dacp-expiry.js', import.meta.url)) });
+  const dialogs = [];
+  page.on('dialog', async dialog => { dialogs.push(dialog.message()); await dialog.dismiss(); });
+  let redirects = 0;
+  await page.route('**/*', route => {
+    if (new URL(route.request().url()).pathname === '/dacp/login') {
+      redirects++;
+      return route.abort();
+    }
+    return route.fulfill({contentType:'text/html', body:'<main>SQL</main>'});
+  });
+  await page.goto(entry);
+  await page.evaluate(() => {
+    confirm('确认删除记录？');
+    for (let i = 0; i < 20; i++) {
+      alert('登录已失效，请重新登录');
+      confirm('会话超时');
+    }
+  });
+  await expect.poll(() => redirects).toBe(1);
+  expect(dialogs).toEqual(['确认删除记录？']);
+});

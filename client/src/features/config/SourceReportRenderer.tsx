@@ -13,6 +13,18 @@ import type { RendererProps } from './resource-ui'
 import { WorkspaceTable } from '../../components/WorkspaceTable'
 import type { ExecuteOptions, QueryResult, ReportBody, ReportField, ResourceFilter } from './types'
 
+function configuredOrder(rules: ReportBody['sortRules']): ExecuteOptions['orderBy'] {
+  if (!rules?.length) return undefined
+  return rules.map(rule => {
+    const text = rule.trim()
+    const suffix = /\s+(asc|desc)$/i.exec(text)
+    return {
+      field: suffix ? text.slice(0, suffix.index) : text,
+      direction: suffix?.[1].toLowerCase() === 'desc' ? 'desc' : 'asc',
+    }
+  })
+}
+
 export function reportFieldFilters(fields: ReportField[], values: Record<string, unknown>): ResourceFilter[] {
   return fields.flatMap<ResourceFilter>(field => {
     const value = values[field.fieldName]
@@ -51,7 +63,9 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(body.pageSize ?? 50)
   const [filters, setFilters] = useState<ResourceFilter[]>(() => initialFilters ?? reportFieldFilters(body.fields ?? [], params))
-  const [sorts, setSorts] = useState<ExecuteOptions['orderBy']>(initialOrderBy)
+  const defaultOrder = useMemo(() => configuredOrder(body.sortRules), [body.sortRules])
+  const [manualOrder, setSorts] = useState<ExecuteOptions['orderBy']>(initialOrderBy)
+  const sorts = manualOrder?.length ? manualOrder : defaultOrder
   const [edit, setEdit] = useState<{ action: 'insert' | 'update'; token?: string; values: Record<string, unknown> }>()
   const [mutating, setMutating] = useState(false)
   const executor = useRef(execute)
@@ -94,7 +108,13 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   }, [requestKey])
 
   const originalParams = useRef(JSON.stringify(params))
-  const submit = () => { setFilters(initialFilters && JSON.stringify(params) === originalParams.current ? initialFilters : reportFieldFilters(fields, params)); setPage(1); setRevision(current => current + 1) }
+  const search = (nextFilters: ResourceFilter[]) => {
+    setFilters(nextFilters)
+    setSorts(undefined)
+    setPage(1)
+    setRevision(current => current + 1)
+  }
+  const submit = () => search(initialFilters && JSON.stringify(params) === originalParams.current ? initialFilters : reportFieldFilters(fields, params))
   const mutate = async (action: 'insert' | 'update' | 'delete', token?: string) => {
     if (!api || !canWrite || mutating) return
     const writable = fields.filter(field => !bound(field) && (action === 'insert' ? field.canAdd : field.canEdit))
@@ -136,7 +156,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       sizeClass: searchSizeClasses[field.searchType],
       control: <SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
     }))} actions={<>
-      {searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); setFilters([]); setPage(1); setRevision(current => current + 1) }}>重置</Button>}
+      {searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); search([]) }}>重置</Button>}
       <Button type="primary" aria-label={searchFields.length ? '查询' : '刷新数据'} aria-busy={loading} loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>
       {canWrite && body.canAdd && fields.some(field => field.canAdd || bound(field)) && <Button disabled={!!body.dataPermission?.enabled && !result?.boundValues} onClick={() => setEdit({ action: 'insert', values: Object.fromEntries(fields.filter(field => field.canAdd && field.defaultData !== undefined && field.searchType !== '下拉选项' && field.editType !== '下拉选项').map(field => [field.fieldName, field.defaultData])) })}>新增记录</Button>}
       {canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters: activeFilters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}
