@@ -124,10 +124,10 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
   const columns: NonNullable<TableProps<MenuRow>['columns']> = [
     {
       key: 'menu', title: '菜单名称', fixed: 'left', width: menuWidth,
-      render: (_, row) => <>
-        <span className={row.children ? 'menu-branch' : undefined}>{row.name}</span>
+      render: (_, row) => <span className="menu-permission-name">
+        <span title={row.name} className={row.children ? 'menu-branch' : undefined}>{row.name}</span>
         {row.disabled && <Tag>停用</Tag>}
-      </>,
+      </span>,
     },
     ...roles.map(role => {
       const unrestricted = role.id === 'role:administrator';
@@ -143,7 +143,7 @@ export function MenuPermissionsWorkspace({ api, systemMenus }: { api: Api; syste
       return {
         key: role.id, width: roleWidth, align: 'center' as const,
         title: <span className="role-column-heading">
-          <span>{role.name}</span>
+          <span title={role.name}>{role.name}</span>
           {role.body.enabled === false && <Tag>停用</Tag>}
           {unrestricted && <Tooltip title="系统管理员拥有全部菜单权限"><LockOutlined aria-label="系统管理员拥有全部菜单权限" /></Tooltip>}
           {checkbox('全选', visibleIds)}

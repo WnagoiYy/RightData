@@ -122,6 +122,7 @@ button.brand:disabled { cursor:default; }
 .filter-field > .ant-select { min-width: 120px; }
 .workspace-table { flex: 1; min-height: 0; min-width: 0; overflow: hidden; border: 1px solid var(--rd-line); border-radius: 8px; background: white; }
 .toolbar, .rd-toolbar, .workspace-table, .workspace-stack > .ant-table-wrapper { box-shadow: var(--rd-shadow-card); }
+.rd-menu-table .ant-table-tbody > .ant-table-row > td { white-space: nowrap; }
 .workspace-table > .ant-table-wrapper { height: 100%; }
 .ant-table-wrapper .ant-table-pagination { padding-inline-end: var(--rd-pagination-end-inset); }
 .workspace-table .ant-table-body { height: var(--workspace-table-body-height); overscroll-behavior: contain; }

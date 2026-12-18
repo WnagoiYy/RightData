@@ -7,6 +7,8 @@ import { ArrowLeftOutlined, DeleteOutlined, EditOutlined, LinkOutlined, PlusOutl
 import { errorMessage, hasPermission, native, type Api, type User } from '../../lib/api';
 import './online-links.css';
 
+const stripLinkWhitespace = (value: string) => value.replace(/[\s\u0085]/g, '');
+
 type OnlineLink = {
   id: string;
   name: string;
@@ -26,7 +28,7 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
   const covered = useContext(AccountOverlay);
   const coveredRef = useRef(covered);
   coveredRef.current = covered;
-  const { message, notification } = App.useApp();
+  const { message, notification, modal } = App.useApp();
   const [folderId,setFolderId]=useState('')
   const [revision,refresh]=useState(0)
   const [editing, setEditing] = useState<OnlineLink>();
@@ -128,13 +130,34 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
   }, [active, opened, close]);
   const canManage = (item: OnlineLink) => admin || item.ownerId === user.id;
   const save = async () => {
-    const values = await form.validateFields();
+    if (saving) return;
+    const values = await form.validateFields().catch(() => undefined);
+    if (!values) return;
     setSaving(true);
     try {
       const payload = { name: values.name, url: values.url, tags: values.tags || [], rating: values.rating || 0, ...(values.password ? { password: values.password } : {}) };
-      await api.request<OnlineLink>(editing ? `/api/v1/online-links/${encodeURIComponent(editing.id)}` : '/api/v1/online-links', {
-        method: editing ? 'PUT' : 'POST', body: editing ? { ...payload, version: editing.version } : {...payload,folderId},
+      const body = editing ? { ...payload, version: editing.version } : { ...payload, folderId };
+      const submit = (duplicatePolicy: 'prompt' | 'allow') => api.request<{
+        id?: string; duplicates?: Pick<OnlineLink, 'name' | 'url'>[];
+      }>(editing ? `/api/v1/online-links/${encodeURIComponent(editing.id)}` : '/api/v1/online-links', {
+        method: editing ? 'PUT' : 'POST', body: { ...body, duplicatePolicy },
       });
+      let result = await submit('prompt');
+      if (result.duplicates?.length) {
+        const confirmed = await modal.confirm({
+          centered: true, width: 580, title: '已存在相同地址的链接',
+          okText: editing ? '仍然保存' : '仍然添加', cancelText: '返回修改',
+          content: <div style={{ overflowWrap: 'anywhere', maxHeight: '50vh', overflowY: 'auto' }}>
+            {result.duplicates.map((item, index) => <div key={index} style={{ marginBottom: 12 }}>
+              <strong>{item.name}</strong><div>{item.url}</div>
+            </div>)}
+            <strong>本次链接</strong><div>{payload.url}</div>
+          </div>,
+        });
+        if (!confirmed) return;
+        result = await submit('allow');
+      }
+      if (!result.id) throw new Error('链接未保存');
       refresh(v=>v+1);
       setEditing(undefined); setEditorOpen(false); form.resetFields(); message.success(editing ? '在线链接已保存' : '在线链接已创建');
     } catch (cause) { message.error(errorMessage(cause)); }
@@ -166,8 +189,8 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
       actions={item=><Space size={2}>{canManage(item) && <><Button type="link" size="small" onClick={() => void open(item)}>打开</Button><Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(item); form.setFieldsValue({ name: item.name, url: item.url, tags: item.tags, rating: item.rating, password: '' }); setEditorOpen(true); }}>编辑</Button><Popconfirm title={`删除“${item.name}”？`} onConfirm={() => void remove(item)}><Button type="link" danger size="small" icon={<DeleteOutlined />}>删除</Button></Popconfirm></>}</Space>}/>
     <Modal title={editing?.id ? '编辑在线链接' : '新建在线链接'} open={editorOpen} onCancel={() => { setEditorOpen(false); setEditing(undefined); form.resetFields(); }} onOk={() => void save()} confirmLoading={saving} destroyOnHidden>
       <Form form={form} layout="horizontal" labelCol={{ flex: '82px' }} wrapperCol={{ flex: 1 }}>
-        <Form.Item name="name" label="名称" rules={[{ required: true, message: '请输入名称' }]}><Input maxLength={200} /></Form.Item>
-        <Form.Item name="url" label="链接" rules={[{ required: true, type: 'url', message: '请输入有效链接' }]}><Input placeholder="https://..." /></Form.Item>
+        <Form.Item name="name" label="名称" normalize={editing ? undefined : stripLinkWhitespace} rules={[{ required: true, message: '请输入名称' }]}><Input maxLength={200} /></Form.Item>
+        <Form.Item name="url" label="链接" normalize={stripLinkWhitespace} rules={[{ required: true, type: 'url', message: '请输入有效链接' }]}><Input placeholder="https://..." /></Form.Item>
         <Form.Item name="password" label="密码"><Input.Password autoComplete="new-password" placeholder={editing?.id ? '留空保持原密码' : '可选'} /></Form.Item>
         <Form.Item name="tags" label="标签"><Select mode="tags" tokenSeparators={[',', '，']} placeholder="输入后回车" /></Form.Item>
         <Form.Item name="rating" label="星级"><Rate count={5} /></Form.Item>

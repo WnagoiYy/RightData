@@ -533,7 +533,7 @@ export function ConfigWorkspace({ api, kind = 'all', onManageMenus, onManagePerm
   const numbered = ['report', 'dashboard', 'bulletin', 'screen', 'all'].includes(activeKind)
   const columns: ColumnsType<SharedConfig> = [
     ...(numbered ? [{ title: '编号', dataIndex: 'resourceCode', width: 88, align: 'center' as const, render: (code?: string) => code || '—' }] : []),
-    { title: '名称', dataIndex: 'name', ellipsis: true, className: activeKind === 'menu' ? 'rd-menu-name-cell' : undefined, render: (value, record) => <button className="rd-config-name-button" type="button" onClick={() => open(record)}>{record.kind === 'menu' && (record.body.resourceId || record.body.page ? <FileTextOutlined aria-hidden /> : <FolderOutlined aria-hidden />)}<strong>{value}</strong>{record.kind === 'menu' && asObject(record.body).system === true && <small>内置</small>}</button> },
+    { title: '名称', dataIndex: 'name', ellipsis: true, className: activeKind === 'menu' ? 'rd-menu-name-cell' : undefined, render: (value, record) => <button className="rd-config-name-button" title={activeKind === 'menu' ? value : undefined} type="button" onClick={() => open(record)}>{record.kind === 'menu' && (record.body.resourceId || record.body.page ? <FileTextOutlined aria-hidden /> : <FolderOutlined aria-hidden />)}<strong>{value}</strong>{record.kind === 'menu' && asObject(record.body).system === true && <small>内置</small>}</button> },
     ...(activeKind === 'menu' ? [{ title: '序号', width: 88, render: (_: unknown, record: SharedConfig) => <Space size={4}>{canDrag(record) && <span draggable className="rd-menu-grip" title="拖动调整同级菜单顺序" aria-label={'拖动排序 ' + record.name} onDragStart={event => { dragSource.current = record; event.dataTransfer.effectAllowed = 'move'; event.dataTransfer.setData('text/plain', record.id) }} onDragEnd={() => { dragSource.current = undefined; setDropTarget(undefined) }}><HolderOutlined /></span>}{Number(record.body.order ?? 0)}</Space> }] : []),
     ...(activeKind === 'all' ? [{ title: '类型', dataIndex: 'kind', width: 100, render: (value: ServerConfigKind) => kindTag(value) }] : []),
     { title: '状态', width: activeKind === 'menu' ? 116 : 86, render: (_, record) => {
@@ -603,7 +603,7 @@ export function ConfigWorkspace({ api, kind = 'all', onManageMenus, onManagePerm
       <Space size={8}>{menuTree && !keyword.trim() && expansion.toggle}<Button aria-label="刷新" onClick={() => void load()} loading={loading}>刷新</Button><Button type="primary" onClick={() => create()}>{activeKind === 'menu' ? '新增一级菜单' : '新增'}{activeKind === 'menu' ? '' : activeKind === 'all' ? '配置' : KIND_LABELS[activeKind]}</Button></Space>
     </div>
     {active && <Failure error={listError} retry={load} />}
-    <div className="rd-config-table"><WorkspaceTable rowKey="id" size="small" loading={loading || ordering} columns={columns} dataSource={tableItems}
+    <div className="rd-config-table"><WorkspaceTable className={activeKind === 'menu' ? 'rd-menu-table' : undefined} rowKey="id" size="small" loading={loading || ordering} columns={columns} dataSource={tableItems}
       onRow={record => !canDrag(record) ? {} : {
         className: dropTarget === record.id ? 'rd-menu-drop' : undefined,
         onDragOver: event => {

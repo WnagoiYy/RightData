@@ -418,25 +418,27 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
       ) : requests ? (
         history ? (
           <WorkspaceTable<Item>
+            className="rd-menu-table"
             rowKey="id"
             size="small"
             loading={loading}
             dataSource={items}
             scroll={{ x: 960 }}
             columns={[
-              { title: '菜单', dataIndex: 'title' },
-              { title: '申请人', render: (_, i) => person(i.owner) },
-              { title: '申请理由', dataIndex: 'content' },
-              { title: '申请时间', render: (_, i) => stamp(i.createdAt) },
+              { title: '菜单', ellipsis: true, dataIndex: 'title' },
+              { title: '申请人', ellipsis: true, render: (_, i) => person(i.owner) },
+              { title: '申请理由', ellipsis: true, dataIndex: 'content' },
+              { title: '申请时间', ellipsis: true, render: (_, i) => stamp(i.createdAt) },
               { title: '状态', render: (_, i) => tag(i.status) },
-              { title: '审核人', render: (_, i) => person(i.reviewer) },
-              { title: '审核意见', dataIndex: 'review' },
+              { title: '审核人', ellipsis: true, render: (_, i) => person(i.reviewer) },
+              { title: '审核意见', ellipsis: true, dataIndex: 'review' },
               { title: '操作', width: 185, render: (_, i) => actions(i) },
             ]}
           />
         ) : (
           <div className="rd-config-workspace rd-config-table collab-menu-table">
             <WorkspaceTable<Entry>
+              className="rd-menu-table"
               rowKey="id"
               size="small"
               dataSource={menuList}
@@ -446,7 +448,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
               loading={loading}
               columns={[
                 { title: '名称', dataIndex: 'name', ellipsis: true, className: 'rd-menu-name-cell', render: (name, m) =>
-                  <span className="rd-config-name-button">{m.directory ? <FolderOutlined aria-hidden /> : <FileTextOutlined aria-hidden />}<strong>{name}</strong>{m.system && <small>内置</small>}</span> },
+                  <span className="rd-config-name-button" title={name}>{m.directory ? <FolderOutlined aria-hidden /> : <FileTextOutlined aria-hidden />}<strong>{name}</strong>{m.system && <small>内置</small>}</span> },
                 { title: '序号', dataIndex: 'order', width: 78 },
                 { title: '状态', width: 116, render: (_, m) => m.directory ? null :
                   m.disabled ? <Tag>停用</Tag> : m.granted ? <Tag color="success">已有权限</Tag> :

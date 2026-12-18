@@ -321,3 +321,27 @@ for (const [route, title] of [['menu-permissions','菜单权限'], ['user-roles'
     await expect(page.getByRole('columnheader').filter({ hasText: '业务查看员' }).first()).toBeVisible();
   });
 }
+
+test('用户管理和菜单权限长文本单行省略且仍可勾选', async ({ page }) => {
+  const control = await setup(page);
+  const name = '[O01]预存话费活动办理清单' + '超长名称'.repeat(12);
+  control.users[1].company = name;
+  control.permissionMenus.at(-1).name = name;
+  const check = async cell => {
+    await expect(cell).toBeVisible();
+    await expect(cell).toHaveCSS('white-space', 'nowrap');
+    await expect(cell).toHaveCSS('text-overflow', 'ellipsis');
+    await expect(cell).toHaveAttribute('title',name);
+    expect(await cell.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+  };
+  await page.goto('/#users');
+  await check(page.getByRole('cell',{name,exact:true}));
+  await page.goto('/#menu-permissions');
+  const label = page.locator('.menu-permission-name').getByText(name,{exact:true});
+  await check(label);
+  await page.setViewportSize({width:390,height:720});
+  await check(label);
+  const box = page.getByRole('checkbox',{name:name+'：业务查看员', exact:true});
+  await box.check();
+  await expect(box).toBeChecked();
+});

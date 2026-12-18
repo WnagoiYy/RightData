@@ -54,3 +54,63 @@ func TestOnlineLinksOwnershipAndOpenAuthorization(t *testing.T) {
 		t.Fatalf("administrator could not open another user's link: opened=%#v err=%v", opened, err)
 	}
 }
+
+func TestOnlineLinkDuplicate(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	c := &app.OnlineLinkController{App: a}
+	ctx := userContext(t, persistedUser(t, a, "link-owner", "resources.read"))
+	create := func(raw string) (*app.OnlineLink, error) {
+		return c.Create(ctx, &app.OnlineLinkCreateReq{OnlineLinkPayload: app.OnlineLinkPayload{Name: " 测\t试　链\n接 ", URL: raw}})
+	}
+	first, err := create(" https://example.com/ rep\tort?a=1 &b=2 ")
+	if err != nil || first.Name != "测试链接" || first.URL != "https://example.com/report?a=1&b=2" {
+		t.Fatalf("%#v %v", first, err)
+	}
+	for _, raw := range []string{"https://example.com/report", "https://EXAMPLE.com/report?c=3", first.URL} {
+		_, err = create(raw)
+		requireAPIError(t, err, 409, "online_link_duplicate")
+	}
+	req := &app.OnlineLinkCreateReq{OnlineLinkPayload: app.OnlineLinkPayload{Name: "另一页", URL: "https://example.com/report?a=2", DuplicatePolicy: "prompt"}}
+	prompt, err := c.Create(ctx, req)
+	if err != nil || prompt.ID != "" || len(prompt.Duplicates) != 1 || prompt.Duplicates[0].URL != first.URL || prompt.Duplicates[0].Name != first.Name {
+		t.Fatalf("prompt: %#v %v", prompt, err)
+	}
+	list, err := c.List(ctx, &app.OnlineLinkListReq{})
+	if err != nil || len(list.Items) != 1 {
+		t.Fatalf("unexpected insert: %#v %v", list, err)
+	}
+	req.DuplicatePolicy = "allow"
+	added, err := c.Create(ctx, req)
+	if err != nil || added.ID == "" || added.ID == first.ID || added.URL != req.URL {
+		t.Fatalf("confirmed: %#v %v", added, err)
+	}
+	second, err := create("https://example.com/other?x=2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := func(raw string) error {
+		_, err := c.Update(ctx, &app.OnlineLinkUpdateReq{ID: second.ID, Version: second.Version, OnlineLinkPayload: app.OnlineLinkPayload{Name: "修改", URL: raw}})
+		return err
+	}
+	requireAPIError(t, update("https://example.com/report?a=2"), 409, "online_link_duplicate")
+	if err := update("https://example.com/other?x=3"); err != nil {
+		t.Fatal(err)
+	}
+	edit := &app.OnlineLinkUpdateReq{ID: second.ID, Version: second.Version + 1, OnlineLinkPayload: app.OnlineLinkPayload{Name: "编辑", URL: first.URL, DuplicatePolicy: "prompt"}}
+	prompt, err = c.Update(ctx, edit)
+	if err != nil || len(prompt.Duplicates) != 2 {
+		t.Fatalf("edit prompt: %#v %v", prompt, err)
+	}
+	edit.DuplicatePolicy = "allow"
+	saved, err := c.Update(ctx, edit)
+	if err != nil || saved.URL != first.URL || saved.ID != second.ID {
+		t.Fatalf("edit: %#v %v", saved, err)
+	}
+	for _, route := range []string{"one", "two"} {
+		if _, err := create("https://example.com/#/" + route + "?x=1"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, err = create("https://example.com/#/one?x=2")
+	requireAPIError(t, err, 409, "online_link_duplicate")
+}

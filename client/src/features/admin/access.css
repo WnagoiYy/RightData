@@ -5,8 +5,16 @@
 
 .menu-permission-matrix .role-column-heading { gap: 6px; }
 .menu-permission-matrix .role-column-heading .ant-tag { flex: none; margin: 0; }
-.menu-permission-matrix .ant-table-cell:first-child { overflow-wrap: anywhere; }
-.menu-permission-matrix .ant-table-cell > .ant-tag { margin-inline: 6px 0; }
+.menu-permission-matrix .menu-expander { float: inline-start; }
+.menu-permission-name { display: flex; align-items: center; gap: 6px; overflow: hidden; }
+.menu-permission-name > .ant-tag { flex: none; margin: 0; }
+.menu-permission-name > span:first-child,
+.menu-permission-matrix .role-column-heading > span:first-child {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 .menu-branch { font-weight: 600; color: var(--rd-heading); }
 .menu-expander {
   display: inline-flex;

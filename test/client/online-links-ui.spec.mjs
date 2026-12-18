@@ -137,3 +137,36 @@ test('后台预热不访问站点', async ({ page }) => {
   await expect.poll(() => control.requests.filter(r => r.command === 'embed_prewarm').map(r => r.online)).toEqual([false, true]);
   expect(control.requests.some(r => ['online_link_open', 'dacp_open'].includes(r.command))).toBe(false);
 });
+
+test('新建链接自动清理空白，重复时保留输入并提示', async ({page}) => {
+  const control = await installNativeMock(page);
+  await page.goto('/#online-links');
+  await page.getByRole('button',{name:'新建链接'}).click();
+  const dialog = page.getByRole('dialog',{name:'新建在线链接'});
+  const name = dialog.getByLabel('名称',{exact:true});
+  const url = dialog.getByPlaceholder('https://...');
+  await name.fill(' 测 试　链\t接 ');
+  await url.fill(' https://example.com/ rep ort?a= 1 ');
+  await expect(name).toHaveValue('测试链接');
+  await expect(url).toHaveValue('https://example.com/report?a=1');
+  const submitted = [];
+  control.requestHandlers = new Map([['/api/v1/online-links', ({body}) => {
+    submitted.push(body);
+    return body.duplicatePolicy === 'prompt'
+      ? { duplicates: [{name:'原有页面',url:'https://example.com/report?a=2'}] }
+      : {id:'confirmed',...body};
+  }]]);
+  const ok = dialog.getByRole('button',{name:/确\s*定/});
+  await ok.click();
+  await expect(page.getByText('原有页面')).toBeVisible();
+  await expect(page.getByText('https://example.com/report?a=2',{exact:true})).toBeVisible();
+  await expect(page.getByText('https://example.com/report?a=1',{exact:true})).toBeVisible();
+  await page.getByRole('button',{name:'返回修改'}).click();
+  await expect(url).toHaveValue('https://example.com/report?a=1');
+  expect(submitted).toHaveLength(1);
+  await ok.click();
+  await page.getByRole('button',{name:'仍然添加'}).click();
+  await expect(dialog).toBeHidden();
+  expect(submitted.map(item=>item.duplicatePolicy)).toEqual(['prompt','prompt','allow']);
+  expect(submitted[2]).toMatchObject({name:'测试链接',url:'https://example.com/report?a=1'});
+});

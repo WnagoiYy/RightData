@@ -73,14 +73,14 @@ export function UsersWorkspace({ api, currentUser, onChanged }: { api: Api; curr
     <WorkspaceTable rowKey="id" loading={busy}
       locale={error && !users.length ? { emptyText: <ListLoadFailure title="用户列表加载失败" retry={load} /> } : undefined}
       dataSource={users.filter(user => [user.username, user.displayName, user.phone, user.email, user.company, user.department, user.section, user.position].some(value => value?.toLowerCase().includes(search.toLowerCase())))} size="small" scroll={{ x: 1170 }} pagination={{ pageSize: 15, showSizeChanger: false }} columns={[
-      { title: '账号', dataIndex: 'username', width: 120, render: (value: string) => value || '—' },
-      { title: '姓名', dataIndex: 'displayName', width: 100, render: (value: string) => value || '—' },
-      { title: '手机号', dataIndex: 'phone', width: 145, render: (value: string) => value || '—' },
-      { title: '邮箱', dataIndex: 'email', width: 185, render: (value: string) => value || '—' },
-      { title: '公司', dataIndex: 'company', width: 120, render: (value: string) => value || '—' },
-      { title: '部门', dataIndex: 'department', width: 120, render: (value: string) => value || '—' },
-      { title: '科室/组', dataIndex: 'section', width: 120, render: (value: string) => value || '—' },
-      { title: '岗位', dataIndex: 'position', width: 100, render: (value: string) => value || '—' },
+      { title: '账号', dataIndex: 'username', width: 120, ellipsis: true, render: (value: string) => value || '—' },
+      { title: '姓名', dataIndex: 'displayName', width: 100, ellipsis: true, render: (value: string) => value || '—' },
+      { title: '手机号', dataIndex: 'phone', width: 145, ellipsis: true, render: (value: string) => value || '—' },
+      { title: '邮箱', dataIndex: 'email', width: 185, ellipsis: true, render: (value: string) => value || '—' },
+      { title: '公司', dataIndex: 'company', width: 120, ellipsis: true, render: (value: string) => value || '—' },
+      { title: '部门', dataIndex: 'department', width: 120, ellipsis: true, render: (value: string) => value || '—' },
+      { title: '科室/组', dataIndex: 'section', width: 120, ellipsis: true, render: (value: string) => value || '—' },
+      { title: '岗位', dataIndex: 'position', width: 100, ellipsis: true, render: (value: string) => value || '—' },
       { title: '状态', dataIndex: 'disabled', width: 80, render: (disabled: boolean) => <Tag color={disabled ? 'default' : 'green'}>{disabled ? '已停用' : '正常'}</Tag> },
       { title: '操作', width: 80, fixed: 'right', render: (_, user) => <Button type="link" size="small" onClick={() => setEditing(user)}>编辑</Button> },
     ]} />

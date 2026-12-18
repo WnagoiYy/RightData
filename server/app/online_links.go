@@ -7,24 +7,31 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/gogf/gf/v2/frame/g"
 )
 
 type OnlineLinkController struct{ App *App }
 
+type OnlineLinkMatch struct {
+	Name string `json:"name"`
+	URL  string `json:"url"`
+}
+
 type OnlineLink struct {
-	ID                 string    `json:"id"`
-	Name               string    `json:"name"`
-	URL                string    `json:"url"`
-	PasswordConfigured bool      `json:"passwordConfigured"`
-	Tags               []string  `json:"tags"`
-	Rating             int       `json:"rating"`
-	OwnerID            string    `json:"ownerId"`
-	OwnerName          string    `json:"ownerName"`
-	CreatedAt          time.Time `json:"createdAt"`
-	UpdatedAt          time.Time `json:"updatedAt"`
-	Version            int64     `json:"version"`
+	Duplicates         []OnlineLinkMatch `json:"duplicates,omitempty"`
+	ID                 string            `json:"id"`
+	Name               string            `json:"name"`
+	URL                string            `json:"url"`
+	PasswordConfigured bool              `json:"passwordConfigured"`
+	Tags               []string          `json:"tags"`
+	Rating             int               `json:"rating"`
+	OwnerID            string            `json:"ownerId"`
+	OwnerName          string            `json:"ownerName"`
+	CreatedAt          time.Time         `json:"createdAt"`
+	UpdatedAt          time.Time         `json:"updatedAt"`
+	Version            int64             `json:"version"`
 }
 
 type OnlineLinkListReq struct {
@@ -66,11 +73,12 @@ func (c *OnlineLinkController) List(ctx context.Context, _ *OnlineLinkListReq) (
 }
 
 type OnlineLinkPayload struct {
-	Name     string   `json:"name"`
-	URL      string   `json:"url"`
-	Password *string  `json:"password"`
-	Tags     []string `json:"tags"`
-	Rating   int      `json:"rating"`
+	DuplicatePolicy string   `json:"duplicatePolicy,omitempty"`
+	Name            string   `json:"name"`
+	URL             string   `json:"url"`
+	Password        *string  `json:"password"`
+	Tags            []string `json:"tags"`
+	Rating          int      `json:"rating"`
 }
 
 type OnlineLinkCreateReq struct {
@@ -146,6 +154,9 @@ func (c *OnlineLinkController) Create(ctx context.Context, req *OnlineLinkCreate
 	if _, err = folderPath(ctx, c.App.DB, "online-links", req.FolderID); err != nil {
 		return nil, err
 	}
+	if prompt, err := req.duplicatePrompt(ctx, c.App.DB, ""); err != nil || prompt != nil {
+		return prompt, err
+	}
 	if _, err = c.App.DB.ExecContext(ctx, `
 		INSERT INTO online_links(id,name,url,password,tags_json,rating,owner_id,created_at,updated_at,version,folder_id)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
@@ -164,6 +175,9 @@ func (c *OnlineLinkController) Update(ctx context.Context, req *OnlineLinkUpdate
 	if err = validateOnlineLinkPayload(&req.OnlineLinkPayload, false); err != nil {
 		return nil, err
 	}
+	// Serialize URL changes with creation so two simultaneous saves cannot pass the same check.
+	c.App.folderMu.Lock()
+	defer c.App.folderMu.Unlock()
 	tx, err := c.App.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -188,6 +202,11 @@ func (c *OnlineLinkController) Update(ctx context.Context, req *OnlineLinkUpdate
 	}
 	if req.Version != item.Version {
 		return nil, Error(409, "version_conflict", "在线链接已更新，请刷新后重试")
+	}
+	if onlineLinkKey(item.URL) != onlineLinkKey(req.URL) {
+		if prompt, err := req.duplicatePrompt(ctx, tx, item.ID); err != nil || prompt != nil {
+			return prompt, err
+		}
 	}
 	password := oldPassword
 	if req.Password != nil {
@@ -238,9 +257,69 @@ func (c *OnlineLinkController) Delete(ctx context.Context, req *OnlineLinkDelete
 	return &Empty{}, nil
 }
 
+func stripLinkWhitespace(value string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || r == '\uFEFF' {
+			return -1
+		}
+		return r
+	}, value)
+}
+
+func onlineLinkKey(raw string) string {
+	// Keep hash routes distinct, ignoring query parameters on either side of '#'.
+	base, fragment, _ := strings.Cut(stripLinkWhitespace(raw), "#")
+	base, _, _ = strings.Cut(base, "?")
+	fragment, _, _ = strings.Cut(fragment, "?")
+	if u, err := url.Parse(base); err == nil {
+		u.Host = strings.ToLower(u.Host)
+		if u.Path == "" {
+			u.Path = "/"
+		}
+		base = u.String()
+	}
+	return base + "#" + fragment
+}
+
+func (p OnlineLinkPayload) duplicatePrompt(ctx context.Context, db interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, excludeID string) (*OnlineLink, error) {
+	if p.DuplicatePolicy == "allow" {
+		return nil, nil
+	}
+	rows, err := db.QueryContext(ctx, "SELECT name,url FROM online_links WHERE id <> ? ORDER BY updated_at DESC,id", excludeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	key := onlineLinkKey(p.URL)
+	var matches []OnlineLinkMatch
+	for rows.Next() {
+		var existing OnlineLinkMatch
+		if err := rows.Scan(&existing.Name, &existing.URL); err != nil {
+			return nil, err
+		}
+		if onlineLinkKey(existing.URL) != key {
+			continue
+		}
+		// Older clients expect a saved record on success.
+		if p.DuplicatePolicy != "prompt" {
+			return nil, Error(409, "online_link_duplicate", "该链接已存在，请确认后再保存")
+		}
+		matches = append(matches, existing)
+	}
+	if err := rows.Err(); err != nil || len(matches) == 0 {
+		return nil, err
+	}
+	return &OnlineLink{Duplicates: matches}, nil
+}
+
 func validateOnlineLinkPayload(payload *OnlineLinkPayload, creating bool) error {
 	payload.Name = strings.TrimSpace(payload.Name)
-	payload.URL = strings.TrimSpace(payload.URL)
+	if creating {
+		payload.Name = stripLinkWhitespace(payload.Name)
+	}
+	payload.URL = stripLinkWhitespace(payload.URL)
 	if payload.Name == "" || len([]rune(payload.Name)) > 200 {
 		return Error(400, "invalid_online_link", "在线链接名称不能为空且不能超过200个字符")
 	}
