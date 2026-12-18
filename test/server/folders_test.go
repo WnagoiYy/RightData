@@ -43,7 +43,7 @@ func TestFolders(t *testing.T) {
 		case "online-links":
 			l := app.OnlineLinkController{App: a}
 			for i := 0; i < 23; i++ {
-				link, err := l.Create(ctx, &app.OnlineLinkCreateReq{FolderID: child.ID, OnlineLinkPayload: app.OnlineLinkPayload{Name: fmt.Sprintf("测试%d", i), URL: "https://example.org", Tags: []string{"工作"}, Rating: 3}})
+				link, err := l.Create(ctx, &app.OnlineLinkCreateReq{FolderID: child.ID, OnlineLinkPayload: app.OnlineLinkPayload{Name: fmt.Sprintf("测试%d", i), URL: fmt.Sprintf("https://example.org/reports/%d", i), Tags: []string{"工作"}, Rating: 3}})
 				if err != nil {
 					t.Fatal(err)
 				}
