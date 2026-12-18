@@ -44,13 +44,13 @@ func reportSearchFilter(field ReportField, value any) (Filter, error) {
 		return filter, Error(403, "report_filter_forbidden", "该字段未开放筛选："+field.FieldName)
 	case "文本模糊匹配":
 		filter.Op = "contains"
-	case "数字范围", "日期范围", "日期时间范围":
+	case "年份范围", "月份范围", "数字范围", "日期范围", "日期时间范围":
 		values, ok := value.([]any)
 		if !ok {
 			return filter, Error(400, "invalid_filter", "范围筛选需要两个值")
 		}
 		filter.Op, filter.Value, filter.Values = "between", nil, values
-	case "下拉选项":
+	case "下拉选项", "下拉选项(自动读取)":
 		if values, ok := value.([]any); ok {
 			filter.Op, filter.Value, filter.Values = "in", nil, values
 		}
@@ -79,9 +79,9 @@ func validateReportFilter(filter Filter, fields map[string]ReportField, depth in
 	switch normalizedReportSearch(field) {
 	case "文本模糊匹配":
 		allowed = allowed || dashboardEnum(op, "contains", "starts_with", "ends_with")
-	case "数字", "数字范围", "日期", "日期范围", "日期时间", "日期时间范围":
+	case "年份", "年份范围", "月份", "月份范围", "数字", "数字范围", "日期", "日期范围", "日期时间", "日期时间范围":
 		allowed = allowed || dashboardEnum(op, "lt", "lte", "gt", "gte", "between")
-	case "下拉选项":
+	case "下拉选项", "下拉选项(自动读取)":
 		allowed = allowed || dashboardEnum(op, "in", "not_in")
 	}
 	if !allowed {
@@ -181,6 +181,46 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 	filters, err := reportFilters(report, req)
 	if err != nil {
 		return nil, err
+	}
+	if req.OptionField != "" {
+		key := strings.ToLower(req.OptionField)
+		field, ok := reportFieldMap(report.Fields)[key]
+		actual := fieldMap(schema)
+		column, exists := actual[key]
+		if !report.CanSearch || !ok || !exists || normalizedReportSearch(field) != "下拉选项(自动读取)" {
+			return nil, Error(403, "report_options_forbidden", "该字段未开放自动读取选项")
+		}
+		where, args, _, err := compileFilter(combineQueryFilters(filters), actual, func(f Field) (string, []any) { return quoteIdentifier(f.Name), nil })
+		if err != nil {
+			return nil, err
+		}
+		name := quoteIdentifier(column.Name)
+		value := "CAST(" + name + " AS VARCHAR)"
+		query = "SELECT DISTINCT " + name + " FROM " + qualifiedTable(source.Table) + " WHERE trim(" + value + ") <> ''"
+		if where != "" {
+			query += " AND (" + where + ")"
+		}
+		if req.OptionSearch != "" {
+			query += " AND contains(lower(" + value + "), lower(?))"
+			args = append(args, req.OptionSearch)
+		}
+		limit := 200
+		if max := a.Config.MaxResultRows; max > 0 && max < limit {
+			limit = max
+		}
+		query += " ORDER BY 1 LIMIT ?"
+		started = nowUTC()
+		tx, rows, err := database.openPage(ctx, query, append(args, limit))
+		if err != nil {
+			return nil, err
+		}
+		defer tx.Rollback()
+		defer rows.Close()
+		_, options, err := scanRowsWithin(rows, reportAnalysisBytes)
+		if err != nil {
+			return nil, err
+		}
+		return &ResourceDataResult{QueryResult: QueryResult{Fields: []Field{column}, Rows: options, Total: int64(len(options))}}, nil
 	}
 	orders, err := reportOrders(report, req.OrderBy)
 	if err != nil {

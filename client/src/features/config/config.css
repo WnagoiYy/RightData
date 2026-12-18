@@ -1134,6 +1134,19 @@
 .rd-report-basic[hidden] { display: none; }
 .rd-source-picker { display: grid; gap: 16px; margin-bottom: 16px; }
 .rd-report-capabilities { display: grid; grid-template-columns: 1fr 1fr; align-content: start; gap: 20px 24px; }
+.rd-editor-content:has(> .rd-report-editor) { padding-top: 4px; }
+.rd-editor-content:has(.rd-report-field-panel) { overflow: hidden; }
+.rd-report-editor:has(.rd-report-field-panel),
+.rd-report-field-panel {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+}
+.rd-report-field-panel { flex: 1; height: auto; }
+.rd-report-editor > .ant-tabs, .rd-report-field-panel > .rd-report-drill-target { flex: none; }
+.rd-report-fields .ant-table-header:not(:has(.ant-table-cell-scrollbar)) { scrollbar-gutter: stable; }
 .rd-report-fields .ant-select { width: 100%; }
 .rd-report-fields .report-field-identity { display: grid; gap: 4px; }
 .rd-report-fields .report-field-identity .ant-tag { width: max-content; max-width: 160px; overflow: hidden; text-overflow: ellipsis; }

@@ -101,8 +101,108 @@ test('非虚拟下拉和表格采用侧栏同款滚动条', async ({ page }, tes
   const scrollStyle = el => ({ width: getComputedStyle(el, '::-webkit-scrollbar').width, color: getComputedStyle(el, '::-webkit-scrollbar-thumb').backgroundColor, radius: getComputedStyle(el, '::-webkit-scrollbar-thumb').borderRadius, buttons: getComputedStyle(el, '::-webkit-scrollbar-button').display });
   const expected = { width: '7px', color: 'rgb(184, 193, 206)', radius: '6px', buttons: 'none' };
   expect(await list.evaluate(scrollStyle)).toEqual(expected);
-  expect(await page.locator('.rd-report-fields .ant-table-content').last().evaluate(scrollStyle)).toEqual(expected);
+  expect(await page.locator('.rd-report-fields .ant-table-body').last().evaluate(scrollStyle)).toEqual(expected);
   await list.evaluate(el => { el.scrollTop = el.scrollHeight; });
   expect(await list.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
   await page.screenshot({ path: testInfo.outputPath('dropdown-scrollbar.png') });
+});
+
+test('报表字段列表固定页签和表头，结算月份选项可批量录入并用于筛选', async ({page}) => {
+  await page.setViewportSize({width:1100,height:720});
+  const control = await installNativeMock(page);
+  const report = control.configs.get('daily-report');
+  report.body = {
+    enabled:true, source:{datasetId:'rights-db',table:'权益明细'}, canSearch:true,
+    fields:Array.from({length:30}, (_, i) => {
+      const name = i === 0 ? '结算月份' : '字段' + i;
+      return {fieldName:name,labelName:name,isShow:true,dataType:'VARCHAR',width:140,align:'left',showType:'文本',searchType:'无'};
+    }),
+  };
+  await page.goto('/#reports');
+  await page.locator('.rd-config-name-button').filter({hasText:report.name}).click();
+  const editor = page.getByRole('region',{name:'报表编辑'});
+  for (const label of ['字段显示','查询与编辑']) {
+    const tab = editor.getByRole('tab',{name:label,exact:true});
+    await tab.click();
+    const body = editor.locator('.rd-report-fields .ant-table-body');
+    const head = editor.locator('.rd-report-fields .ant-table-header');
+    await expect(body).toBeVisible();
+    await expect.poll(() => body.evaluate(el => el.clientHeight)).toBeGreaterThan(260);
+    const top = (await head.boundingBox()).y;
+    const tabTop = (await tab.boundingBox()).y;
+    await body.evaluate(el => { el.scrollTop = el.scrollHeight; el.scrollLeft = el.scrollWidth; });
+    await expect.poll(() => head.evaluate(el => el.scrollLeft)).toBeGreaterThan(0);
+    expect(await body.evaluate(el => el.scrollTop)).toBeGreaterThan(0);
+    await expect(body.locator('tr[data-row-key="字段29"]')).toBeInViewport();
+    expect((await head.boundingBox()).y).toBe(top);
+    expect((await tab.boundingBox()).y).toBe(tabTop);
+    expect(await editor.locator('.rd-editor-content').evaluate(el => el.scrollHeight - el.clientHeight)).toBeLessThanOrEqual(1);
+    await body.evaluate(el => { el.scrollTop = 0; el.scrollLeft = 0; });
+  }
+  await editor.getByLabel('结算月份 查询类型').click();
+  await page.locator('.ant-select-item-option-content:visible').filter({hasText:/^下拉选项$/}).click();
+  const input = editor.getByLabel('结算月份 选项');
+  await input.fill('202601，202602,202601,');
+  await input.fill('202603');
+  await input.press('Enter');
+  await input.press('Escape');
+  await editor.getByRole('button',{name:'保存',exact:true}).click();
+  await expect.poll(() => control.configs.get('daily-report').body.fields[0].defaultData).toEqual(['202601','202602','202603']);
+  await page.getByRole('button',{name:'留在当前页'}).click();
+  await page.goto('/#resource:daily-menu');
+  await page.getByRole('combobox',{name:'结算月份',exact:true}).click();
+  await page.locator('.ant-select-item-option-content:visible').filter({hasText:'202603'}).click();
+  await page.getByRole('button',{name:'查询',exact:true}).click();
+  await expect.poll(() => control.requests.filter(r => r.path?.endsWith('/execute')).at(-1)?.body.filters)
+    .toEqual([{field:'结算月份',op:'eq',value:'202603'}]);
+});
+
+test('自动下拉按关键词加载，月份按六位账期筛选', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const path = '/api/v1/resources/daily-report/execute';
+  control.requestHandlers = new Map([[path, ({body}) => ({
+    fields: [{name:'地区'}], rows: body.optionField ? [{地区:'贵阳'}] : [], total: 1,
+  })]]);
+  Object.assign(control.configs.get('daily-report').body, {
+    source: { datasetId:'rights-db', table:'权益明细' }, canSearch:true,
+    fields: [{fieldName:'地区',labelName:'地区',dataType:'VARCHAR',searchType:'下拉选项(自动读取)',isShow:true},
+      {fieldName:'账期',labelName:'账期',dataType:'BIGINT',searchType:'月份',isShow:true}],
+  });
+  await page.goto('/#resource:daily-menu');
+  const combo = page.getByRole('combobox',{name:'地区',exact:true});
+  await combo.click();
+  await combo.fill('贵');
+  const latest = () => control.requests.filter(r => r.path === path).at(-1)?.body;
+  await expect.poll(latest).toMatchObject({optionField:'地区',optionSearch:'贵'});
+  await page.locator('.ant-select-item-option-content:visible').filter({hasText:'贵阳'}).click();
+  const month = page.locator('.rd-report-querybar .ant-picker input').first();
+  await month.fill('2026-03');
+  await month.press('Enter');
+  await page.getByRole('button',{name:'查询',exact:true}).click();
+  await expect.poll(() => latest()?.filters).toEqual([{field:'地区',op:'eq',value:'贵阳'},{field:'账期',op:'eq',value:'202603'}]);
+});
+
+test('年份、年份范围和日期列月份范围覆盖完整周期', async ({ page }) => {
+  const control = await installNativeMock(page);
+  Object.assign(control.configs.get('daily-report').body, {
+    source: {datasetId:'rights-db', table:'权益明细'}, canSearch:true,
+    fields: ['年份','年份范围','月份范围'].map((name,i) => ({
+      fieldName:name,labelName:name,dataType:i===2?'TIMESTAMP':'BIGINT',searchType:name,isShow:true,
+    })),
+  });
+  await page.setViewportSize({width:1800,height:900});
+  await page.goto('/#resource:daily-menu');
+  const inputs = page.locator('.rd-report-querybar .ant-picker input');
+  await expect(inputs).toHaveCount(5);
+  for (const [i, value] of ['2026','2024','2025','2023-12','2024-02'].entries()) {
+    await inputs.nth(i).click();
+    await inputs.nth(i).fill(value);
+    await inputs.nth(i).press('Enter');
+  }
+  await page.getByRole('button',{name:'查询',exact:true}).click();
+  await expect.poll(() => control.requests.filter(r => r.path?.endsWith('/execute')).at(-1)?.body.filters).toEqual([
+    {field:'年份',op:'eq',value:'2026'},
+    {logic:'and',rules:[{field:'年份范围',op:'gte',value:'2024'},{field:'年份范围',op:'lte',value:'2025'}]},
+    {logic:'and',rules:[{field:'月份范围',op:'gte',value:'2023-12-01'},{field:'月份范围',op:'lt',value:'2024-03-01'}]},
+  ]);
 });

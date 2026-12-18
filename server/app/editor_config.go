@@ -58,7 +58,7 @@ func validateEditorFields(fields []ReportField, schema []Field, requireVisible b
 		if !dashboardEnum(field.WidthUnit, "", "px", "%") || math.IsNaN(field.Width) || math.IsInf(field.Width, 0) || field.Width < 0 || field.Width > 2000 || (field.WidthUnit == "%" && (field.Width < 1 || field.Width > 100)) {
 			return Error(400, "invalid_report_fields", "字段列宽无效")
 		}
-		if !dashboardEnum(normalizedReportSearch(field), "无", "文本精确匹配", "文本模糊匹配", "日期", "日期范围", "日期时间", "日期时间范围", "下拉选项", "数字", "数字范围") {
+		if !dashboardEnum(normalizedReportSearch(field), "无", "文本精确匹配", "文本模糊匹配", "日期", "日期范围", "日期时间", "日期时间范围", "年份", "年份范围", "月份", "月份范围", "下拉选项(自动读取)", "下拉选项", "数字", "数字范围") {
 			return Error(400, "invalid_report_fields", "字段筛选类型无效")
 		}
 		if field.CanSummary && !isNumericDuckDBType(column.DataType) {

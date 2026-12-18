@@ -454,6 +454,8 @@ type ResourceExecuteReq struct {
 	Params       map[string]any `json:"params"`
 	Filters      []Filter       `json:"filters,omitempty"`
 	OrderBy      []Order        `json:"orderBy,omitempty"`
+	OptionField  string         `json:"optionField,omitempty"`
+	OptionSearch string         `json:"optionSearch,omitempty"`
 	Limit        int            `json:"limit,omitempty"`
 	Offset       int            `json:"offset,omitempty"`
 }
@@ -486,6 +488,8 @@ type ResourcePreviewReq struct {
 	Params       map[string]any  `json:"params"`
 	Filters      []Filter        `json:"filters,omitempty"`
 	OrderBy      []Order         `json:"orderBy,omitempty"`
+	OptionField  string          `json:"optionField,omitempty"`
+	OptionSearch string          `json:"optionSearch,omitempty"`
 	Limit        int             `json:"limit,omitempty"`
 	Offset       int             `json:"offset,omitempty"`
 }
@@ -540,7 +544,7 @@ func (c *ResourceController) Preview(ctx context.Context, req *ResourcePreviewRe
 	res := &ResourcePreviewRes{Body: body}
 	if req.DefinitionID != "" || req.WidgetID != "" || req.SourceKey != "" || directReportBody(config) {
 		var err error
-		res.Data, err = c.App.executeResourceBody(ctx, config, policy, &ResourceExecuteReq{ID: req.ID, DefinitionID: req.DefinitionID, WidgetID: req.WidgetID, SourceKey: req.SourceKey, Params: req.Params, Filters: req.Filters, OrderBy: req.OrderBy, Limit: req.Limit, Offset: req.Offset})
+		res.Data, err = c.App.executeResourceBody(ctx, config, policy, &ResourceExecuteReq{ID: req.ID, DefinitionID: req.DefinitionID, WidgetID: req.WidgetID, SourceKey: req.SourceKey, Params: req.Params, Filters: req.Filters, OrderBy: req.OrderBy, OptionField: req.OptionField, OptionSearch: req.OptionSearch, Limit: req.Limit, Offset: req.Offset})
 		if err != nil {
 			return nil, err
 		}

@@ -70,7 +70,7 @@ export function ResourceView({ api, resourceId, permissions, params: controlledP
     const requestResourceId = currentResourceId
     if (activeFrame.current !== frame) throw new DOMException('已离开此资源', 'AbortError')
     const body = { definitionId: definitionId || undefined, params: values, ...options }
-    const report = resource?.id === requestResourceId && resource.kind === 'report' ? resource : undefined
+    const report = !options?.optionField && resource?.id === requestResourceId && resource.kind === 'report' ? resource : undefined
     const sequence = report ? ++reportExecution.current : 0
     if (report) {
       appliedReport.current = undefined

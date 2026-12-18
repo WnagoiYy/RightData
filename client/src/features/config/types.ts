@@ -257,7 +257,7 @@ export type ReportField = {
   canAdd: boolean; canEdit: boolean; canSummary?: boolean; editType: string
   defaultData?: unknown; drillDownField?: string
 }
-export type ExecuteOptions = { widgetId?: string; sourceKey?: string; filters?: ResourceFilter[]; orderBy?: { field: string; direction: 'asc' | 'desc' }[]; limit?: number; offset?: number }
+export type ExecuteOptions = { optionField?: string; optionSearch?: string; widgetId?: string; sourceKey?: string; filters?: ResourceFilter[]; orderBy?: { field: string; direction: 'asc' | 'desc' }[]; limit?: number; offset?: number }
 
 export type ResourcePreviewResponse = {
   body: Record<string, unknown>

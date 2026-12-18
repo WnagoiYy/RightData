@@ -29,6 +29,15 @@ export function reportFieldFilters(fields: ReportField[], values: Record<string,
   return fields.flatMap<ResourceFilter>(field => {
     const value = values[field.fieldName]
     if (value === '' || value === null || value === undefined || (Array.isArray(value) && !value.length) || field.searchType === '无') return []
+    const period = field.searchType.startsWith('年份') ? 'year' : field.searchType.startsWith('月份') ? 'month' : undefined
+    if (period && /^(DATE|TIMESTAMP)/i.test(field.dataType ?? '')) {
+      const [from, to] = Array.isArray(value) ? value : [value, value]
+      if (!from || !to) return []
+      return [{ logic: 'and', rules: [
+        { field: field.fieldName, op: 'gte', value: dayjs(String(from)).startOf(period).format('YYYY-MM-DD') },
+        { field: field.fieldName, op: 'lt', value: dayjs(String(to)).startOf(period).add(1, period).format('YYYY-MM-DD') },
+      ] }]
+    }
     if (field.searchType.includes('范围') && Array.isArray(value)) {
       return [{ logic: 'and' as const, rules: [...(value[0] !== '' && value[0] != null ? [{ field: field.fieldName, op: 'gte', value: value[0] }] : []), ...(value[1] !== '' && value[1] != null ? [{ field: field.fieldName, op: 'lte', value: value[1] }] : [])] }]
     }
@@ -36,7 +45,48 @@ export function reportFieldFilters(fields: ReportField[], values: Record<string,
   })
 }
 
-function SearchControl({ field, value, onChange }: { field: ReportField; value: unknown; onChange: (value: unknown) => void }) {
+type SearchProps = { field: ReportField; value: unknown; onChange: (value: unknown) => void }
+
+function AutoOptions({ field, value, onChange, execute }: SearchProps & { execute: RendererProps['execute'] }) {
+  const [open, setOpen] = useState(false)
+  const [keyword, setKeyword] = useState('')
+  const [loading, setLoading] = useState(false)
+  const [options, setOptions] = useState<{ label: string; value: string }[]>([])
+  const name = field.fieldName
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    setLoading(true)
+    setOptions([])
+    const timer = window.setTimeout(async () => {
+      try {
+        const result = await execute('', {}, { optionField: name, optionSearch: keyword })
+        if (active) setOptions(result.rows.flatMap(row => {
+          const raw = row[result.fields?.[0]?.name ?? name] ?? row[name]
+          return raw == null ? [] : [{ label: String(raw), value: String(raw) }]
+        }))
+      } catch (error) {
+        if (active) void message.error(formatError(error, '读取下拉选项失败'))
+      } finally {
+        if (active) setLoading(false)
+      }
+    }, keyword ? 250 : 0)
+    return () => { active = false; window.clearTimeout(timer) }
+  }, [execute, name, open, keyword])
+  return <Select aria-label={field.labelName} allowClear showSearch filterOption={false} loading={loading}
+    onOpenChange={next => { setOpen(next); if (!next) setKeyword('') }} onSearch={setKeyword}
+    options={options} value={value as string | undefined} onChange={onChange} />
+}
+
+function SearchControl({ field, value, onChange }: SearchProps) {
+  if (field.searchType.startsWith('年份') || field.searchType.startsWith('月份')) {
+    const picker = field.searchType.startsWith('年份') ? 'year' : 'month'
+    const format = picker === 'year' ? 'YYYY' : 'YYYYMM'
+    if (field.searchType.includes('范围')) return <DatePicker.RangePicker picker={picker} separator="-" aria-label={field.labelName}
+      value={Array.isArray(value) && value[0] && value[1] ? [dayjs(String(value[0])), dayjs(String(value[1]))] : null}
+      onChange={dates => onChange(dates?.map(date => date?.format(format)))} />
+    return <DatePicker picker={picker} aria-label={field.labelName} value={value ? dayjs(String(value)) : null} onChange={date => onChange(date?.format(format))} />
+  }
   if (field.searchType.includes('日期')) {
     const time = field.searchType.includes('时间')
     if (field.searchType.includes('范围')) return <DatePicker.RangePicker separator="-" aria-label={field.labelName} showTime={time} value={Array.isArray(value) && value[0] && value[1] ? [dayjs(String(value[0])), dayjs(String(value[1]))] : null} onChange={(_, text) => onChange(text)} />
@@ -49,6 +99,8 @@ function SearchControl({ field, value, onChange }: { field: ReportField; value: 
 }
 
 const searchSizeClasses: Record<string, string> = {
+  年份范围: 'rd-param-date-range',
+  月份范围: 'rd-param-date-range',
   数字范围: 'rd-param-number-range',
   日期时间范围: 'rd-param-datetime-range',
   日期范围: 'rd-param-date-range',
@@ -138,7 +190,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const columns: ColumnsType<Record<string, unknown>> = visible.map(field => ({
     key: field.fieldName, dataIndex: field.fieldName, title: field.labelName, align: field.align,
     width: Math.round(reportColumnWidth(field, availableWidth)), ellipsis: true,
-    showSorterTooltip: { title: field.labelName },
+    showSorterTooltip: { title: field.labelName, placement: 'bottom' },
     sorter: true, sortOrder: sorts?.find(sort => sort.field === field.fieldName)?.direction === 'asc' ? 'ascend' : sorts?.find(sort => sort.field === field.fieldName)?.direction === 'desc' ? 'descend' : null,
     render: (value, _row, index) => {
       const display = field.showType === '复选' ? <Checkbox checked={value === true || value === 1 || value === 'true'} disabled /> : field.showType === '标签' ? <Tag>{String(value ?? '')}</Tag> : formatReportValue(value, field)
@@ -154,7 +206,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       key: field.fieldName,
       label: field.labelName,
       sizeClass: searchSizeClasses[field.searchType],
-      control: <SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
+      control: field.searchType === '下拉选项(自动读取)' ? <AutoOptions execute={execute} field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} /> : <SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
     }))} actions={<>
       {searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); search([]) }}>重置</Button>}
       <Button type="primary" aria-label={searchFields.length ? '查询' : '刷新数据'} aria-busy={loading} loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>

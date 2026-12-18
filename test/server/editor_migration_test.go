@@ -341,3 +341,34 @@ func TestFilteredReportOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestReportAutoOptions(t *testing.T) {
+	a := openTestApp(t, runtimeTempDir(t))
+	prepareBusinessDataset(t, a, "editor-db")
+	db, err := a.DatasetDB(userContext(t, editorAdmin()), "editor-db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.ExecContext(testContext(t), `INSERT INTO main.sales VALUES (9007199254740995,'north',30.00,'third')`); err != nil {
+		t.Fatal(err)
+	}
+	report := editorReport()
+	report.Fields[1].SearchType = "下拉选项(自动读取)"
+	report.Fields[2].SearchType = "月份范围"
+	editorSave(t, a, "opt-report", "report", report, 0)
+	editorMenu(t, a, "opt-menu", "opt-report", "report")
+	ctx := userContext(t, editorRoleUser(t, a, "menu:opt-menu"))
+	c := &app.ResourceController{App: a}
+	for keyword, count := range map[string]int{"": 1, "ORT": 1, "south": 0, "'": 0} {
+		page, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "opt-report", OptionField: "region", OptionSearch: keyword})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Rows) != count || count > 0 && (page.Rows[0]["region"] != "north" || len(page.Rows[0]) != 1) {
+			t.Fatalf("%s: %#v", keyword, page.Rows)
+		}
+	}
+	if _, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "opt-report", OptionField: "secret"}); err == nil {
+		t.Fatal("unexpected secret options")
+	}
+}

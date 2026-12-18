@@ -11,7 +11,7 @@ export function plainNumber(value: number, precision: number) {
 }
 
 export const reportShowTypes = ['文本', '整数', '小数', '百分比', '复选', '日期', '日期时间', '标签']
-export const reportSearchTypes = ['无', '文本精确匹配', '文本模糊匹配', '日期', '日期范围', '日期时间', '日期时间范围', '数字', '数字范围', '下拉选项']
+export const reportSearchTypes = ['无', '文本精确匹配', '文本模糊匹配', '日期', '日期范围', '日期时间', '日期时间范围', '数字', '数字范围', '年份', '年份范围', '月份', '月份范围', '下拉选项', '下拉选项(自动读取)']
 
 export function normalizedReportSearch(field: { searchType: string; searchFunc: string }) {
   let searchType = field.searchType || '无'
