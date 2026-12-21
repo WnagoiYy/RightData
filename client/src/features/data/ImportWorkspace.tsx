@@ -28,6 +28,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DATA_TYPES,
   dateCell,
+  numericType,
+  importTargetNames,
   encodePath,
   errorMessage,
   formatBytes,
@@ -150,10 +152,16 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       const key = field.name.toLocaleLowerCase()
       if (!fieldsByName.has(key)) fieldsByName.set(key, field.name)
     }
+    const suggested = importTargetNames(parsed.headers)
+    // Match the same unique parenthesized headers when retrying an import into a created table.
+    const aliases = parsed.headers.map(name => name.replace(/[（(]/g, '_').replace(/[）)]$/g, '').toLowerCase())
+    const unique = new Set(aliases)
     setMappings(parsed.headers.map((source, index) => {
       const target = targetMode === 'create'
-        ? source
-        : fieldsByName.get(source.toLocaleLowerCase()) ?? ''
+        ? suggested[index]
+        : fieldsByName.get(source.toLocaleLowerCase())
+          ?? (unique.size === aliases.length && aliases[index] === suggested[index].toLowerCase()
+            ? fieldsByName.get(aliases[index]) : undefined) ?? ''
       return {
         source,
         target,
@@ -229,6 +237,18 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       message.warning('请选择或输入目标数据表')
       return
     }
+    if (targetMode === 'create') {
+      if (tables.some(name => name.toLowerCase() === target.toLowerCase())) {
+        message.warning(`数据表「${target}」已存在，请选择“导入已有表”或更换表名`)
+        return
+      }
+      const valid = /^[\p{L}_][\p{L}\p{Nd}_]*$/u
+      const bad = selectedMappings.find(m => !valid.test(m.target))
+      if (!valid.test(target) || bad) {
+        message.warning((!valid.test(target) ? '表名' : `目标字段「${bad?.target}」`) + '只能包含文字、数字和下划线，且不能以数字开头')
+        return
+      }
+    }
     if (!selectedMappings.length) {
       message.warning('至少需要映射一个字段')
       return
@@ -269,11 +289,20 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
           primaryKey: compositeKey,
         }
         schemaOperation = stableOperation('import-table', { datasetId, body: schemaBody })
-        await api.request(`/api/v1/datasets/${encodePath(datasetId)}/schema:mutate`, {
-          method: 'POST',
-          idempotencyKey: schemaOperation.key,
-          body: schemaBody,
-        })
+        const path = `/api/v1/datasets/${encodePath(datasetId)}`
+        try {
+          await api.request(path + '/schema:mutate', {
+            method: 'POST',
+            idempotencyKey: schemaOperation.key,
+            body: schemaBody,
+          })
+        } catch (error) {
+          const catalog = await api.request<{ tables: string[] }>(path + '/tables').catch(() => undefined)
+          if (catalog?.tables.some(name => name.toLowerCase() === target.toLowerCase())) {
+            throw new Error(`数据表「${target}」已存在，请选择“导入已有表”或更换表名`)
+          }
+          throw error
+        }
       }
       const jobBody = {
         datasetId,
@@ -345,7 +374,8 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       width: 150,
       ellipsis: true,
       render: (value: unknown) => {
-        const converted = type === 'DATE' || type === 'TIMESTAMP' ? dateCell(value, type) : value
+        const converted = type === 'DATE' || type === 'TIMESTAMP' ? dateCell(value, type)
+          : numericType(type) && typeof value === 'string' && !value.trim() ? null : value
         if (converted === undefined && value != null) return <span title="无效日期" style={{ color: '#cf1322' }}>{String(value)}</span>
         return converted == null ? <span className="rd-null">NULL</span> : formatCell(converted)
       },

@@ -4,7 +4,7 @@ import { installNativeMock } from './mock-native.mjs';
 test('installer starts only after verified download and explicit install confirmation', async ({ page }) => {
   const control = await installNativeMock(page);
   await page.goto('/');
-  await page.getByRole('button', { name: /联调管理员/ }).hover();
+  await page.getByRole('button', { name: /联调管理员/ }).click();
   control.update = { available: true, currentVersion: '0.1.0', version: '0.2.0', size: 12345678, source: 'internal', configured: true };
   const updates = page.getByRole('menuitem', { name: '检查更新' });
   await expect(updates.locator('.anticon-sync')).toBeVisible();
@@ -24,7 +24,7 @@ test('installer starts only after verified download and explicit install confirm
 test('missing publisher verification disables installer download', async ({ page }) => {
   const control = await installNativeMock(page);
   await page.goto('/');
-  await page.getByRole('button', { name: /联调管理员/ }).hover();
+  await page.getByRole('button', { name: /联调管理员/ }).click();
   control.update = { available: true, currentVersion: '0.1.0', version: '0.2.0', configured: false };
   await page.getByRole('menuitem', { name: '检查更新' }).click();
   await expect(page.getByText('发布验证未配置，暂不能安装更新')).toBeVisible();
@@ -34,7 +34,7 @@ test('missing publisher verification disables installer download', async ({ page
 test('macOS GitHub update starts the installer only after explicit confirmation', async ({ page }) => {
   const control = await installNativeMock(page);
   await page.goto('/');
-  await page.getByRole('button', { name: /联调管理员/ }).hover();
+  await page.getByRole('button', { name: /联调管理员/ }).click();
   control.update = { available: true, currentVersion: '0.1.1', version: '0.2.0', size: 12345678, source: 'github', platform: 'macos', arch: 'arm64', configured: true };
   await page.getByRole('menuitem', { name: '检查更新' }).click();
   await expect(page.getByText('GitHub Releases', { exact: true })).toBeVisible();

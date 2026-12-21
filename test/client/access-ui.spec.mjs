@@ -52,7 +52,7 @@ test('保存菜单权限不重载已打开的页面，重新登录才更新权�
   control.user.permissions = ['data.read'];
   control.user.menuIds = ['page:data'];
   await expect(page.getByRole('menuitem', { name: '用户管理', exact: true })).toBeVisible();
-  await page.locator('.user-button').hover();
+  await page.locator('.user-button').click();
   await page.getByRole('menuitem', { name: /退出登录$/ }).click();
   await page.getByLabel('账号或手机号', { exact: true }).fill('admin');
   await page.getByLabel('密码', { exact: true }).fill('test-only');

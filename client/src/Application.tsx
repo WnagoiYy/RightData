@@ -579,7 +579,7 @@ function Application() {
         {agentAllowed && route === 'menu-permissions' && <span ref={setAgentLaunchTarget} />}
         {(resources.size > 0 || accessible.has('screens')) && <Button type="text" icon={<SearchOutlined />} title="搜索资源" aria-label="搜索资源" onClick={() => setSearchOpen(true)} />}
         <Button className="connection-button" type="text" onClick={openConnectionSettings}><Badge status={state?.connection.ready ? 'success' : 'default'} />{state?.connection.ready ? state.connection.mode === 'peer' ? '节点中转' : '内网直连' : '连接设置'}</Button>
-        <Dropdown trigger={['hover', 'click']} menu={{
+        <Dropdown trigger={['click']} menu={{
           items: [
             ...(canDevelop ? [{ key: 'runtime', label: '运行组件', icon: <SettingOutlined /> }] : []),
             { key: 'profile', label: '个人资料', icon: <UserOutlined /> },

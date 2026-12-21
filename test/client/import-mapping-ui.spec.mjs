@@ -210,3 +210,20 @@ test('已有表按目标类型预览并上传，非法日期阻止提交', async
   await submit.click();
   await expect.poll(() => page.evaluate(() => window.uploadText)).toContain('2026-12-20,20261220,20261220,2026-12-20 10:12:13');
 });
+
+test('日报导入识别已改名的括号字段，重复建表先提示', async ({page}) => {
+  const control = await installNativeMock(page, { fields: [
+    { name: '客户数_含PLUS', dataType: 'BIGINT', nullable: true, ordinal: 0 },
+    { name: '日期', dataType: 'DATE', nullable: true, ordinal: 1 },
+  ] })
+  await page.goto('/#import')
+  await upload(page, '客户数（含PLUS）,日期\n,20261220\n0,20261221')
+  await expect(page.getByText('2/2 个字段参与导入')).toBeVisible()
+  await expect(page.locator('.rd-mapping-table').getByText('客户数_含PLUS · BIGINT', {exact:true})).toBeVisible()
+  await page.getByText('新建表导入',{exact:true}).click()
+  await expect(page.locator('.rd-mapping-table input').first()).toHaveValue('客户数_含PLUS')
+  await page.getByPlaceholder('例如 monthly_sales').fill('权益明细')
+  await page.getByRole('button',{name:'提交导入任务'}).click()
+  await expect(page.getByText(/权益明细.*已存在.*导入已有表/)).toBeVisible()
+  expect(control.requests.some(r => r.path?.endsWith('/schema:mutate'))).toBe(false)
+})

@@ -13,7 +13,7 @@ page.on('console',event=>{if(event.type()==='error')events.push({type:'console',
 page.on('requestfailed',request=>events.push({type:'requestfailed',url:safe(request.url()),error:request.failure()}));
 const navigate=async route=>page.evaluate(route=>{location.hash=route;},route);
 const invoke=async(command,request)=>page.evaluate(({command,request})=>window.__TAURI_INTERNALS__.invoke(command,request?{request}:undefined),{command,request});
-async function logout(){if(await page.locator('.app-shell').isVisible()){await page.locator('.user-button').hover();await page.locator('.ant-dropdown:visible').getByText('退出登录',{exact:true}).click();}await expect(page.locator('.login-page')).toBeVisible();}
+async function logout(){if(await page.locator('.app-shell').isVisible()){await page.locator('.user-button').click();await page.locator('.ant-dropdown:visible').getByText('退出登录',{exact:true}).click();}await expect(page.locator('.login-page')).toBeVisible();}
 async function inspect(label){
   await expect(page.locator('iframe[title="数据大屏"]')).toBeVisible();
   const frame=await (await page.locator('iframe[title="数据大屏"]').elementHandle()).contentFrame();

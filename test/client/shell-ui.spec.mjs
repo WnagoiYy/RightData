@@ -203,7 +203,7 @@ test('修改密码按需打开，校验失败不提交，取消后清空并在�
   const submissions = () => control.requests.filter(request => request.path === path);
   await page.goto('/');
   const open = async () => {
-    await page.getByRole('button', { name: /联调管理员/ }).hover();
+    await page.getByRole('button', { name: /联调管理员/ }).click();
     await page.getByRole('menuitem', { name: '修改密码' }).click();
   };
   const dialog = page.getByRole('dialog', { name: '修改密码' });

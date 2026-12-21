@@ -183,7 +183,7 @@ test('流程日志读取实际节点记录，系统 Python 配置可保存', asy
   await page.locator('.ant-table-row-expand-icon').first().click();
   await expect(page.getByRole('cell', { name: '统计计算', exact: true })).toBeVisible();
   expect(control.requests.some(item => item.command === 'collector_run_list')).toBe(true);
-  await page.locator('.user-button').hover();
+  await page.locator('.user-button').click();
   await page.getByRole('menuitem', { name: /系统设置$/ }).click();
   await page.getByRole('textbox', { name: '环境路径', exact: true }).fill('C:/Python313/python.exe');
   await page.getByRole('textbox', { name: '环境路径', exact: true }).press('Tab');

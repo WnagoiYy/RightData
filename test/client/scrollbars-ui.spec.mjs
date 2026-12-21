@@ -18,7 +18,7 @@ const metrics = element => ({
   scrollTop: element.scrollTop,
 });
 
-test('user menu hover does not create a document scrollbar or shift the header', async ({ page }) => {
+test('user menu opens only on click and does not create a document scrollbar or shift the header', async ({ page }) => {
   await installNativeMock(page);
   await page.goto('/#users');
   const user = page.locator('.user-button');
@@ -40,9 +40,16 @@ test('user menu hover does not create a document scrollbar or shift the header',
       return frames;
     });
     await page.mouse.move(before.x + before.width - 2, before.y + before.height / 2);
-    await expect(page.getByRole('menuitem', { name: '个人资料' })).toBeVisible();
+    const profile = page.getByRole('menuitem', { name: '个人资料' });
+    await page.waitForTimeout(350);
+    await expect(profile).toBeHidden();
+    await user.click();
+    await expect(profile).toBeVisible();
     const frames = await sampling;
     expect(frames.filter(frame => frame.overflowX > 0 || frame.overflowY > 0 || Math.abs(frame.x - before.x) > 0.5)).toEqual([]);
+    await page.mouse.click(10, 10);
+    await expect(profile).toBeHidden();
+    await user.click();
     await page.getByRole('menuitem', { name: /连接设置/ }).click();
     await expect(page.getByRole('dialog', { name: '连接设置' })).toBeVisible();
     await page.getByRole('button', { name: '取消', exact: true }).click();

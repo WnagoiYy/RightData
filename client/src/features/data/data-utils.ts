@@ -202,6 +202,25 @@ function calendarValue(value: unknown): string | undefined {
   return date + ' ' + [hour, minute, second].join(':') + fraction
 }
 
+// Keep original headers for reading cells. Only suggest SQL-safe target names.
+export function importTargetNames(headers: string[]): string[] {
+  const valid = /^[\p{L}_][\p{L}\p{Nd}_]*$/u
+  const used = new Set(headers.filter(h => valid.test(h)).map(h => h.toLowerCase()))
+  return headers.map(header => {
+    if (valid.test(header)) return header
+    const base = header.replace(/[^\p{L}\p{Nd}_]+/gu, '_').replace(/^_+|_+$/g, '')
+      .replace(/^(?=\p{Nd})/u, '_') || '字段'
+    let name = base
+    for (let i = 2; used.has(name.toLowerCase()); i++) name = base + '_' + i
+    used.add(name.toLowerCase())
+    return name
+  })
+}
+
+export function numericType(type: string): boolean {
+  return /^(?:U?(?:TINYINT|SMALLINT|INT|INTEGER|BIGINT|HUGEINT)|DOUBLE|FLOAT|REAL|DECIMAL|NUMERIC)\b/i.test(type)
+}
+
 export function dateCell(value: unknown, type: string): string | null | undefined {
   if (value == null || String(value).trim() === '') return null
   const normalized = calendarValue(importValue(value))
@@ -254,11 +273,17 @@ export function normalizeParsedRows(name: string, sheetName: string, matrix: unk
     }
   }
   if (!rows.length) throw new Error('文件只有表头，没有数据行')
-  const sample = rows.slice(0, 200)
-  const inferredTypes = headers.map((_header, index) => {
-    const type = inferColumnType(sample.map((row) => row[index]), _header)
+  const inferredTypes = headers.map((header, index) => {
+    // Historical reports often introduce new metrics hundreds of rows into the file.
+    const sample: unknown[] = []
+    let cursor = 0
+    while (cursor < rows.length && sample.length < 200) {
+      const value = rows[cursor++][index]
+      if (value != null && value !== '') sample.push(value)
+    }
+    const type = inferColumnType(sample, header)
     // Do not truncate times that first occur beyond the inference sample.
-    if (type === 'DATE' && rows.some((row, i) => i >= sample.length && (calendarValue(row[index])?.length ?? 0) > 10)) {
+    if (type === 'DATE' && rows.some((row, i) => i >= cursor && (calendarValue(row[index])?.length ?? 0) > 10)) {
       return 'TIMESTAMP'
     }
     return type
@@ -286,6 +311,7 @@ export function createImportCsv(parsed: ParsedDataFile, mappings: ImportMapping[
   const positions = new Map(parsed.headers.map((header, index) => [header, index]))
   const sourceIndexes = selected.map((mapping) => positions.get(mapping.source) ?? -1)
   const dateTypes = selected.map(m => /^(DATE|TIMESTAMP)$/i.test(m.dataType) ? m.dataType.toUpperCase() : '')
+  const numeric = selected.map(m => numericType(m.dataType))
   const invalidDates = new Map<string, { count: number; example: string }>()
   const parts: BlobPart[] = []
   const lines = [targets.map(csvValue).join(',')]
@@ -294,7 +320,8 @@ export function createImportCsv(parsed: ParsedDataFile, mappings: ImportMapping[
   for (const row of parsed.rows) {
     for (let i = 0; i < sourceIndexes.length; i++) {
       const raw = row[sourceIndexes[i]]
-      const value = dateTypes[i] ? dateCell(raw, dateTypes[i]) : raw
+      const value = dateTypes[i] ? dateCell(raw, dateTypes[i])
+        : numeric[i] && typeof raw === 'string' && !raw.trim() ? null : raw
       if (dateTypes[i] && value === undefined) {
         const issue = invalidDates.get(targets[i]) ?? { count: 0, example: String(raw).slice(0, 48) }
         issue.count++

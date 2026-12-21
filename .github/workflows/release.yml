@@ -12,7 +12,7 @@ on:
         default: false
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v*', 'windows-v*']
 permissions:
   contents: read
 jobs:
@@ -40,7 +40,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
   server-linux:
-    if: ${{ !inputs.windows_only && (github.event_name != 'push' || github.ref_type == 'tag') }}
+    if: ${{ !inputs.windows_only && !startsWith(github.ref, 'refs/tags/windows-v') && (github.event_name != 'push' || github.ref_type == 'tag') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -81,7 +81,7 @@ jobs:
           path: test/artifacts/release/*
           if-no-files-found: error
   server-linux-arm64:
-    if: ${{ !inputs.windows_only && (github.event_name != 'push' || github.ref_type == 'tag') }}
+    if: ${{ !inputs.windows_only && !startsWith(github.ref, 'refs/tags/windows-v') && (github.event_name != 'push' || github.ref_type == 'tag') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -109,7 +109,7 @@ jobs:
           path: test/artifacts/release/*
           if-no-files-found: error
   server:
-    if: ${{ !inputs.windows_only && (github.event_name != 'push' || github.ref_type == 'tag') }}
+    if: ${{ !inputs.windows_only && !startsWith(github.ref, 'refs/tags/windows-v') && (github.event_name != 'push' || github.ref_type == 'tag') }}
     runs-on: windows-latest
     timeout-minutes: 40
     steps:
@@ -147,7 +147,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.windows_only && '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","name":"windows-x64"}]' || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","name":"windows-x64"},{"os":"macos-15","target":"aarch64-apple-darwin","name":"macos-arm64"},{"os":"macos-15-intel","target":"x86_64-apple-darwin","name":"macos-x64"}]') }}
+        include: ${{ fromJSON((inputs.windows_only || startsWith(github.ref, 'refs/tags/windows-v')) && '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","name":"windows-x64"}]' || '[{"os":"windows-latest","target":"x86_64-pc-windows-msvc","name":"windows-x64"},{"os":"macos-15","target":"aarch64-apple-darwin","name":"macos-arm64"},{"os":"macos-15-intel","target":"x86_64-apple-darwin","name":"macos-x64"}]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     env:

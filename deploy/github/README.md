@@ -15,6 +15,8 @@
 
 ## 自动发布
 
+单独更新 Windows 客户端时，先递增客户端版本，只推送 `windows-v<版本>` 标签。GitHub Actions 仅生成前端资源及签名的 Windows x64 安装包，并验证安装、升级和卸载。该标签不创建全平台 Release，也不自动切换公网镜像。单独上线时需要核对签名包，仅替换 Windows 客户端更新清单，保留其余平台的下载地址和版本。下次全平台发布使用更高的版本号。
+
 1. 同步 `client/package.json`、npm lock、两个 Cargo 清单与 lock、`tauri.conf.json` 的版本。
 2. 先在发布提交创建并推送 `v<版本>` 标签；需要手动发布时也使用该标签，并勾选 `publish`。发布脚本核对标签指向的提交与构建提交一致。
 3. 每个平台执行网络服务和客户端 Rust 单元测试、发现协议测试及前端构建。Windows 验收真实 NSIS 首装、升级、服务重启、卸载重装；两种 Mac 架构均运行 Unix socket 测试，并挂载最终 DMG、校验签名与架构、启动 `.app`、检查 LaunchAgent 和服务重启后的身份保留。

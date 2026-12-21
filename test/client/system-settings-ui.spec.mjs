@@ -2,7 +2,7 @@ import { expect, test } from '../../client/node_modules/@playwright/test/index.m
 import { installNativeMock } from './mock-native.mjs';
 
 async function openSettings(page) {
-  await page.locator('.user-button').hover();
+  await page.locator('.user-button').click();
   await page.locator('.ant-dropdown:visible').getByRole('menuitem', { name: /系统设置$/ }).click();
   const dialog = page.locator('.rd-system-settings:visible');
   await expect(dialog).toBeVisible();

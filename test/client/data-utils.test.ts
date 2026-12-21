@@ -5,6 +5,7 @@ import { openImportWorkbook } from '../../client/src/features/data/import-workbo
 import {
   createImportCsv,
   hasPermission,
+  importTargetNames,
   normalizeParsedRows,
   parseJobProgress,
   settleOperation,
@@ -194,4 +195,24 @@ test('整批日期校验覆盖抽样之外的错误与时间', () => {
   const parsed = normalizeParsedRows('bad.csv','s', [['时间'], ...Array.from({length:200}, () => [20261220]), [20261220120000], [20260229], [20261220240000]])
   assert.deepEqual(parsed.inferredTypes, ['TIMESTAMP'])
   assert.throws(() => createImportCsv(parsed,[{source:'时间',target:'入库时间',included:true,dataType:'TIMESTAMP'}]), /入库时间.*2 个无效日期.*20260229/)
+})
+
+test('历史日报按非空样本识别数值，空字符串仅在数值列写为 NULL', async () => {
+  const parsed = normalizeParsedRows('日报.xlsx','s', [
+    ['客户数（含PLUS）','备注','金额','省份'], ...Array.from({length:1924}, () => ['', '', '', '贵州']), [0,'原文',1.5,'贵州'],
+  ])
+  assert.deepEqual(parsed.inferredTypes, ['BIGINT','VARCHAR','DOUBLE','VARCHAR'])
+  const names = importTargetNames(parsed.headers)
+  assert.deepEqual(names, ['客户数_含PLUS','备注','金额','省份'])
+  assert.deepEqual(importTargetNames(['数（甲）','数_甲','数(甲)']), ['数_甲_2','数_甲','数_甲_3'])
+  const csv = await createImportCsv(parsed,parsed.headers.map((source,i) => ({
+    source, target:names[i], dataType:parsed.inferredTypes[i], included:true,
+  }))).text()
+  assert.equal(csv.split('\n')[1], '\\N,,\\N,贵州')
+  assert.ok(csv.endsWith('0,原文,1.5,贵州'))
+})
+
+test('数字开头的目标字段只加下划线，已有同名字段优先保留', () => {
+  assert.deepEqual(importTargetNames(['2026年收入', '123']), ['_2026年收入', '_123'])
+  assert.deepEqual(importTargetNames(['2026年收入', '_2026年收入']), ['_2026年收入_2', '_2026年收入'])
 })
