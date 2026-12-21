@@ -42,7 +42,7 @@ export function ReportExportButtons({ name, result, configuredColumns }: { name:
   return <Button aria-label="导出" loading={exporting} disabled={!availability.available} title={availability.message} onClick={() => void save()}>导出</Button>
 }
 
-function mappedQueryParams(params: Record<string, unknown>, bindings: ReportBody['parameterBindings']): Record<string, unknown> {
+export function mappedQueryParams(params: Record<string, unknown>, bindings: ReportBody['parameterBindings']): Record<string, unknown> {
   const next = { ...params }
   for (const binding of bindings ?? []) {
     const source = binding.parameterKey.trim()

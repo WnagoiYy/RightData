@@ -47,28 +47,7 @@ export function ResourceParameterBar({
   actions?: React.ReactNode
   report?: boolean
 }) {
-  const fields = [...parameters].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map((parameter) => {
-    const current = value[parameter.key]
-    const set = (next: unknown) => onChange({ ...value, [parameter.key]: next })
-    let control
-    if (parameter.type === 'number') {
-      control = <InputNumber value={typeof current === 'number' ? current : undefined} onChange={set} placeholder="请输入" />
-    } else if (parameter.type === 'date' || parameter.type === 'month') {
-      control = <StringPicker aria-label={parameter.label || parameter.key} type={parameter.type} value={typeof current === 'string' ? current : ''} onChange={set} />
-    } else if (parameter.type === 'dateRange') {
-      control = <DatePicker.RangePicker separator="-" value={Array.isArray(current) && current.length === 2 && current[0] && current[1] ? [dayjs(String(current[0])), dayjs(String(current[1]))] : null} onChange={(_, dates) => set(dates)} />
-    } else if (parameter.type === 'select' || parameter.type === 'multiSelect') {
-      control = <Select allowClear mode={parameter.type === 'multiSelect' ? 'multiple' : undefined} value={current as string | string[] | undefined} options={(parameter.options ?? []).map((option) => ({ label: option, value: option }))} onChange={set} placeholder="请选择" />
-    } else {
-      control = <Input allowClear value={String(current ?? '')} onChange={(event) => set(event.target.value)} placeholder="请输入" />
-    }
-    return {
-      key: parameter.key,
-      label: <>{parameter.label || parameter.key}{parameter.required && <em>*</em>}</>,
-      sizeClass: parameter.type === 'dateRange' ? 'rd-param-date-range' : undefined,
-      control,
-    }
-  })
+  const fields = resourceParameterFields(parameters, value, onChange)
   const buttons = <>
     {fields.length > 0 && <Button onClick={() => onChange(parameterDefaults(parameters))}>重置</Button>}
     <Button type="primary" loading={loading} onClick={onSubmit}>{fields.length ? '查询' : '刷新数据'}</Button>
@@ -136,3 +115,28 @@ export function ResultTable({ result, configuredColumns, pageSize = 20 }: { resu
 }
 
 
+
+export function resourceParameterFields(parameters: ResourceParameter[], value: Record<string, unknown>, onChange: (next: Record<string, unknown>) => void) {
+  return [...parameters].sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0)).map((parameter) => {
+    const current = value[parameter.key]
+    const set = (next: unknown) => onChange({ ...value, [parameter.key]: next })
+    let control
+    if (parameter.type === 'number') {
+      control = <InputNumber value={typeof current === 'number' ? current : undefined} onChange={set} placeholder="请输入" />
+    } else if (parameter.type === 'date' || parameter.type === 'month') {
+      control = <StringPicker aria-label={parameter.label || parameter.key} type={parameter.type} value={typeof current === 'string' ? current : ''} onChange={set} />
+    } else if (parameter.type === 'dateRange') {
+      control = <DatePicker.RangePicker separator="-" value={Array.isArray(current) && current.length === 2 && current[0] && current[1] ? [dayjs(String(current[0])), dayjs(String(current[1]))] : null} onChange={(_, dates) => set(dates)} />
+    } else if (parameter.type === 'select' || parameter.type === 'multiSelect') {
+      control = <Select allowClear mode={parameter.type === 'multiSelect' ? 'multiple' : undefined} value={current as string | string[] | undefined} options={(parameter.options ?? []).map((option) => ({ label: option, value: option }))} onChange={set} placeholder="请选择" />
+    } else {
+      control = <Input allowClear value={String(current ?? '')} onChange={(event) => set(event.target.value)} placeholder="请输入" />
+    }
+    return {
+      key: parameter.key,
+      label: <>{parameter.label || parameter.key}{parameter.required && <em>*</em>}</>,
+      sizeClass: parameter.type === 'dateRange' ? 'rd-param-date-range' : undefined,
+      control,
+    }
+  })
+}

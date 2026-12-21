@@ -265,12 +265,21 @@ func TestEditorReportNoPrimaryKeyAndDrilldown(t *testing.T) {
 func TestEditorReportExportUsesConfiguredScope(t *testing.T) {
 	a := openTestApp(t, runtimeTempDir(t))
 	prepareBusinessDataset(t, a, "editor-db")
+	db, err := a.DatasetDB(userContext(t, editorAdmin()), "editor-db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.DB.ExecContext(testContext(t), `INSERT INTO main.sales VALUES (9007199254740995,'north',30.00,'third')`); err != nil {
+		t.Fatal(err)
+	}
 	editorSave(t, a, "export-report", "report", editorReport(), 0)
 	editorMenu(t, a, "export-menu", "export-report", "report")
 	user := editorRoleUser(t, a, "menu:export-menu")
 	ctx := userContext(t, user)
 	c := &app.ResourceController{App: a}
-	created, err := c.CreateExport(ctx, &app.ResourceExportReq{ID: "export-report", Version: 1, IdempotencyKey: "export"})
+	_, err = c.CreateExport(ctx, &app.ResourceExportReq{ID: "export-report", Version: 1, MaxRows: 1048576, IdempotencyKey: "oversized"})
+	requireAPIError(t, err, 400, "invalid_export_rows")
+	created, err := c.CreateExport(ctx, &app.ResourceExportReq{ID: "export-report", Version: 1, MaxRows: 1, IdempotencyKey: "export"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -302,7 +311,7 @@ func TestEditorReportExportUsesConfiguredScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if artifact.Total != 1 || strings.Contains(string(content), "secret") || strings.Contains(string(content), "south") || strings.Contains(string(content), "9007199254740993") {
+	if artifact.Total != 1 || !strings.Contains(string(content), "10.25") || strings.Contains(string(content), "secret") || strings.Contains(string(content), "south") || strings.Contains(string(content), "9007199254740993") {
 		t.Fatalf("export escaped configured projection/filter: %s", content)
 	}
 	report := editorReport()

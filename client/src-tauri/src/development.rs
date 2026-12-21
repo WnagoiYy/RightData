@@ -7,6 +7,8 @@ use sha2::{Digest, Sha256};
 use std::{collections::HashSet, fs};
 #[path = "development_components.rs"]
 mod components;
+#[path = "development_monitor.rs"]
+mod monitor;
 #[path = "development_engine.rs"]
 pub(crate) mod engine;
 fn io_error(err: impl std::fmt::Display) -> crate::error::TransportError {
@@ -353,6 +355,7 @@ async fn collect(
 ) -> Result<Value> {
     let calendar = DateVariables::new(date);
     let period = day_str(date, job);
+    if !preview { monitor::stage(&period, "检查数据源"); }
     report_progress(progress, &period, "检查数据源");
     check_sources(state, manager, root, job, &calendar).await?;
     let sql = calendar.sql(string(job, "sql"))?;
@@ -366,7 +369,9 @@ async fn collect(
             continue;
         }
         let alias = string(source, "alias");
-        report_progress(progress, &period, &format!("正在采集 · {alias}"));
+        let stage = format!("正在采集 · {alias}");
+        if !preview { monitor::stage(&period, &stage); }
+        report_progress(progress, &period, &stage);
         let result: Result<Value> = async {
             let mut config = source.clone();
             calendar.expand_values(&mut config)?;
@@ -545,6 +550,8 @@ async fn run_day(
     } else {
         run.to_owned()
     };
+    if CANCEL.load(std::sync::atomic::Ordering::Relaxed) { return Err(invalid("已取消采集")); }
+    monitor::stage(&day_str(date, job), "写入目标表");
     report_progress(progress, &day_str(date, job), "写入目标表");
     super::write_dataset(
         state,
@@ -728,13 +735,20 @@ async fn execute(
     validate(job)?;
     let _busy = BUSY
         .try_lock()
-        .map_err(|_| invalid("另一个采集任务正在执行"))?;
-    CANCEL.store(false, std::sync::atomic::Ordering::Relaxed);
+        .map_err(|_| monitor::conflict(root))?;
+    if let Some(slot) = request["slot"].as_i64().filter(|_| request["scheduled"] == true) {
+        if db(root)?.execute("UPDATE tasks SET slot=? WHERE id=? AND COALESCE(slot,-1)<>?",
+            params![slot,string(job,"id"),slot]).map_err(io_error)? == 0 {
+            return Ok(json!([]));
+        }
+    }
+    let _running = monitor::begin(root,job,request);
     let now = OffsetDateTime::now_utc();
     let days = date_window(job, request, super::local_time(now).date())?;
     if days.len() > 1 && job["mode"] == "replace" {
         return Err(invalid("整表覆盖仅支持单个账期"));
     }
+    monitor::stage("", "核对待采集账期");
     report_progress(progress, "", "核对待采集账期");
     let existing = if request["force"] == true {
         json!({})
@@ -848,10 +862,8 @@ pub async fn development_command(
         }
         "logs" => Ok(Value::Array(list(&root, true)?)),
         "list" => Ok(Value::Array(list(&root, false)?)),
-        "cancel" => {
-            CANCEL.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(Value::Null)
-        }
+        "monitor" => monitor::snapshot(&root, string(&request, "tab")),
+        "cancel" => monitor::cancel(&root, string(&request, "runId")),
         "delete" => {
             let _busy = BUSY.try_lock().map_err(|_| invalid("采集执行中"))?;
             db(&root)?
@@ -941,6 +953,8 @@ pub async fn development_command(
                 .await;
             }
             let progress = progress.map(|id| id.channel_on(window));
+            let mut request = request;
+            request["scheduled"] = json!(false);
             execute(&state, &manager, &root, &job, &request, progress.as_ref()).await
         }
         _ => Err(invalid("不支持的采集操作")),
@@ -973,20 +987,12 @@ pub(crate) async fn tick(state: &AppState, manager: &DacpManager) {
         if BUSY.try_lock().is_err() || allowed(state, false).await.is_err() {
             return;
         }
-        if !db(&root).is_ok_and(|db| {
-            db.execute(
-                "UPDATE tasks SET slot=? WHERE id=? AND COALESCE(slot,-1)<>?",
-                params![slot, id, slot],
-            ) == Ok(1)
-        }) {
-            continue;
-        }
         if let Err(e) = execute(
             state,
             manager,
             &root,
             &job,
-            &json!({"scheduled":true}),
+            &json!({"scheduled":true,"slot":slot}),
             None,
         )
         .await

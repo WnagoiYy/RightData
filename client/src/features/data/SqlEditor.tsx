@@ -2,9 +2,10 @@ import { useRef } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { monaco } from '../../lib/monaco'
 
-export default function SqlEditor({ value, onChange, onExecute, insertRef, label = 'SQL 查询编辑器' }: {
+export default function SqlEditor({ value, onChange, onExecute, insertRef, wordWrap = 'on', label = 'SQL 查询编辑器' }: {
   insertRef?: { current?: (text: string) => void }
   label?: string
+  wordWrap?: 'on' | 'off'
   value: string
   onChange: (value: string) => void
   onExecute: () => void
@@ -49,7 +50,7 @@ export default function SqlEditor({ value, onChange, onExecute, insertRef, label
       scrollBeyondLastLine: false,
       padding: { top: 12, bottom: 12 },
       tabSize: 2,
-      wordWrap: 'on',
+      wordWrap,
       renderLineHighlight: 'line',
       overviewRulerLanes: 0,
       hideCursorInOverviewRuler: true,

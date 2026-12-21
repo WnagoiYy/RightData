@@ -7,6 +7,7 @@ import (
 )
 
 type ReportExportSpec struct {
+	MaxRows        int            `json:"maxRows,omitempty"`
 	ClientMaxBytes int64          `json:"clientMaxBytes,omitempty"`
 	ScopeHash      string         `json:"scopeHash,omitempty"`
 	ResourceID     string         `json:"resourceId"`
@@ -18,6 +19,7 @@ type ReportExportSpec struct {
 }
 
 type ResourceExportReq struct {
+	MaxRows        int   `json:"maxRows,omitempty"`
 	ClientMaxBytes int64 `json:"clientMaxBytes,omitempty"`
 	g.Meta         `path:"/api/v1/resources/{id}/export-jobs" method:"post" tags:"资源访问" summary:"按报表配置导出全部匹配记录"`
 	ID             string         `json:"id" in:"path" v:"required|length:1,100"`
@@ -45,6 +47,9 @@ func (a *App) reportExportAccess(ctx context.Context, resourceID string) (*Share
 }
 
 func (a *App) reportExportSpec(ctx context.Context, request *ReportExportSpec, submitting bool) (ExportJobSpec, error) {
+	if request.MaxRows < 0 || request.MaxRows > 1048575 {
+		return ExportJobSpec{}, Error(400, "invalid_export_rows", "每张报表最多导出 1048575 行")
+	}
 	cfg, report, err := a.reportExportAccess(ctx, request.ResourceID)
 	if err != nil {
 		return ExportJobSpec{}, err
@@ -95,11 +100,11 @@ func (a *App) reportExportSpec(ctx context.Context, request *ReportExportSpec, s
 	if _, err = a.prepareQuery(query, schema, false); err != nil {
 		return ExportJobSpec{}, err
 	}
-	return ExportJobSpec{ClientMaxBytes: request.ClientMaxBytes, DatasetID: source.DatasetID, Table: source.Table, Fields: fields, Filters: filters, OrderBy: orders}, nil
+	return ExportJobSpec{reportMaxRows: request.MaxRows, ClientMaxBytes: request.ClientMaxBytes, DatasetID: source.DatasetID, Table: source.Table, Fields: fields, Filters: filters, OrderBy: orders}, nil
 }
 
 func (c *ResourceController) CreateExport(ctx context.Context, req *ResourceExportReq) (*CreateExportJobRes, error) {
-	request := ReportExportSpec{ClientMaxBytes: req.ClientMaxBytes, ResourceID: req.ID, Version: req.Version, Params: req.Params, Filters: req.Filters, OrderBy: req.OrderBy, ClearSort: req.ClearSort}
+	request := ReportExportSpec{MaxRows: req.MaxRows, ClientMaxBytes: req.ClientMaxBytes, ResourceID: req.ID, Version: req.Version, Params: req.Params, Filters: req.Filters, OrderBy: req.OrderBy, ClearSort: req.ClearSort}
 	spec, err := c.App.reportExportSpec(ctx, &request, true)
 	if err != nil {
 		return nil, err

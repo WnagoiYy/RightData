@@ -44,6 +44,7 @@ type Order struct {
 }
 
 type QueryRequest struct {
+	exportMaxRows    int
 	allowHiddenOrder bool
 	hasSQLLimit      bool
 	workflowPage     bool

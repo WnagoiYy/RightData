@@ -34,7 +34,7 @@ export function reportExportAvailability(result?: ExportableQueryResult): Report
   return { available: true }
 }
 
-function exportCell(value: unknown): string | number | boolean | null {
+export function exportCell(value: unknown): string | number | boolean | null {
   if (value === null || value === undefined) return null
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') return value
   return JSON.stringify(value)

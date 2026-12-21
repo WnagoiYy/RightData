@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import * as XLSX from '../../client/node_modules/xlsx/dist/xlsx.full.min.js'
-import { exportNdjsonToXlsx } from '../../client/src/features/data/export-utils.ts'
+import { batchWorkbook, exportNdjsonToXlsx } from '../../client/src/features/data/export-utils.ts'
 
 async function fixture(corrupt = false, note = '精确'): Promise<Uint8Array> {
   const prefix = [
@@ -109,4 +109,15 @@ test('valid digests cannot hide malformed records, widths or total counts', asyn
   await assert.rejects(exportNdjsonToXlsx(await artifact([validChunk], '1.2'), '表'), /行数无效/)
   await assert.rejects(exportNdjsonToXlsx(new TextEncoder().encode('\n \n'), '表'), /结构不完整/)
   await assert.rejects(exportNdjsonToXlsx(new Uint8Array(), '表'), /为空/)
+})
+
+test('批量工作簿保留十万行、空表和重名工作表，拒绝超限结果', async () => {
+  const chunks = Array.from({length:100}, (_,i) => ({type:'chunk',rows:Array.from({length:1000},(_,j)=>['订单',i*1000+j])}))
+  const large = await artifact(chunks,100000)
+  const bytes = await batchWorkbook([{name:'汇总/A',bytes:large},{name:'汇总:a',bytes:await artifact([],0)}],100000)
+  const book = XLSX.read(bytes,{type:'array',raw:true})
+  assert.deepEqual(book.SheetNames,['汇总_A','汇总_a_2'])
+  assert.equal(book.Sheets['汇总_A'].B100001.v,99999)
+  assert.equal(book.Sheets['汇总_a_2']['!ref'],'A1:B1')
+  await assert.rejects(batchWorkbook([{name:'明细',bytes:await fixture()}],1),/超过所选行数上限/)
 })

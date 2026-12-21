@@ -727,6 +727,10 @@ func (a *App) streamQuery(ctx context.Context, req QueryRequest, operation strin
 	if err != nil {
 		return 0, err
 	}
+	if req.exportMaxRows > 0 {
+		plan.querySQL += " LIMIT ?"
+		plan.queryArgs = append(plan.queryArgs, req.exportMaxRows)
+	}
 	sqlTemplate = plan.querySQL
 	tx, err := database.DB.BeginTx(ctx, nil)
 	if err != nil {

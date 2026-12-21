@@ -12,6 +12,7 @@ import {
   InputNumber,
   Modal,
   Popconfirm,
+  Segmented,
   Select,
   Space,
   Switch,
@@ -21,7 +22,7 @@ import {
   AutoComplete,
 } from 'antd';
 import {
-  CloudUploadOutlined,
+  EllipsisOutlined,
   CloudDownloadOutlined,
   DownloadOutlined,
   PlusOutlined,
@@ -111,14 +112,135 @@ function StageElapsed() {
   return seconds > 0 ? <span> · {seconds} 秒</span> : null;
 }
 
-function RunLog({ stage, entries }: { stage?: string; entries: RunRecord[] }) {
-  return <div role="log" aria-label="采集日志" style={{ maxHeight: '30vh', overflowY: 'auto', overflowWrap: 'anywhere' }}>
+function RunLog({ stage, entries, inline }: { stage?: string; entries: RunRecord[]; inline?: boolean }) {
+  return <div role="log" aria-label="采集日志" style={{ maxHeight: inline ? undefined : '30vh', overflowY: inline ? undefined : 'auto', overflowWrap: 'anywhere' }}>
     {stage && <div>{stage}<StageElapsed key={stage} /></div>}
     {entries.map(entry => <div key={entry.day}>
       {entry.day} · {entry.state === 'succeeded' ? `成功 ${entry.rows} 行` : entry.state === 'waiting' ? '待就绪' : '失败'} · {(entry.ms / 1000).toFixed(1)} 秒
       {entry.error && <div>{entry.error}</div>}
     </div>)}
   </div>;
+}
+
+type PeriodRange = [dayjs.Dayjs, dayjs.Dayjs];
+type BatchResult = { job: Job; entries: RunRecord[]; message: string };
+
+function BackfillDialog({ tasks, day, close, refresh }: {
+  tasks: Job[]; day?: dayjs.Dayjs; close: () => void; refresh: () => Promise<void>;
+}) {
+  const daily = tasks.find(j => !isMonthly(j) && j.mode !== 'replace');
+  const monthly = tasks.some(isMonthly);
+  const replace = tasks.filter(j => j.mode === 'replace');
+  const endDate = (job?: Job) => day ?? today().add(job?.schedule.dateOffsetDays ?? -1, 'day');
+  const [dates, setDates] = useState<PeriodRange>(() => {
+    const end = endDate(daily);
+    return [day ?? end.subtract((daily?.days || 1) - 1, 'day'), end];
+  });
+  const [months, setMonths] = useState<PeriodRange>(() => {
+    const last = (day ?? today().subtract(1, 'month')).endOf('month');
+    return [last, last];
+  });
+  const [single, setSingle] = useState(() => endDate(replace[0]));
+  const [force, setForce] = useState(!!day);
+  const [status, setStatus] = useState<'ready' | 'running' | 'stopping' | 'done' | 'stopped'>('ready');
+  const [results, setResults] = useState<BatchResult[]>([]);
+  const [live, setLive] = useState<{ stage: string; entries: RunRecord[] }>({ stage: '', entries: [] });
+  const stopped = useRef(false);
+  const started = useRef(false);
+  const runId = useRef('');
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  const running = status === 'running' || status === 'stopping';
+  const current = tasks[results.length];
+  const stop = async () => {
+    stopped.current = true;
+    setStatus('stopping');
+    try {
+      await call('cancel', { runId: runId.current });
+    } catch (e) {
+      setLive(prev => ({ ...prev, stage: errorMessage(e) }));
+      setStatus(prev => prev === 'stopping' ? 'running' : prev);
+    }
+  };
+  const start = async () => {
+    if (started.current) return;
+    started.current = true;
+    setStatus('running');
+    for (const job of tasks) {
+      if (stopped.current || !mounted.current) break;
+      const [from, to] = isMonthly(job) ? months : job.mode === 'replace' ? [single, single] : dates;
+      const progress = new Channel<RunEvent>();
+      let entries: RunRecord[] = [];
+      let message = '';
+      let finished = false;
+      setLive({ stage: '准备采集', entries: [] });
+      progress.onmessage = event => {
+        if (finished) return;
+        if ('stage' in event) setLive({ stage: [event.day, event.stage].filter(Boolean).join(' · '), entries });
+        else {
+          entries = [event, ...entries];
+          setLive({ stage: '', entries });
+        }
+      };
+      try {
+        runId.current = crypto.randomUUID();
+        const rows = await native<Log[]>('development_command', { progress, request: {
+          action: 'run', id: job.id, runId: runId.current, manual: true, force: force && (job.mode === 'partition' || !!day),
+          start: from.format('YYYYMMDD'), end: to.format('YYYYMMDD'),
+        } });
+        entries = rows;
+        const count = (state: string) => rows.filter(row => row.state === state).length;
+        message = rows.length
+          ? `完成 ${count('succeeded')} 个账期，待就绪 ${count('waiting')} 个，失败 ${count('failed')} 个`
+          : stopped.current ? '已停止' : '没有需要补齐的账期';
+      } catch (e) {
+        message = errorMessage(e);
+        if (message.includes('已停止采集') || (e as { code?: string })?.code === 'canceled') stopped.current = true;
+      } finally {
+        finished = true;
+      }
+      const result = { job, entries, message };
+      setResults(previous => [...previous, result]);
+    }
+    setStatus(stopped.current ? 'stopped' : 'done');
+    if (mounted.current) void refresh();
+  };
+  const title = tasks.length > 1 ? '批量补数 · ' + tasks.length + ' 个任务' : '手动补数 · ' + tasks[0].name;
+  const partition = tasks.some(j => j.mode === 'partition');
+  return <Modal centered open title={title} onCancel={close} closable={!running} keyboard={!running}
+    maskClosable={false} styles={{ body: { maxHeight: '60vh', overflowY: 'auto' } }}
+    onOk={start} okText="开始补数"
+    footer={status === 'ready' ? undefined : running
+      ? <Button danger disabled={status === 'stopping'} onClick={stop}>{status === 'stopping' ? '正在停止' : '停止'}</Button>
+      : <Button type="primary" onClick={close}>关闭</Button>}>
+    <Space orientation="vertical" style={{ width: '100%' }}>
+      {status === 'ready' ? <>
+        {tasks.length > 1 && <div style={{ overflowWrap: 'anywhere' }}>{tasks.map(j => j.name).join('、')}</div>}
+        {daily && <Space>日期<DatePicker.RangePicker allowClear={false} separator="-" value={dates}
+          onChange={v => { if (v?.[0] && v[1]) setDates([v[0], v[1]]); }} /></Space>}
+        {monthly && <Space>月份<DatePicker.RangePicker picker="month" format="YYYY-MM" allowClear={false}
+          separator="-" value={months} onChange={v => {
+            if (v?.[0] && v[1]) setMonths([v[0].endOf('month'), v[1].endOf('month')]);
+          }} /></Space>}
+        {!!replace.length && <Space>整表覆盖日期<DatePicker allowClear={false} value={single} onChange={value => { if (value) setSingle(value); }} /></Space>}
+        {partition && <Space>强制重刷已有账期<Switch aria-label="强制重刷已有账期" checked={force} onChange={setForce} /></Space>}
+        {!!replace.length && <div style={{ color: 'var(--ant-color-error, #cf1322)' }}>写入成功后将整表覆盖 {replace.map(j => j.table).join('、')}。</div>}
+        {partition && force && <div>写入成功后将替换所选账期的原有数据。</div>}
+      </> : <>
+        {running && current ? <>
+          <strong>{results.length + 1}/{tasks.length} · {current.name}</strong>
+          <RunLog inline key={current.id} {...live} />
+        </> : <strong>{status === 'stopped' ? `已停止补数，剩余 ${tasks.length - results.length} 个任务未执行` : '补数结束'}</strong>}
+        {results.map(({ job, message, entries }) => <div key={job.id}>
+          <strong>{job.name}</strong> · {message}
+          {!!entries.length && <RunLog inline entries={entries} />}
+        </div>)}
+      </>}
+    </Space>
+  </Modal>;
 }
 
 type Preview = { rows: Record<string, unknown>[]; columns: string[] };
@@ -130,8 +252,9 @@ const sourceLabels = { dacp: 'DACP', file: '文件直传', sql: '本地 SQL' };
 const checkExamples = {
   dacp: [
     '-- 取消注释后逐条检查，全部大于 0 或为 TRUE 才采集',
-    "-- SELECT COUNT(*) FROM orders WHERE stat_date = '${taskid}';",
-    "-- SELECT COUNT(*) FROM users WHERE stat_date = '${taskid}';",
+    "-- SELECT EXISTS (SELECT 1 FROM gz999.brk_d_psn_base_d WHERE op_time = '${taskid}' LIMIT 1) AS psn_ready;",
+    "-- SELECT EXISTS (SELECT 1 FROM gz999.int_10059_d WHERE op_time = '${taskid}' LIMIT 1) AS order_ready;",
+    "-- SELECT EXISTS (SELECT 1 FROM gz999.TEMP_HJ_FUNUO_QUANYI_LINGQU_LIST WHERE 创建时间 >= DATE '${taskdate}' AND 创建时间 < DATE '${taskdate}' + 1 LIMIT 1) AS funuo_ready;",
   ].join('\n'),
   sql: [
     '-- 取消注释后检查文件是否到齐',
@@ -225,9 +348,10 @@ const badge = (log?: Log) =>
       <Tag color="error">失败</Tag>
     </Tooltip>
   );
-function History({ logs }: { logs: Log[] }) {
+function History({ logs, loading }: { logs: Log[]; loading?: boolean }) {
   return (
     <WorkspaceTable<Log>
+      loading={loading}
       size="small"
       rowKey="id"
       dataSource={logs}
@@ -246,8 +370,100 @@ function History({ logs }: { logs: Log[] }) {
     />
   );
 }
+type MonitorTab = 'running' | 'logs' | 'waiting';
+type MonitorJob = Pick<Job, 'id' | 'name' | 'table'> & { at: number };
+type ActiveJob = MonitorJob & { runId: string; origin: string; day: string; stage: string; stopping: boolean };
+type WaitingJob = MonitorJob & { due: boolean };
+type Snapshot = { running: ActiveJob | null; logs?: Log[]; waiting?: WaitingJob[] };
+const clockTime = (at: number) => new Date(at * 1000).toLocaleTimeString('zh-CN', {
+  hour12: false, timeZone: 'Asia/Shanghai',
+});
+
+function TaskMonitor({ close }: { close: () => void }) {
+  const { message } = App.useApp();
+  const [tab, setTab] = useState<MonitorTab>('running');
+  const [data, setData] = useState<Snapshot>();
+  const [error, setError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const [stopping, setStopping] = useState('');
+  const refresh = () => setRevision(n => n + 1);
+  useEffect(() => {
+    let disposed = false;
+    let timer: number;
+    const update = async () => {
+      try {
+        const snapshot = await call<Snapshot>('monitor', { tab });
+        if (disposed) return;
+        setData(snapshot);
+        setError('');
+      } catch (e) {
+        if (!disposed) setError(errorMessage(e));
+      } finally {
+        if (!disposed) timer = window.setTimeout(update, tab === 'running' ? 3000 : 10000);
+      }
+    };
+    void update();
+    return () => { disposed = true; window.clearTimeout(timer); };
+  }, [tab, revision]);
+  const stop = async (runId: string) => {
+    setStopping(runId);
+    try {
+      await call('cancel', { runId });
+    } catch (e) {
+      void message.error(errorMessage(e));
+      setStopping('');
+    } finally {
+      refresh();
+    }
+  };
+  const active = data?.running;
+  const common = [
+    { title: '任务名称', dataIndex: 'name', width: 190, ellipsis: true },
+    { title: '目标表', dataIndex: 'table', width: 160, ellipsis: true },
+  ];
+  return <Modal centered open title="任务监控" width={1080} footer={null} onCancel={close}>
+    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 }}>
+      <Segmented<MonitorTab> className="task-location" aria-label="监控分类" value={tab}
+        onChange={value => { setTab(value); setData(undefined); setError(''); }}
+        options={[
+          { value: 'running', label: '正在运行' },
+          { value: 'logs', label: '今日记录' },
+          { value: 'waiting', label: '等待调度' },
+        ]} />
+      <Button icon={<ReloadOutlined />} onClick={refresh}>刷新</Button>
+    </div>
+    <div style={{ display: 'flex', height: '52vh' }}>
+      {error ? <div role="alert">{error}</div> : tab === 'logs' ? (
+        <History logs={data?.logs ?? []} loading={!data} />
+      ) : tab === 'waiting' ? (
+        <WorkspaceTable<WaitingJob> key="waiting" size="small" rowKey="id" loading={!data}
+          dataSource={data?.waiting ?? []} locale={{ emptyText: '今天没有待调度任务' }}
+          pagination={false} scroll={{ x: 630 }} columns={[
+            ...common,
+            { title: '计划检查时间', render: (_, r) => clockTime(r.at) },
+            { title: '状态', render: (_, r) => r.due ? <Tag color="processing">等待调用</Tag> : <Tag>未到时间</Tag> },
+          ]} />
+      ) : (
+        <WorkspaceTable<ActiveJob> key="running" size="small" rowKey="runId" loading={!data}
+          dataSource={active ? [active] : []} locale={{ emptyText: '当前没有正在运行的采集任务' }}
+          pagination={false} scroll={{ x: 940 }} columns={[
+            ...common,
+            { title: '触发方式', dataIndex: 'origin', width: 100 },
+            { title: '账期', width: 110, render: (_, r) => r.day || '—' },
+            { title: '开始时间', width: 100, render: (_, r) => clockTime(r.at) },
+            { title: '当前进度', render: (_, r) => r.stopping || stopping === r.runId ? '正在停止' : r.stage },
+            { title: '操作', dataIndex: 'runId', width: 84, fixed: 'right', align: 'center', render: (_, r) =>
+              <Button danger type="link" size="small" disabled={r.stopping || stopping === r.runId}
+                onClick={() => void stop(r.runId)}>停止</Button> },
+          ]} />
+      )}
+    </div>
+  </Modal>;
+}
+
 export default function Development({ api, logsOnly }: { api: Api; logsOnly: boolean }) {
   const { notification, modal } = App.useApp();
+  const [monitorOpen, setMonitorOpen] = useState(false);
   const [scope, setScope] = useState<'local' | 'cloud'>('local');
   const cloud = scope === 'cloud';
   const [fetching, setFetching] = useState(false);
@@ -262,12 +478,8 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
     [preview, setPreview] = useState<Preview>(),
     [date, setDate] = useState(today().subtract(1, 'day'));
   const [history, setHistory] = useState<Job>(),
-    [backfill, setBackfill] = useState<Job>(),
-    [force, setForce] = useState(false);
-  const [range, setRange] = useState<[dayjs.Dayjs, dayjs.Dayjs]>([
-    today().subtract(10, 'day'),
-    today().subtract(1, 'day'),
-  ]);
+    [backfill, setBackfill] = useState<{ tasks: Job[]; day?: dayjs.Dayjs }>();
+  const [selected, setSelected] = useState<string[]>([]);
   const [connections, setConnections] = useState<Option[]>([]),
     [tables, setTables] = useState<string[]>([]),
     [counts, setCounts] = useState<Record<string, Record<string, number>>>({});
@@ -406,10 +618,10 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
     }
   };
   const runNotice = useRef(0);
-  const run = (job: Job, manual = false, day?: dayjs.Dayjs) =>
+  const run = (job: Job) =>
     perform(job.id, async () => {
-      setBackfill(undefined);
       if (runNotice.current) notification.destroy('development-run-' + runNotice.current);
+      const runId = crypto.randomUUID();
       const key = 'development-run-' + ++runNotice.current;
       let stage = '准备采集';
       let stopping = false;
@@ -427,7 +639,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
           actions: <Button disabled={stopping} onClick={() => {
             stopping = true;
             show();
-            void call('cancel').catch(error => {
+            void call('cancel', { runId }).catch(error => {
               stopping = false;
               stage = errorMessage(error);
               show();
@@ -448,11 +660,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       show();
       try {
         const result = await native<Log[]>('development_command', { progress, request: {
-          action: 'run', id: job.id, manual,
-          force: !!day || (manual && force),
-          ...(day || manual
-            ? { start: (day ?? range[0]).format('YYYYMMDD'), end: (day ?? range[1]).format('YYYYMMDD') }
-            : {}),
+          action: 'run', id: job.id, runId, manual: false, force: false,
         } });
         finished = true;
         const failed = result.filter((r) => r.state === 'failed');
@@ -477,17 +685,15 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         await load();
       }
     });
-  const launch = (job: Job, manual = false, day?: dayjs.Dayjs) => {
-    if (job.mode === 'replace' || (job.mode === 'partition' && (!!day || (manual && force)))) {
-      if (manual) setBackfill(undefined);
+  const launch = (job: Job) => {
+    if (job.mode === 'replace') {
       modal.confirm({
         centered: true,
-        title: job.mode === 'replace' ? '覆盖整张目标表？' : '重新写入所选账期？',
-        content: job.table + ' 的对应原有数据将在写入成功后被替换。',
-        onCancel: () => { if (manual) setBackfill(job); },
-        onOk: () => { void run(job, manual, day); },
+        title: '覆盖整张目标表？',
+        content: job.table + ' 的原有数据将在写入成功后被替换。',
+        onOk: () => { void run(job); },
       });
-    } else void run(job, manual, day);
+    } else void run(job);
   };
   const save = (job: Job) =>
     perform('save', async () => {
@@ -604,6 +810,9 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       });
     } else void save(job);
   };
+  const visibleJobs = jobs.filter(filter);
+  const selectedIds = new Set(selected);
+  const checked = visibleJobs.filter(j => selectedIds.has(j.id));
   if (!draft)
     return (
       <div className="workspace-stack dev-workspace">
@@ -615,6 +824,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
               disabled={!!busy}
               onChange={(value) => {
                 if (value !== scope) {
+                  setSelected([]);
                   setJobs([]);
                   setSearch('');
                   setScope(value);
@@ -625,11 +835,17 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
           <Input.Search
             allowClear
             placeholder="搜索任务名称或目标表"
-            style={{ width: 260 }}
+            style={{ width: 'clamp(160px, calc(100% - 738px), 260px)' }}
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => { setSelected([]); setSearch(e.target.value); }}
           />
           <span style={{ flex: 1 }} />
+          {!logsOnly && !cloud && <Button onClick={() => setMonitorOpen(true)}>任务监控</Button>}
+          {!logsOnly && !cloud && (
+            <Button disabled={!checked.length || !!busy} onClick={() => setBackfill({ tasks: checked })}>
+              批量补数
+            </Button>
+          )}
           <Button icon={<ReloadOutlined />} onClick={() => void load()}>
             刷新
           </Button>
@@ -748,9 +964,15 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
           <WorkspaceTable<Job>
             size="small"
             rowKey="id"
-            dataSource={jobs.filter(filter)}
+            dataSource={visibleJobs}
+            rowSelection={{
+              selectedRowKeys: checked.map(j => j.id),
+              onChange: keys => setSelected(keys.map(String)),
+              columnWidth: 40,
+              getCheckboxProps: j => ({ 'aria-label': '选择' + j.name }),
+            }}
             pagination={false}
-            scroll={{ x: 920 }}
+            scroll={{ x: 820 }}
             columns={[
               { title: '任务名称', dataIndex: 'name', ellipsis: true, width: 119 },
               {
@@ -808,7 +1030,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                                   ? 'ok'
                                   : ''
                             }
-                            onClick={() => launch(j, false, d)}
+                            onClick={() => setBackfill({ tasks: [j], day: d })}
                           />
                         </Tooltip>
                       );
@@ -827,20 +1049,8 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                   ),
               },
               {
-                title: '启用',
-                width: 57,
-                render: (_, j) => (
-                  <Switch
-                    size="small"
-                    disabled={!!busy}
-                    checked={j.schedule.enabled}
-                    onChange={(enabled) => saveChecked({ ...j, schedule: { ...j.schedule, enabled } })}
-                  />
-                ),
-              },
-              {
                 title: '操作',
-                width: 236,
+                width: 132,
                 fixed: 'right',
                 render: (_, j) => (
                   <Space size={0}>
@@ -853,95 +1063,38 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                     <Button
                       type="link"
                       disabled={!!busy}
-                      onClick={() => {
-                        setBackfill(j);
-                        setForce(false);
-                        if (isMonthly(j)) {
-                          const lastMonth = today().subtract(1, 'month').endOf('month');
-                          setRange([lastMonth, lastMonth]);
-                          return;
-                        }
-                        const end = today().add(j.schedule.dateOffsetDays, 'day');
-                        setRange([end.subtract(j.days - 1, 'day'), end]);
-                      }}
+                      onClick={() => setBackfill({ tasks: [j] })}
                     >
                       补数
                     </Button>
-                    <Button type="link" onClick={() => setHistory(j)}>
-                      执行记录
-                    </Button>
-                    <Button
-                      type="link"
-                      onClick={() =>
-                        edit({
-                          ...j,
-                          id: '',
-                          name: j.name + ' 副本',
-                          schedule: { ...j.schedule, enabled: false },
-                        })
-                      }
-                    >
-                      复制
-                    </Button>
-                    <Button
-                      type="link"
-                      disabled={!!busy}
-                      icon={<CloudUploadOutlined />}
-                      onClick={() => void transfer(j)}
-                    >
-                      上传到云端
-                    </Button>
-                    <Button type="link" onClick={() => exportDefinition(j)}>
-                      导出任务
-                    </Button>
-                    <Popconfirm
-                      title="删除本机任务？已入库数据将保留。"
-                      onConfirm={() =>
-                        perform('delete', async () => {
+                    <Dropdown trigger={['click']} menu={{ items: [
+                      { key: 'history', label: '执行记录', onClick: () => setHistory(j) },
+                      { key: 'schedule', label: j.schedule.enabled ? '停用定时执行' : '启用定时执行',
+                        disabled: !!busy, onClick: () => saveChecked({ ...j, schedule: { ...j.schedule, enabled: !j.schedule.enabled } }) },
+                      { key: 'copy', label: '复制', disabled: !!busy, onClick: () =>
+                        edit({ ...j, id: '', name: j.name + ' 副本', schedule: { ...j.schedule, enabled: false } }) },
+                      { key: 'upload', label: '上传到云端', disabled: !!busy, onClick: () => void transfer(j) },
+                      { key: 'export', label: '导出任务', onClick: () => exportDefinition(j) },
+                      { type: 'divider' },
+                      { key: 'delete', label: '删除', danger: true, disabled: !!busy, onClick: () => modal.confirm({
+                        centered: true, title: '删除本机任务？已入库数据将保留。', content: j.name,
+                        okText: '删除', okButtonProps: { danger: true },
+                        onOk: () => perform('delete', async () => {
                           await call('delete', { id: j.id });
                           await load();
-                        })
-                      }
-                    >
-                      <Button danger type="link">
-                        删除
-                      </Button>
-                    </Popconfirm>
+                        }),
+                      }) },
+                    ] }}>
+                      <Button type="link" aria-label="更多" icon={<EllipsisOutlined />} />
+                    </Dropdown>
                   </Space>
                 ),
               },
             ]}
           />
         )}
-        <Modal
-          centered
-          open={!!backfill}
-          title={'手动补数 · ' + backfill?.name}
-          onCancel={() => setBackfill(undefined)}
-          confirmLoading={!!busy}
-          onOk={() => backfill && launch(backfill, true)}
-          okText="开始补数"
-        >
-          <Space orientation="vertical">
-            <DatePicker.RangePicker
-              picker={isMonthly(backfill) ? 'month' : 'date'}
-              format={isMonthly(backfill) ? 'YYYY-MM' : 'YYYY-MM-DD'}
-              separator="-"
-              allowClear={false}
-              value={range}
-              onChange={(v) => {
-                if (!v?.[0] || !v[1]) return;
-                setRange(isMonthly(backfill) ? [v[0].endOf('month'), v[1].endOf('month')] : [v[0], v[1]]);
-              }}
-            />
-            {backfill?.mode === 'partition' && (
-              <Space>
-                强制重刷已有日期
-                <Switch checked={force} onChange={setForce} />
-              </Space>
-            )}
-          </Space>
-        </Modal>
+        {monitorOpen && <TaskMonitor close={() => { setMonitorOpen(false); void load(); }} />}
+        {backfill && <BackfillDialog {...backfill} close={() => setBackfill(undefined)} refresh={load} />}
         <Modal
           centered
           width={1080}
@@ -1354,6 +1507,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                   <SqlEditor
                     key={'check:' + active + ':' + s.type}
                     label="前置检查 SQL"
+                    wordWrap="off"
                     value={s.checkSql ?? ''}
                     onChange={(checkSql) => setSource({ checkSql })}
                     onExecute={() => void testCheck()}
@@ -1398,6 +1552,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                 </Space>
                 <SqlEditor
                   key={active + ':' + (s?.type || 'merge')}
+                  wordWrap="off"
                   value={legacy ? j.sql : s.sql}
                   onChange={(sql) => (legacy ? patch({ sql: sql || ' ' }) : setSource({ sql }))}
                   onExecute={() => void test()}
@@ -1449,6 +1604,9 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                   value={j.table}
                   aria-label="目标表"
                   onChange={(table) => patch({ table, periodField: 'stat_date', periodFormat: 'compact' })}
+                  onSelect={(table) => setDraft(current =>
+                    current && !current.name.trim() ? { ...current, name: table } : current
+                  )}
                   placeholder="选择或输入新表名"
                 />
               </label>

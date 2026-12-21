@@ -100,7 +100,11 @@ function SearchControl({ field, value, onChange }: SearchProps) {
   return <Input aria-label={field.labelName} allowClear value={String(value ?? '')} onChange={event => onChange(event.target.value)} />
 }
 
-const searchSizeClasses: Record<string, string> = {
+export function ReportSearchControl({ execute, ...props }: SearchProps & { execute: RendererProps['execute'] }) {
+  return props.field.searchType === '下拉选项(自动读取)' ? <AutoOptions {...props} execute={execute} /> : <SearchControl {...props} />
+}
+
+export const searchSizeClasses: Record<string, string> = {
   年份范围: 'rd-param-date-range',
   月份范围: 'rd-param-date-range',
   数字范围: 'rd-param-number-range',
@@ -219,7 +223,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       key: field.fieldName,
       label: field.labelName,
       sizeClass: searchSizeClasses[field.searchType],
-      control: field.searchType === '下拉选项(自动读取)' ? <AutoOptions execute={execute} field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} /> : <SearchControl field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
+      control: <ReportSearchControl execute={execute} field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
     }))} actions={<>
       {searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); search([]) }}>重置</Button>}
       <Button type="primary" aria-label={searchFields.length ? '查询' : '刷新数据'} aria-busy={loading} loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>

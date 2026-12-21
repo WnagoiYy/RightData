@@ -106,12 +106,23 @@ function* records(bytes: Uint8Array, decoder: TextDecoder) {
   }
 }
 
-/** Converts the server's chunked NDJSON artifact to an Excel workbook. */
-export async function exportNdjsonToXlsx(
+function appendSheet(workbook: ReturnType<typeof XLSX.utils.book_new>, sheet: ReturnType<typeof XLSX.utils.aoa_to_sheet>, title: string) {
+  const base = safeSheetBase(title).replace(/[\x00-\x1f]|^'|'$/g, '_')
+  const used = new Set(workbook.SheetNames.map((n: string) => n.toLowerCase()))
+  let index = 0
+  let name: string
+  do {
+    name = sheetName(base, ++index).replace(/'$/, '_')
+  } while (used.has(name.toLowerCase()))
+  XLSX.utils.book_append_sheet(workbook, sheet, name)
+}
+
+async function appendReport(
+  workbook: ReturnType<typeof XLSX.utils.book_new>,
   bytes: Uint8Array,
   tableName: string,
   options: ExportWorkbookOptions = {},
-): Promise<ExportWorkbook> {
+) {
   if (!bytes.length) throw new Error('导出文件为空')
   const decoder = new TextDecoder('utf-8', { fatal: true })
   const footerLine = completionRecord(bytes, decoder)
@@ -130,8 +141,6 @@ export async function exportNdjsonToXlsx(
   const kinds = fields.map(field => numericType(field.dataType))
   const requested = Math.trunc(options.maxRowsPerSheet ?? EXCEL_MAX_DATA_ROWS)
   const maxRows = Math.min(EXCEL_MAX_DATA_ROWS, Math.max(1, requested || 1))
-  const workbook = XLSX.utils.book_new()
-  const baseName = safeSheetBase(tableName)
   const names = fields.map(field => field.name)
   let sheet = XLSX.utils.aoa_to_sheet([names], { dense: true })
   let widths = names.map(name => name.length + 2)
@@ -142,7 +151,8 @@ export async function exportNdjsonToXlsx(
   const flush = () => {
     sheet['!autofilter'] = { ref: XLSX.utils.encode_range({ r: 0, c: 0 }, { r: sheetRows, c: fields.length - 1 }) }
     sheet['!cols'] = widths.map(width => ({ wch: Math.min(42, Math.max(10, width)) }))
-    XLSX.utils.book_append_sheet(workbook, sheet, sheetName(baseName, ++sheetCount))
+    appendSheet(workbook, sheet, tableName)
+    sheetCount++
   }
 
   for (const line of lines) {
@@ -181,8 +191,38 @@ export async function exportNdjsonToXlsx(
   }
   if (expectedRows !== BigInt(rowCount)) throw new Error('导出文件行数校验失败')
 
+  return { fields, rowCount, sheetCount }
+}
+
+export type ExportSheet = { name: string; bytes: Uint8Array } | { name: string; cells: unknown[][] }
+
+export async function batchWorkbook(sheets: ExportSheet[], maxRows: number): Promise<Uint8Array> {
+  const workbook = XLSX.utils.book_new()
+  for (const sheet of sheets) {
+    try {
+      if ('cells' in sheet) {
+        const page = XLSX.utils.aoa_to_sheet(sheet.cells, { dense: true })
+        appendSheet(workbook, page, sheet.name)
+        continue
+      }
+      const stats = await appendReport(workbook, sheet.bytes, sheet.name)
+      if (stats.rowCount > maxRows) throw new Error('服务端返回的数据超过所选行数上限，请更新服务端')
+    } catch (cause) {
+      throw new Error(sheet.name + '：' + (cause instanceof Error ? cause.message : '数据转换失败'))
+    }
+  }
+  return writeWorkbook(workbook)
+}
+
+export async function exportNdjsonToXlsx(bytes: Uint8Array, tableName: string, options: ExportWorkbookOptions = {}): Promise<ExportWorkbook> {
+  const workbook = XLSX.utils.book_new()
+  const stats = await appendReport(workbook, bytes, tableName, options)
+  return { bytes: writeWorkbook(workbook), ...stats }
+}
+
+function writeWorkbook(workbook: ReturnType<typeof XLSX.utils.book_new>): Uint8Array {
   // SheetJS's array mode round-trips through a binary string. Buffer mode
   // writes directly to Uint8Array in the WebView and Buffer in Node.
   const output = XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer', compression: true })
-  return { bytes: output instanceof Uint8Array ? output : new Uint8Array(output), fields, rowCount, sheetCount }
+  return output instanceof Uint8Array ? output : new Uint8Array(output)
 }

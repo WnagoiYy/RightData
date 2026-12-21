@@ -34,7 +34,8 @@ test('任务导出不受搜索影响，云端同步后本机不自动启用', as
   await page.getByRole('button', { name: '导出全部任务' }).click();
   await expect.poll(() => c.saves.length).toBe(1);
   expect(JSON.parse(Buffer.from(c.saves[0].bytes).toString()).jobs).toHaveLength(2);
-  await page.getByRole('button', { name: '上传到云端' }).click();
+  await page.getByRole('button', { name: '更多', exact: true }).click();
+  await page.getByRole('menuitem', { name: '上传到云端' }).click();
   await expect.poll(() => cloud.length).toBe(1);
   await page.locator('.task-location').getByText('云端').click();
   await page.getByRole('button', { name: '下载到本机' }).click();

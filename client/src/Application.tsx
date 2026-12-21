@@ -22,6 +22,7 @@ import { AgentPageProvider } from './features/agent/page-actions';
 
 const Login = onDemand(async () => (await import('./components/Login')).Login, <div className="app-loading"><Spin size="large" /></div>);
 const PasswordDialog = onDemand(async () => (await import('./components/PasswordDialog')).default, null);
+const BatchExport = lazy(() => import('./features/config/BatchExport'));
 const AgentEntry = lazy(() => import('./features/agent/AgentEntry'));
 
 const pageLoading = <div className="page-loading"><Spin /></div>;
@@ -144,6 +145,72 @@ function MenuLabel({ children, code }: { children: string; code?: string }) {
   );
 }
 
+function StartupUpdate({ onContinue }: { onContinue: () => void }) {
+  const [attempt, setAttempt] = useState(0);
+  const [update, setUpdate] = useState<{ version: string; percent: number; installing?: boolean }>();
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+    let fallback: number | undefined;
+    const start = window.setTimeout(async () => {
+      let version: string | undefined;
+      try {
+        const status = await native<{ available: boolean; configured: boolean; version?: string }>('client_update_check', { startup: true });
+        if (!active) return;
+        if (!status.available || !status.configured || !status.version) return onContinue();
+        version = status.version;
+        const request = { version };
+        setUpdate({ version, percent: 0 });
+        unlisten = await listen<number>('rightdata:client-update-progress', ({ payload }) => {
+          if (active) setUpdate(current => current && !current.installing ? { ...current, percent: payload } : current);
+        }).catch(() => undefined);
+        if (!active) return;
+        const result = await native<{ verified: boolean }>('client_update_download', { request });
+        if (!active) return;
+        if (!result.verified) throw new Error('安装包未通过验证');
+        setUpdate({ version, percent: 100, installing: true });
+        await native('client_update_install', { request, automatic: true });
+      } catch (cause) {
+        if (!active) return;
+        if (!version) return onContinue();
+        setError(errorMessage(cause));
+        fallback = window.setTimeout(onContinue, 6000);
+      } finally {
+        unlisten?.();
+        unlisten = undefined;
+      }
+    }, 0);
+    return () => {
+      active = false;
+      window.clearTimeout(start);
+      window.clearTimeout(fallback);
+      unlisten?.();
+      unlisten = undefined;
+    };
+  }, [attempt, onContinue]);
+
+  if (error) return <div className="app-loading startup-update" role="alert">
+    <strong>客户端更新失败</strong>
+    <span>{error}</span>
+    <Space>
+      <Button onClick={onContinue}>继续启动</Button>
+      <Button type="primary" onClick={() => { setError(''); setUpdate(undefined); setAttempt(n => n + 1); }}>重试</Button>
+    </Space>
+  </div>;
+
+  if (!update) return <div className="app-loading" role="status"><Spin size="large" />正在检查客户端更新…</div>;
+  const phase = update.installing ? '正在安装更新' : update.percent === 100 ? '正在验证安装包' : '正在下载更新';
+  return <div className="app-loading startup-update">
+    <div className="startup-update-heading">
+      <strong role="status">{phase} {update.version}</strong>
+      <span>{update.percent}%</span>
+    </div>
+    <Progress aria-label="更新下载进度" percent={update.percent} showInfo={false} strokeColor="var(--rd-primary)" />
+  </div>;
+}
+
 function Application() {
   const [resourceHeader, setResourceHeader] = useState<HTMLDivElement | null>(null);
   useDacpFeedback();
@@ -156,6 +223,8 @@ function Application() {
   const [slowBoot, setSlowBoot] = useState(false);
   const [bootError, setBootError] = useState<unknown>();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchBusy, setBatchBusy] = useState(false);
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const [updating, setUpdating] = useState(startupUpdate);
   const [menus, setMenus] = useState<DynamicMenu[]>([]);
@@ -191,7 +260,7 @@ function Application() {
     const proceed = () => { preparePage(next); window.location.hash = encodeURIComponent(next); setRoute(next); setDrawer(false); };
     if (next === readRoute() || window.dispatchEvent(new CustomEvent('rightdata:before-navigate', { cancelable: true, detail: { proceed } }))) proceed();
   }, []);
-  const clearSession = useCallback(() => { requestedScreen.current = undefined; contextRequest.current++; contextPending.current = undefined; userRef.current = undefined; setUser(undefined); setMenus([]); setSystemMenus(undefined); setMenusLoaded(false); setKeptRoutes([]); setSearchOpen(false); setProfileOpen(false); setSystemSettingsOpen(false); setContextError(undefined); setRevision(value => value + 1); setPasswordOpen(false); navigate('overview'); }, [navigate]);
+  const clearSession = useCallback(() => { requestedScreen.current = undefined; contextRequest.current++; contextPending.current = undefined; userRef.current = undefined; setUser(undefined); setBatchOpen(false); setBatchBusy(false); setMenus([]); setSystemMenus(undefined); setMenusLoaded(false); setKeptRoutes([]); setSearchOpen(false); setProfileOpen(false); setSystemSettingsOpen(false); setContextError(undefined); setRevision(value => value + 1); setPasswordOpen(false); navigate('overview'); }, [navigate]);
   useEffect(() => {
     const resize = () => setMobile(window.innerWidth < 900);
     const change = () => setRoute(readRoute());
@@ -426,43 +495,7 @@ function Application() {
     });
     return items;
   }, [accessible, menus, menusLoaded, systemMenus, isAdmin]);
-  useEffect(() => {
-    if (!startupUpdate) return;
-    let active = true;
-    const key = 'client-startup-update';
-    const start = window.setTimeout(async () => {
-      let version: string | undefined;
-      let unlisten: (() => void) | undefined;
-      let launched = false;
-      try {
-        const status = await native<{ available: boolean; configured: boolean; version?: string }>('client_update_check', { startup: true });
-        if (!active || !status.available || !status.configured || !status.version) return;
-        version = status.version;
-        const showDownload = (percent: number) => notification.info({
-          key, title: `正在下载更新 ${version}`, description: <Progress percent={percent} size="small" />, duration: 0,
-        });
-        showDownload(0);
-        unlisten = await listen<number>('rightdata:client-update-progress', ({ payload }) => {
-          if (active) showDownload(payload);
-        }).catch(() => undefined);
-        const request = { version };
-        const result = await native<{ verified: boolean }>('client_update_download', { request });
-        if (!active) return;
-        if (!result.verified) throw new Error('安装包未通过验证');
-        unlisten?.();
-        unlisten = undefined;
-        showDownload(100);
-        await native('client_update_install', { request, automatic: true });
-        launched = true;
-      } catch (cause) {
-        if (active && version) notification.error({ key, title: '客户端更新失败', description: errorMessage(cause), duration: 6 });
-      } finally {
-        unlisten?.();
-        if (active && !launched) setUpdating(false);
-      }
-    }, 0);
-    return () => { active = false; window.clearTimeout(start); };
-  }, [startupUpdate, notification]);
+  const finishStartupUpdate = useCallback(() => setUpdating(false), []);
   const contextBlocked = !!contextError;
   const loginFailure = contextBlocked && <Result status="warning" title="暂时无法加载登录信息"
     subTitle={errorMessage(contextError)} extra={<Button onClick={loadLoginContext} aria-label="重试">重试</Button>} />;
@@ -530,10 +563,11 @@ function Application() {
   };
   const embedded = route === 'dacp' || route === 'online-links';
   const menuToggle = <Button className="header-menu-toggle" aria-label={mobile ? '打开菜单' : collapsed ? '展开菜单' : '收起菜单'} title={mobile ? '打开菜单' : collapsed ? '展开菜单' : '收起菜单'} aria-expanded={mobile ? drawer : !collapsed} type="text" icon={mobile || collapsed ? <MenuUnfoldOutlined /> : <MenuFoldOutlined />} onClick={() => mobile ? setDrawer(true) : setCollapsed(value => !value)} />;
+  const canBatchExport = !!user && menusLoaded && hasPermission(user.permissions, 'data.export') && menus.some(m => m.resourceKind === 'report' && !m.hidden);
   const showSidebar = !mobile || embedded;
   const menu = <Menu mode="inline" inlineIndent={12} items={menuItems} selectedKeys={[route]} openKeys={openMenus} onOpenChange={changeOpenMenus} onClick={({ key }) => navigate(key)} className="side-menu" />;
   return <>
-    {updating ? <div className="app-loading" role="status"><Spin size="large" /><span>正在处理客户端更新…</span></div> : booting ? <div className="app-loading" role="status"><Spin size="large" /><span>{slowBoot ? '连接耗时较长，正在恢复登录…' : '正在恢复登录…'}</span></div> : !user ? <Login onLogin={current => void loggedIn(current).catch(cause => message.error(errorMessage(cause)))} initialError={bootError} beforeLogin={beforeLogin} /> : previewId ? <ConfigProvider theme={contentTheme}>
+    {updating ? <StartupUpdate onContinue={finishStartupUpdate} /> : booting ? <div className="app-loading" role="status"><Spin size="large" /><span>{slowBoot ? '连接耗时较长，正在恢复登录…' : '正在恢复登录…'}</span></div> : !user ? <Login onLogin={current => void loggedIn(current).catch(cause => message.error(errorMessage(cause)))} initialError={bootError} beforeLogin={beforeLogin} /> : previewId ? <ConfigProvider theme={contentTheme}>
       <main className="preview-main" style={contentTypography}><Suspense fallback={<Spin />}><PageBoundary key={`preview:${revision}`}>{contextBlocked ? loginFailure : menusLoaded ? content : <Spin />}</PageBoundary></Suspense></main>
     </ConfigProvider> : <AgentPageProvider key={`${state?.settings.serverUrl.replace(/\/+$/, '') || ''}:${user.id}`}><TodoProvider enabled={!contextBlocked && accessible.has('todos')} userId={user.id} open={() => navigate('todos')}><Layout hasSider={showSidebar} className="app-shell">
       <McpExports key={user.id} />
@@ -541,6 +575,7 @@ function Application() {
       <Drawer className="mobile-menu-drawer" title="贵州权益数据平台" placement="left" size={260} open={drawer} onClose={() => setDrawer(false)} styles={{ body: { padding: 0 } }}>{menu}</Drawer>
       <Layout className="main-layout">
       {!embedded && <Layout.Header className="app-header"><Space size={12}>{menuToggle}<div className="app-header-location"><Breadcrumb items={[{ title: '工作台' }, { title: pageTitle }]} /></div></Space><div ref={setResourceHeader} className="resource-header-slot" /><Space size={14}>
+        {canBatchExport && <Button type="link" className="batch-export-trigger" loading={batchBusy} onClick={() => setBatchOpen(true)}>批量导出</Button>}
         {agentAllowed && route === 'menu-permissions' && <span ref={setAgentLaunchTarget} />}
         {(resources.size > 0 || accessible.has('screens')) && <Button type="text" icon={<SearchOutlined />} title="搜索资源" aria-label="搜索资源" onClick={() => setSearchOpen(true)} />}
         <Button className="connection-button" type="text" onClick={openConnectionSettings}><Badge status={state?.connection.ready ? 'success' : 'default'} />{state?.connection.ready ? state.connection.mode === 'peer' ? '节点中转' : '内网直连' : '连接设置'}</Button>
@@ -569,7 +604,7 @@ function Application() {
       <ConfigProvider theme={contentTheme}>
         <Layout.Content className={`app-content${route === 'dacp' ? ' dacp-content' : ''}`} style={contentTypography}>
           {loginFailure}
-          <AccountOverlay.Provider value={drawer || searchOpen || runtimeOpen || systemSettingsOpen || profileOpen || settingsOpen || passwordOpen || updatesOpen}>
+          <AccountOverlay.Provider value={drawer || batchOpen || searchOpen || runtimeOpen || systemSettingsOpen || profileOpen || settingsOpen || passwordOpen || updatesOpen}>
             {!contextBlocked && keptRoutes.map(pageRoute => <WorkspacePage header={pageRoute === route && pageRoute.startsWith('resource:') ? resourceHeader : null} key={pageRoute} pageRoute={pageRoute} active={pageRoute === route} revision={revision} renderRoute={renderRoute} />)}
           </AccountOverlay.Provider>
         </Layout.Content>
@@ -594,6 +629,7 @@ function Application() {
     </Modal>}
     {profileOpen && user && <Suspense fallback={null}><UserEditor api={api} user={user} currentUser={user} onClose={() => setProfileOpen(false)} onSaved={updateProfile} /></Suspense>}
     {settingsOpen && <Suspense fallback={null}><ConnectionDialog open state={state} onClose={() => setSettingsOpen(false)} onChange={connectionChanged} beforeChange={booting ? () => beginStartup().then(() => {}, () => {}) : undefined} /></Suspense>}
+    {user && (batchOpen || batchBusy) && <Suspense fallback={null}><BatchExport key={JSON.stringify([serverUrl, user.id])} scope={JSON.stringify([serverUrl, user.id])} menus={menus} open={batchOpen} onClose={() => setBatchOpen(false)} onBusy={setBatchBusy} /></Suspense>}
     {updatesOpen && <Suspense fallback={null}><UpdateDialog open onClose={() => setUpdatesOpen(false)} /></Suspense>}
     {passwordOpen && <PasswordDialog busy={passwordBusy} onCancel={() => setPasswordOpen(false)} onSubmit={changePassword} />}
   </>;

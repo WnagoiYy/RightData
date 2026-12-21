@@ -34,7 +34,7 @@ test('数据开发支持本地 SQL、十日补数及图标操作', async ({ page
   await expect(button('补数')).toHaveText('');
   await page.setViewportSize({ width: 1180, height: 720 });
   await expect(button('补数')).toBeInViewport();
-  await expect(page.getByRole('switch').first()).toBeInViewport();
+  await expect(button('更多')).toBeInViewport();
   await page.screenshot({ path: 'test/results/development-list.png' });
   await button('补数').click();
   await button('开始补数').click();
@@ -43,9 +43,11 @@ test('数据开发支持本地 SQL、十日补数及图标操作', async ({ page
   const day = (d) => Date.UTC(+d.slice(0, 4), +d.slice(4, 6) - 1, +d.slice(6));
   expect(day(run.end) - day(run.start)).toBe(9 * 86400000);
   expect(run.force).toBe(false);
-  await button('删除').click();
-  await expect(page.getByText('删除本机任务？已入库数据将保留。')).toBeVisible();
-  await page.getByPlaceholder('搜索任务名称或目标表').click();
+  await page.getByRole('button', { name: /关\s*闭/ }).last().click();
+  await button('更多').click();
+  await page.getByRole('menuitem', { name: '删除' }).click();
+  await expect(page.getByRole('dialog').getByText('删除本机任务？已入库数据将保留。').last()).toBeVisible();
+  await page.getByRole('dialog').getByRole('button', { name: /取\s*消/ }).click();
   await button('新建任务').click();
   await expect(page.getByText('同步规则')).toBeInViewport();
   await expect(page.getByLabel('数据源类型')).toHaveCount(0);
@@ -55,16 +57,28 @@ test('数据开发支持本地 SQL、十日补数及图标操作', async ({ page
   await expect(page.locator('.dev-sql:not(.dev-check)')).toHaveCSS('padding-top', '0px');
   await expect(page.getByText('插入账期')).toHaveCount(0);
   await expect(page.locator('.dev-check')).toHaveCSS('height', '131px');
+  await expect(page.locator('.dev-check .view-lines .view-line')).toHaveCount(4);
   await button('测试前置检查').click();
   await expect(page.getByText('已通过 2 条前置检查')).toBeVisible();
   const check = calls.find((q) => q.action === 'check').job.sources[0];
-  expect(check.checkSql).toContain('FROM orders');
-  expect(check.checkSql).toContain('FROM users');
+  const examples = check.checkSql.split('\n').slice(1);
+  expect(examples).toHaveLength(3);
+  for (const line of examples) expect(line).toMatch(/^-- SELECT EXISTS \(SELECT 1 FROM .+ LIMIT 1\) AS \w+;$/);
+  expect(check.checkSql).toContain("FROM gz999.brk_d_psn_base_d WHERE op_time = '${taskid}' LIMIT 1");
+  expect(check.checkSql).toContain("FROM gz999.int_10059_d WHERE op_time = '${taskid}' LIMIT 1");
+  expect(check.checkSql).toContain("创建时间 >= DATE '${taskdate}' AND 创建时间 < DATE '${taskdate}' + 1");
+  expect(check.checkSql.split('\n').every(line => !line || line.startsWith('--'))).toBe(true);
   expect(check.sql).toContain('东方航空');
   await page.locator('.dev-tab-name').first().dblclick();
   await page.getByLabel('数据源名称').fill('订单明细');
   await page.getByLabel('数据源名称').press('Enter');
   await expect(page.getByRole('tab', { name: /订单明细/ })).toBeVisible();
+  const collection = page.locator('.dev-sql:not(.dev-check) .monaco-editor');
+  await collection.click();
+  await page.keyboard.press('Control+a');
+  await page.keyboard.insertText("SELECT '" + 'x'.repeat(300) + "' AS note\nFROM orders");
+  await expect(collection.locator('.view-lines .view-line')).toHaveCount(2);
+  await expect(collection.locator('.editor-scrollable > .scrollbar.horizontal > .slider')).toBeVisible();
   const checks = page.locator('.dev-check .monaco-editor');
   await checks.click();
   await page.keyboard.press('Control+a');
@@ -142,7 +156,7 @@ test('账期从目标表选列，日期自动匹配，整数可以选月', async
     return [];
   };
   control.requestHandlers = new Map([
-    ['/api/v1/datasets/rights-db/tables', () => ({ tables: ['orders'] })],
+    ['/api/v1/datasets/rights-db/tables', () => ({ tables: ['orders', 'sales'] })],
     [
       '/api/v1/datasets/rights-db/tables/orders/schema',
       () => ({
@@ -165,7 +179,15 @@ test('账期从目标表选列，日期自动匹配，整数可以选月', async
       .click();
   };
   await choose('目标数据库', '权益业务库');
+  const taskName = page.getByLabel('任务名称', { exact: true });
   await choose('目标表', 'orders');
+  await expect(taskName).toHaveValue('orders');
+  await taskName.fill('自定义订单');
+  await choose('目标表', 'sales');
+  await expect(taskName).toHaveValue('自定义订单');
+  await taskName.fill('   ');
+  await choose('目标表', 'orders');
+  await expect(taskName).toHaveValue('orders');
   const rules = page.locator('.dev-rules');
   await expect(rules).toContainText('stat_date · DATE');
   await expect(rules).toContainText('YYYY-MM-DD');
@@ -216,6 +238,7 @@ test('月账期手动补数按月选择并提交月末日期', async ({ page }) 
   await expect(dialog.locator('input').last()).toHaveValue('2024-02');
   await submit.click();
   await expect.poll(() => runs[0]).toMatchObject({ manual: true, force: false, start: '20240229', end: '20240229' });
+  await dialog.getByRole('button',{name:/关\s*闭/}).last().click();
   await expect(dialog).toBeHidden();
   await open.click();
   await dialog.locator('input').first().click();
@@ -226,7 +249,7 @@ test('月账期手动补数按月选择并提交月末日期', async ({ page }) 
   await expect.poll(() => runs[1]).toMatchObject({ start: '20240131', end: '20240430' });
 });
 
-test('补数和主动执行共用一条可停止的实时采集日志', async ({page}) => {
+test('补数在居中弹窗显示日志，主动执行仍可停止', async ({page}) => {
   const control = await installNativeMock(page);
   let finish;
   let stopped = false;
@@ -241,13 +264,15 @@ test('补数和主动执行共用一条可停止的实时采集日志', async ({
   await page.goto('/#development');
   await page.getByRole('button',{name:'补数',exact:true}).click();
   await page.getByRole('button',{name:'开始补数'}).click();
-  await expect(page.getByRole('dialog')).toBeHidden();
+  await expect(page.getByRole('dialog').getByRole('log')).toBeVisible();
+  await expect(page.locator('.ant-notification-notice')).toHaveCount(0);
   const log = page.getByRole('log',{name:'采集日志'});
   await expect(log).toHaveCount(1);
   await page.evaluate(row => window.emitDevelopmentProgress(row),record);
   await expect(log).toContainText('成功 36 行');
   finish([record]);
   await expect(page.getByText(/完成 1 个账期/)).toBeVisible();
+  await page.getByRole('dialog').getByRole('button',{name:/关\s*闭/}).last().click();
   await page.getByRole('button',{name:'执行',exact:true}).click();
   await expect(page.getByText(/完成 1 个账期/)).toBeHidden();
   await expect(log).toHaveCount(1);
@@ -256,4 +281,73 @@ test('补数和主动执行共用一条可停止的实时采集日志', async ({
   await expect(log).toContainText('20261221 · 正在采集 · 订单');
   await page.getByRole('button',{name:/停\s*止/}).click();
   await expect.poll(() => stopped).toBe(true);
+});
+
+test('批量补数按日月账期串行执行，停止后跳过剩余任务', async ({ page }) => {
+  await page.clock.setFixedTime(new Date('2024-03-15T04:00:00Z'));
+  const control = await installNativeMock(page);
+  const runs = [];
+  let finish;
+  control.development = q => {
+    if (q.action === 'list') return ['日报', '月报', '覆盖'].map((name, i) => ({
+      id: String(i), name, mode: i === 2 ? 'replace' : 'partition', periodFormat: i === 1 ? 'month' : 'day',
+      table: 'orders' + i, days: 2, schedule: { enabled: false, dateOffsetDays: -1 }, sources: [], sql: 'select 1',
+    }));
+    if (q.action === 'run') {
+      runs.push(q);
+      return new Promise(resolve => { finish = resolve; });
+    }
+    if (q.action === 'cancel') finish([]);
+    return [];
+  };
+  await page.goto('/#development');
+  const batch = page.getByRole('button', { name: '批量补数' });
+  await expect(batch).toBeDisabled();
+  await page.locator('thead input[type=checkbox]').first().check();
+  await batch.click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('整表覆盖 orders2');
+  await dialog.getByRole('button', { name: '开始补数' }).click();
+  await expect.poll(() => runs[0]).toMatchObject({ id: '0', start: '20240313', end: '20240314', manual: true });
+  expect(runs).toHaveLength(1);
+  finish([{ day: '20240313', state: 'failed', error: '来源异常', ms: 300 }]);
+  await expect.poll(() => runs[1]).toMatchObject({ id: '1', start: '20240229', end: '20240229' });
+  await expect(dialog).toContainText('来源异常');
+  await expect(dialog).toContainText('2/3 · 月报');
+  await dialog.getByRole('button', { name: /停\s*止/ }).click();
+  await expect(dialog).toContainText('已停止补数');
+  expect(runs).toHaveLength(2);
+});
+
+test('任务监控切换今日记录和等待调度，只停止当前运行实例', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const job = { id: 'q', name: '电渠日报', table: 'order_daily', at: 1797811800 };
+  let running = { ...job, runId: 'instance-1', origin: '定时执行', day: '20261220', stage: '正在采集 · 线上订单' };
+  let canceled;
+  control.development = q => {
+    if (q.action === 'monitor') {
+      if (q.tab === 'logs') return { running, logs: [{ ...job, day: '20261219', state: 'succeeded', rows: 377, ms: 710 }] };
+      if (q.tab === 'waiting') return { running, waiting: [{ ...job, name: '待采集月报', due: true }] };
+      return { running };
+    }
+    if (q.action === 'cancel') { canceled = q.runId; running = null; }
+    return [];
+  };
+  await page.goto('/#development');
+  await page.getByRole('button', { name: '任务监控' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText('正在采集 · 线上订单');
+  await expect(dialog).toContainText('定时执行');
+  await page.setViewportSize({ width: 1050, height: 680 });
+  await expect(dialog.getByRole('button', { name: /停\s*止/ })).toBeInViewport();
+  await page.screenshot({ path: '../test/results/development-monitor.png' });
+  await dialog.getByText('今日记录').click();
+  await expect(dialog).toContainText('377');
+  await dialog.getByText('等待调度').click();
+  await expect(dialog).toContainText('待采集月报');
+  await expect(dialog).toContainText('等待调用');
+  await dialog.getByText('正在运行', { exact: true }).click();
+  await dialog.getByRole('button', { name: /停\s*止/ }).click();
+  await expect.poll(() => canceled).toBe('instance-1');
+  await expect(dialog).toContainText('当前没有正在运行的采集任务');
 });

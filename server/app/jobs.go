@@ -61,6 +61,7 @@ type ImportJobSpec struct {
 }
 
 type ExportJobSpec struct {
+	reportMaxRows  int
 	ClientMaxBytes int64       `json:"clientMaxBytes,omitempty"`
 	DatasetID      string      `json:"datasetId"`
 	Table          string      `json:"table"`
@@ -1059,6 +1060,7 @@ func (a *App) runExportJob(ctx context.Context, job Job, spec ExportJobSpec) (jo
 		return nil
 	}
 	total, err := a.streamQuery(ctx, QueryRequest{
+		exportMaxRows:    spec.reportMaxRows,
 		allowHiddenOrder: true,
 		DatasetID:        spec.DatasetID,
 		Table:            spec.Table,

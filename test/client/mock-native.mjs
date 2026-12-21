@@ -485,6 +485,7 @@ export async function installNativeMock(page, options = {}) {
         return {taskdate:args.request.date};
       }
       if (command === 'plugin:event|listen') {
+        if (args.event === 'rightdata:client-update-progress') window.emitUpdateProgress = payload => callbacks.get(args.handler)?.({ payload });
         if (args.event === 'dacp-feedback') window.emitDacpFeedback = payload => callbacks.get(args.handler)?.({ payload });
         return ++callbackId;
       }
