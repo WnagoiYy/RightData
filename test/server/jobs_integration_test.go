@@ -507,8 +507,26 @@ func TestCancelImportEndsInAConsistentTerminalState(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = controller.CancelJob(ctx, &app.CancelJobReq{ID: created.JobID}); err != nil {
-		t.Fatal(err)
+	// A second cancellation can arrive before the worker has finished.
+	// All callers must observe a valid job, even if the import just committed.
+	const callers = 6
+	start := make(chan struct{})
+	canceled := make(chan error, callers)
+	for range callers {
+		go func() {
+			<-start
+			got, cancelErr := controller.CancelJob(ctx, &app.CancelJobReq{ID: created.JobID})
+			if cancelErr == nil && (got == nil || got.Job.ID != created.JobID) {
+				cancelErr = fmt.Errorf("cancel returned a different job")
+			}
+			canceled <- cancelErr
+		}()
+	}
+	close(start)
+	for range callers {
+		if cancelErr := <-canceled; cancelErr != nil {
+			t.Errorf("concurrent cancel: %v", cancelErr)
+		}
 	}
 	deadline := time.Now().Add(15 * time.Second)
 	var terminal app.Job

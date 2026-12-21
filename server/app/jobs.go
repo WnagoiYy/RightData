@@ -1122,14 +1122,20 @@ func (a *App) cancelJob(ctx context.Context, user *User, id string) (Job, error)
 	if job.State == jobSucceeded || job.State == jobFailed || job.State == jobCanceled || job.State == jobExpired {
 		return job, nil
 	}
+	if job.State == jobQueued {
+		// submitJob holds mu from insertion through worker registration.
+		// A duplicate submission can already see the row during that interval.
+		a.mu.Lock()
+		defer a.mu.Unlock()
+	}
 	a.taskMu.Lock()
 	cancel := a.tasks[id].cancel
 	a.taskMu.Unlock()
 	if cancel != nil {
+		// The worker owns the final write, even while waiting for a task slot.
+		// A competing UPDATE here can conflict with it in DuckDB.
 		cancel()
-	}
-	if job.State == jobQueued {
-		// A worker may have started since readJob. Only the worker can finalize a running job.
+	} else if job.State == jobQueued {
 		if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=? AND state=?`, jobCanceled, `{"phase":"canceled"}`, "任务已取消，未提交修改已回滚", time.Now().UTC(), id, jobQueued); err != nil {
 			return Job{}, err
 		}
