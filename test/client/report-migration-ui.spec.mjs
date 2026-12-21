@@ -213,7 +213,7 @@ test('报表筛选恢复配置的多字段排序，手动排序仅在本次分�
   const defaults = [{field:'渠道类型', direction:'asc'}, {field:'地市ID', direction:'desc'}];
   control.configs.get('daily-report').body = {
     enabled:true, definitionIds:[], source:{datasetId:'rights-db',table:'权益明细'}, pageSize:20,
-    canSearch:true, sortRules:['渠道类型 asc','地市ID desc'],
+    canSearch:true, canDownload:true, sortRules:['渠道类型 asc','地市ID desc'],
     fields:['数据日期','渠道类型','地市ID','地市'].map(fieldName => ({
       fieldName, labelName:fieldName, isShow:true, dataType:'VARCHAR', width:140, showType:'文本',
       searchType:fieldName === '数据日期' ? '文本精确匹配' : '无',
@@ -236,4 +236,17 @@ test('报表筛选恢复配置的多字段排序，手动排序仅在本次分�
   await expect.poll(query).toMatchObject({orderBy:manual});
   await table.getByRole('button',{name:/重\s*置/}).click();
   await expect.poll(query).toMatchObject({orderBy:defaults,filters:[],offset:0});
+  const channel = table.getByRole('columnheader').filter({hasText:/^渠道类型$/});
+  await channel.click();
+  await expect.poll(query).toMatchObject({orderBy:[{field:'渠道类型',direction:'desc'}]});
+  await channel.click();
+  await expect.poll(query).toMatchObject({orderBy:[],clearSort:true,offset:0});
+  await expect(table.locator('.ant-table-column-sorter .active')).toHaveCount(0);
+  await table.locator('.ant-pagination-item-2').click();
+  await expect.poll(query).toMatchObject({orderBy:[],clearSort:true,offset:20});
+  await table.getByRole('button',{name:/导\s*出/}).click();
+  await expect.poll(() => control.requests.find(item => item.path?.endsWith('/export-jobs'))?.body)
+    .toMatchObject({orderBy:[],clearSort:true});
+  await table.getByRole('button',{name:'查询',exact:true}).click();
+  await expect.poll(query).toMatchObject({orderBy:defaults,clearSort:false,offset:0});
 });

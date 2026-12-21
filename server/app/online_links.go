@@ -109,19 +109,15 @@ type OnlineLinkOpenRes struct {
 }
 
 func (c *OnlineLinkController) Open(ctx context.Context, req *OnlineLinkOpenReq) (*OnlineLinkOpenRes, error) {
-	user, err := RequirePage(ctx, "resources.read", "online-links")
-	if err != nil {
+	if _, err := RequirePage(ctx, "resources.read", "online-links"); err != nil {
 		return nil, err
 	}
-	var ownerID, target string
-	if err = c.App.DB.QueryRowContext(ctx, "SELECT owner_id,url FROM online_links WHERE id=?", req.ID).Scan(&ownerID, &target); err != nil {
+	var target string
+	if err := c.App.DB.QueryRowContext(ctx, "SELECT url FROM online_links WHERE id=?", req.ID).Scan(&target); err != nil {
 		if err == sql.ErrNoRows {
 			return nil, Error(404, "online_link_not_found", "在线链接不存在")
 		}
 		return nil, err
-	}
-	if ownerID != user.ID && !HasPermission(user, "*") {
-		return nil, Error(403, "forbidden", "只能打开自己创建的在线链接")
 	}
 	return &OnlineLinkOpenRes{URL: target}, nil
 }
@@ -154,7 +150,7 @@ func (c *OnlineLinkController) Create(ctx context.Context, req *OnlineLinkCreate
 	if _, err = folderPath(ctx, c.App.DB, "online-links", req.FolderID); err != nil {
 		return nil, err
 	}
-	if prompt, err := req.duplicatePrompt(ctx, c.App.DB, ""); err != nil || prompt != nil {
+	if prompt, err := c.App.duplicatePrompt(ctx, &req.OnlineLinkPayload, c.App.DB, ""); err != nil || prompt != nil {
 		return prompt, err
 	}
 	if _, err = c.App.DB.ExecContext(ctx, `
@@ -163,6 +159,7 @@ func (c *OnlineLinkController) Create(ctx context.Context, req *OnlineLinkCreate
 		item.ID, item.Name, item.URL, password, string(encodedTags), item.Rating, item.OwnerID, item.CreatedAt, item.UpdatedAt, item.Version, req.FolderID); err != nil {
 		return nil, err
 	}
+	c.App.rememberLink(item.URL)
 	item.PasswordConfigured = password != ""
 	return &item, nil
 }
@@ -204,7 +201,7 @@ func (c *OnlineLinkController) Update(ctx context.Context, req *OnlineLinkUpdate
 		return nil, Error(409, "version_conflict", "在线链接已更新，请刷新后重试")
 	}
 	if onlineLinkKey(item.URL) != onlineLinkKey(req.URL) {
-		if prompt, err := req.duplicatePrompt(ctx, tx, item.ID); err != nil || prompt != nil {
+		if prompt, err := c.App.duplicatePrompt(ctx, &req.OnlineLinkPayload, tx, item.ID); err != nil || prompt != nil {
 			return prompt, err
 		}
 	}
@@ -228,6 +225,7 @@ func (c *OnlineLinkController) Update(ctx context.Context, req *OnlineLinkUpdate
 	if err = tx.Commit(); err != nil {
 		return nil, err
 	}
+	c.App.rememberLink(item.URL)
 	item.PasswordConfigured = password != ""
 	return &item, nil
 }
@@ -281,25 +279,51 @@ func onlineLinkKey(raw string) string {
 	return base + "#" + fragment
 }
 
-func (p OnlineLinkPayload) duplicatePrompt(ctx context.Context, db interface {
+// A negative lookup avoids rescanning all URLs on every new link. Always
+// verify hits in SQL so deletes, hash collisions and renames are harmless.
+func (a *App) rememberLink(raw string) {
+	if a.linkKeys == nil {
+		return
+	}
+	if len(a.linkKeys) >= 65536 {
+		a.linkKeys = nil
+		return
+	}
+	a.linkKeys[tokenHash(onlineLinkKey(raw))] = struct{}{}
+}
+func (a *App) duplicatePrompt(ctx context.Context, p *OnlineLinkPayload, db interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
 }, excludeID string) (*OnlineLink, error) {
 	if p.DuplicatePolicy == "allow" {
 		return nil, nil
+	}
+	key := onlineLinkKey(p.URL)
+	if a.linkKeys != nil {
+		if _, ok := a.linkKeys[tokenHash(key)]; !ok {
+			return nil, nil
+		}
 	}
 	rows, err := db.QueryContext(ctx, "SELECT name,url FROM online_links WHERE id <> ? ORDER BY updated_at DESC,id", excludeID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	key := onlineLinkKey(p.URL)
+	keys := map[string]struct{}{}
 	var matches []OnlineLinkMatch
 	for rows.Next() {
 		var existing OnlineLinkMatch
 		if err := rows.Scan(&existing.Name, &existing.URL); err != nil {
 			return nil, err
 		}
-		if onlineLinkKey(existing.URL) != key {
+		candidate := onlineLinkKey(existing.URL)
+		if keys != nil {
+			if len(keys) >= 65536 {
+				keys = nil
+			} else {
+				keys[tokenHash(candidate)] = struct{}{}
+			}
+		}
+		if candidate != key {
 			continue
 		}
 		// Older clients expect a saved record on success.
@@ -308,8 +332,14 @@ func (p OnlineLinkPayload) duplicatePrompt(ctx context.Context, db interface {
 		}
 		matches = append(matches, existing)
 	}
-	if err := rows.Err(); err != nil || len(matches) == 0 {
+	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	if excludeID == "" {
+		a.linkKeys = keys
+	}
+	if len(matches) == 0 {
+		return nil, nil
 	}
 	return &OnlineLink{Duplicates: matches}, nil
 }

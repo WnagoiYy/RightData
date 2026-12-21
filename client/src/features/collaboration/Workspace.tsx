@@ -4,8 +4,6 @@ import { ResourceBrowser, recordRecent } from '../../components/ResourceBrowser'
 import { useEffect, useMemo, useState, useCallback, useRef } from 'react';
 import { App, Button, DatePicker, Empty, Form, Input, Modal, Select, Space, Tag, Upload } from 'antd';
 import { FileTextOutlined, FolderOutlined, PlusOutlined, ReloadOutlined, PaperClipOutlined } from '@ant-design/icons';
-import MDEditor from '@uiw/react-md-editor';
-import { DocumentBody, documentPreview, encodeDocumentImages } from './DocumentImages';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { ApiError, errorMessage, type Api, type User } from '../../lib/api';
 import { usePageVisible } from '../../lib/page-visibility';
@@ -98,6 +96,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
   const [status, setStatus] = useState<string>();
   const [relation, setRelation] = useState<'owner' | 'reviewer' | 'assignee'>();
   const [dialog, setDialog] = useState<{ action: string; item?: Item; menu?: Entry }>();
+  const [tools, setTools] = useState<typeof import('./DocumentImages')>();
   const [grant, setGrant] = useState<{ menu: Entry; users: string[]; original: string[]; expected: string[] }>();
   const documentFiles = useRef(new Map<string, File>());
   const [text, setText] = useState('');
@@ -150,11 +149,17 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
         if(action==='approve'&&!next.policy?.assignees?.length)return notification.warning({title:'暂无处理人，请联系管理员配置'});
       }
       if(docs && action==='transfer')setData(await api.request<Data>(path,{query:{kind:page,peopleOnly:'true'}}))
-      if (docs && item && action !== 'transfer') {
-        const res = await api.request<Data>(path, { query: { kind: page, id: item.id } });
-        item = res.items[0];
-        if (!item) throw new Error('文档已不存在');
-        recordRecent(api,'knowledge',item.id)
+      if (docs && action !== 'transfer') {
+        const [editor, res] = await Promise.all([
+          tools ?? import('./DocumentImages'),
+          item && api.request<Data>(path, { query: { kind: page, id: item.id } }),
+        ]);
+        if (res) {
+          item = res.items[0];
+          if (!item) throw new Error('文档已不存在');
+          recordRecent(api, 'knowledge', item.id);
+        }
+        setTools(editor);
       }
       documentFiles.current = new Map();
       setText(item?.content ?? '');
@@ -182,7 +187,7 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
       }
       if (docs && action !== 'transfer') fields.content = text;
       const illustrated = docs && action !== 'transfer' && text.includes('rd-image/');
-      if (illustrated) fields.images = await encodeDocumentImages(documentFiles.current, text);
+      if (illustrated) fields.images = await (tools ?? await import('./DocumentImages')).encodeDocumentImages(documentFiles.current, text);
       await api.request(illustrated ? path + '/document' : path, {
         method: 'POST',
         body: {
@@ -549,10 +554,10 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
           clearOnDestroy
           initialValues={{ title: dialog?.item?.title }}
         >
-          {editor ? (
-            <DocumentBody api={api} documentId={dialog?.item?.id} files={documentFiles.current} onChange={editingDoc ? setText : undefined}>
+          {editor && tools ? (
+            <tools.DocumentBody api={api} documentId={dialog?.item?.id} files={documentFiles.current} onChange={editingDoc ? setText : undefined}>
               {toolbar => action === 'view' ? (
-                <MDEditor.Markdown source={text} {...documentPreview} />
+                <tools.MDEditor.Markdown source={text} {...tools.documentPreview} />
               ) : (
                 <>
                   <div className="collab-doc-fields">
@@ -560,17 +565,17 @@ export function Collaboration({ api, page, user }: { api: Api; page: Page; user:
                       <Input maxLength={200} />
                     </Form.Item>
                   </div>
-                  <MDEditor
+                  <tools.MDEditor
                     height="100%"
                     value={text}
                     onChange={(s) => setText(s ?? '')}
                     commands={toolbar}
-                    previewOptions={documentPreview}
+                    previewOptions={tools.documentPreview}
                     visibleDragbar={false}
                   />
                 </>
               )}
-            </DocumentBody>
+            </tools.DocumentBody>
           ) : action === 'transfer' ? (
             <>
               <p>转交后，你将失去此文档的编辑和转交权限。</p>

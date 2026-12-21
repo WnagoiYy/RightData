@@ -213,6 +213,7 @@ pub fn run() {
             app.manage(dacp::DacpManager::new(root.join("dacp")));
             app.manage(agent::AgentRuns::default());
             app.manage(PreviewStore::default());
+            app.manage(QueryCancellations::default());
             install_tray(app)?;
             #[cfg(target_os = "macos")]
             if let Some(id) = &relaunch {
@@ -272,6 +273,7 @@ pub fn run() {
             auth_restore,
             auth_logout,
             api_request,
+            cancel_query,
             pick_database_package,
             api_upload,
             api_download,

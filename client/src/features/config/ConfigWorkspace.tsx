@@ -268,12 +268,14 @@ function EditorBody({ api, refreshResources, draft, items, definitions, previewP
   onBulletinPanelChange: (panel?: 'sources' | 'parameters' | 'settings') => void
 }) {
   const workspaceKind = toWorkspaceKind(draft.kind)
+  const resources = useMemo(() => items.filter(item => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind)), [items])
+  const menus = useMemo(() => items.filter(item => item.kind === 'menu'), [items])
   const body = draft.body
-  if (workspaceKind === 'report') return <ReportEditor api={api} value={body as ReportBody} definitions={definitions} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
+  if (workspaceKind === 'report') return <ReportEditor api={api} value={body as ReportBody} definitions={definitions} resources={resources} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   if (workspaceKind === 'dashboard') return <DashboardStudio api={api} value={body} execute={executePreview} onChange={onChange} />
   if (workspaceKind === 'screen') return <ParameterEditor value={(body as ScreenBody).parameters ?? []} onChange={(parameters) => onChange({ ...body, parameters })} />
   if (workspaceKind === 'bulletin') return <BulletinEditor panel={bulletinPanel} onPanelChange={onBulletinPanelChange} api={api} value={body as BulletinBody} definitions={definitions} params={previewParams} execute={executePreview} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} onSave={onSave} />
-  if (workspaceKind === 'menu') return <MenuEditor refreshResources={refreshResources} id={draft.id} value={body as MenuBody} menus={items.filter((item) => item.kind === 'menu')} resources={items.filter((item) => ['report', 'dashboard', 'h5', 'screen'].includes(item.kind))} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
+  if (workspaceKind === 'menu') return <MenuEditor refreshResources={refreshResources} id={draft.id} value={body as MenuBody} menus={menus} resources={resources} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   if (workspaceKind === 'query') return <QueryEditor value={body as QueryDefinitionBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
   return <RoleEditor builtin={draft.id === 'role:administrator'} value={body as RoleBody} onChange={(value) => onChange(value as unknown as Record<string, unknown>)} />
 }
@@ -344,15 +346,20 @@ export function ConfigWorkspace({ api, kind = 'all', onManageMenus, onManagePerm
   useEffect(() => { setLocalHistory(draft ? localDraftHistory(historyScope, draft.id) : []) }, [draft?.id, historyScope])
 
   const definitions = useMemo(() => items.filter((item) => item.kind === 'query'), [items])
-  const visibleItems = useMemo(() => items.filter((item) => {
-    if (!['report', 'dashboard', 'screen', 'menu', 'h5', 'query', 'role'].includes(item.kind)) return false
-    if (activeKind !== 'all' && toWorkspaceKind(item.kind) !== activeKind) return false
-    if (item.kind === 'menu' && item.body.hidden === true) return false
+  const menuResources = useMemo(() => activeKind === 'menu' || activeKind === 'all'
+    ? new Map(items.map(item => [item.id, item])) : undefined, [activeKind, items])
+  const visibleItems = useMemo(() => {
     const query = keyword.trim().toUpperCase()
     const code = query.replace(/^\[|\]$/g, '')
-    if (item.resourceCode && /^[A-Z]\d*$/.test(code)) return item.resourceCode.startsWith(code)
-    return !query || `${item.name} ${item.id}`.toUpperCase().includes(query)
-  }), [activeKind, items, keyword])
+    const byCode = /^[A-Z]\d*$/.test(code)
+    return items.filter(item => {
+      if (!['report', 'dashboard', 'screen', 'menu', 'h5', 'query', 'role'].includes(item.kind)) return false
+      if (activeKind !== 'all' && toWorkspaceKind(item.kind) !== activeKind) return false
+      if (item.kind === 'menu' && item.body.hidden === true) return false
+      if (item.resourceCode && byCode) return item.resourceCode.startsWith(code)
+      return !query || `${item.name} ${item.id}`.toUpperCase().includes(query)
+    })
+  }, [activeKind, items, keyword])
 
   const open = (item: SharedConfig) => {
     setBulletinPanel(undefined); setPreviewOpen(false)
@@ -497,8 +504,9 @@ export function ConfigWorkspace({ api, kind = 'all', onManageMenus, onManagePerm
   const executePreview = async (definitionId: string, params: Record<string, unknown>, options?: ExecuteOptions): Promise<QueryResult> => {
     if (!draft || !['report', 'dashboard', 'h5', 'screen'].includes(draft.kind)) throw new Error('当前配置不可预览')
     const body = draft.kind === 'dashboard' ? dashboardPreviewBody(draft.body, options?.widgetId) : draft.body
+    const { signal, ...query } = options ?? {}
     const result = await api.request<ResourcePreviewResponse>('/api/v1/resources/preview', {
-      method: 'POST', body: { id: draft.id, kind: draft.kind, body, definitionId: definitionId || undefined, params, ...options },
+      method: 'POST', signal, body: { id: draft.id, kind: draft.kind, body, definitionId: definitionId || undefined, params, ...query },
     })
     if (!result.data) throw new Error('查询未返回数据')
     return result.data
@@ -539,7 +547,7 @@ export function ConfigWorkspace({ api, kind = 'all', onManageMenus, onManagePerm
     { title: '状态', width: activeKind === 'menu' ? 116 : 86, render: (_, record) => {
       if (record.kind === 'menu' && record.body.enabled === true) {
         if (record.body.resourceId) {
-          const resource = items.find(item => item.id === record.body.resourceId)
+          const resource = menuResources?.get(String(record.body.resourceId))
           if (!resource) return <Tag color="warning">资源不存在</Tag>
           if (resource.body.enabled !== true) return <Tag color="warning">资源已停用</Tag>
         }

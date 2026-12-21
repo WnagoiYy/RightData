@@ -32,11 +32,11 @@ func TestOnlineLinksOwnershipAndOpenAuthorization(t *testing.T) {
 	if len(listed.Items) != 1 || !listed.Items[0].PasswordConfigured || listed.Items[0].OwnerID != owner.ID {
 		t.Fatalf("online link list did not expose safe metadata: %#v", listed.Items)
 	}
-	if _, err = controller.Open(userContext(t, other), &app.OnlineLinkOpenReq{ID: created.ID}); err == nil {
-		t.Fatal("non-owner opened another user's online link")
-	} else {
-		requireAPIError(t, err, 403, "forbidden")
+	if opened, err := controller.Open(userContext(t, other), &app.OnlineLinkOpenReq{ID: created.ID}); err != nil || opened.URL != created.URL {
+		t.Fatalf("shared link failed to open: %#v %v", opened, err)
 	}
+	_, err = controller.Open(userContext(t, other), &app.OnlineLinkOpenReq{ID: "missing"})
+	requireAPIError(t, err, 404, "online_link_not_found")
 	if _, err = controller.Update(userContext(t, other), &app.OnlineLinkUpdateReq{
 		ID: created.ID, Version: created.Version,
 		OnlineLinkPayload: app.OnlineLinkPayload{Name: "篡改", URL: created.URL, Rating: 1},

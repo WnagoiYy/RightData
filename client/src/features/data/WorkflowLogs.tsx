@@ -1,10 +1,11 @@
-import { useEffect, useReducer, useState } from 'react';
+import { useEffect, useReducer, useRef, useState } from 'react';
 import { App, Button, Input, Select, Space, Table, Tag } from 'antd';
 import { ReloadOutlined } from '@ant-design/icons';
 import { collector, type CollectorRun } from '../../lib/collector';
 import { errorMessage } from '../../lib/api';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
 import { ReportResult } from '../agent/activity';
+import { usePageVisible } from '../../lib/page-visibility';
 
 export const workflowStates: Record<string, string> = { idle: '未运行', running: '运行中', succeeded: '成功', failed: '失败', waiting: '等待数据', interrupted: '已中断', skipped: '已跳过' };
 const duration = (ms: number) => ms < 1000 ? ms + ' 毫秒' : +(ms / 1000).toFixed(2) + ' 秒';
@@ -32,19 +33,27 @@ export function WorkflowRunDetails({ run }: { run: CollectorRun }) {
 }
 
 export default function WorkflowLogs({ jobId }: { jobId?: string }) {
+  const visible = usePageVisible();
   const { notification } = App.useApp();
   const [runs, setRuns] = useState<CollectorRun[]>([]);
   const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState('');
-  const [filters, setFilters] = useState<{ page: number; pageSize: number; state?: string; query?: string }>({ page: 1, pageSize: 20 });
+  const [filters, setFilters] = useState<{ page: number; pageSize: number; state?: string; query?: string }>({ page: 1, pageSize: 20, query: '' });
   const [total, setTotal] = useState(0);
   const [revision, refresh] = useReducer(n => n + 1, 0);
+  const settled = useRef<{ jobId?: string; filters: typeof filters; revision: number } | undefined>(undefined);
   const search = (value: string) => setFilters(old => old.query === value.trim() ? old : { ...old, query: value.trim(), page: 1 });
   useEffect(() => {
+    if (query.trim() === filters.query) return;
     const timer = window.setTimeout(() => search(query), 250);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [query, filters.query]);
   useEffect(() => {
+    if (!visible) return;
+    // Only interrupted reads and running jobs need to resume on return.
+    const lastRead = settled.current;
+    if (lastRead && lastRead.filters === filters && lastRead.jobId === jobId && lastRead.revision === revision) return;
+    settled.current = undefined;
     let current = true;
     let timer: number | undefined;
     const load = async (background = false) => {
@@ -59,6 +68,8 @@ export default function WorkflowLogs({ jobId }: { jobId?: string }) {
         setTotal(result.total);
         if (result.items.some(item => item.state === 'running')) {
           timer = window.setTimeout(() => void load(true), 5000);
+        } else {
+          settled.current = { jobId, filters, revision };
         }
       } catch (error) {
         if (current) notification.error({ title: '读取流程日志失败', description: errorMessage(error), placement: 'bottomRight' });
@@ -68,7 +79,7 @@ export default function WorkflowLogs({ jobId }: { jobId?: string }) {
     };
     queueMicrotask(() => void load());
     return () => { current = false; window.clearTimeout(timer); };
-  }, [jobId, filters, revision]);
+  }, [jobId, filters, revision, visible]);
   return <div className="workspace-stack" style={{ flex: 1 }}>
     <div className="toolbar">
       <Input.Search aria-label="搜索流程日志" placeholder="流程名称、账期" allowClear value={query} onSearch={search} onChange={event => setQuery(event.target.value)} style={{ width: 230 }} />

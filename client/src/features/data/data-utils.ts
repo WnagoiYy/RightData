@@ -195,7 +195,7 @@ export function inferColumnType(values: unknown[]): string {
   return 'VARCHAR'
 }
 
-export function normalizeParsedRows(name: string, sheetName: string, matrix: unknown[][]): ParsedDataFile {
+export function normalizeParsedRows(name: string, sheetName: string, matrix: unknown[][], consume = false): ParsedDataFile {
   if (!matrix.length) throw new Error('文件中没有可导入的数据')
   const rawHeaders = matrix[0]
   if (!rawHeaders?.length) throw new Error('文件缺少表头')
@@ -207,7 +207,11 @@ export function normalizeParsedRows(name: string, sheetName: string, matrix: unk
   for (let i = 1; i < matrix.length; i++) {
     const row = matrix[i]
     if (row?.some(value => value !== null && value !== undefined && value !== '')) {
-      rows.push(headers.map((_header, index) => importValue(row[index] ?? null)))
+      // SheetJS owns these arrays exclusively. Reuse them instead of retaining a second matrix.
+      const normalized = consume ? row : new Array<unknown>(headers.length)
+      normalized.length = headers.length
+      for (let col = 0; col < headers.length; col++) normalized[col] = importValue(row[col] ?? null)
+      rows.push(normalized)
     }
   }
   if (!rows.length) throw new Error('文件只有表头，没有数据行')

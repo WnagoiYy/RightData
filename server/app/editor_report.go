@@ -131,6 +131,29 @@ func reportProjection(report ReportConfig, schema []Field) ([]Field, []string) {
 	return fields, names
 }
 
+// Use the same tie breakers for preview, paging and export. Clearing sort stays unordered.
+func stableReportOrders(orders []Order, schema []Field) []Order {
+	if len(orders) == 0 {
+		return orders
+	}
+	for _, field := range schema {
+		if !field.PrimaryKey || validatePublicIdentifier(field.Name, "排序字段") != nil {
+			continue
+		}
+		found := false
+		for _, order := range orders {
+			if strings.EqualFold(order.Field, field.Name) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			orders = append(orders, Order{Field: field.Name, Direction: "asc"})
+		}
+	}
+	return orders
+}
+
 func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *ResourceExecuteReq) (result *ResourceDataResult, err error) {
 	report, err := editorBody[ReportConfig](cfg.Body)
 	if err != nil || report.Source == nil {
@@ -222,7 +245,7 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 		}
 		return &ResourceDataResult{QueryResult: QueryResult{Fields: []Field{column}, Rows: options, Total: int64(len(options))}}, nil
 	}
-	orders, err := reportOrders(report, req.OrderBy)
+	orders, err := reportOrders(report, req.OrderBy, req.ClearSort)
 	if err != nil {
 		return nil, err
 	}
@@ -233,9 +256,10 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 			limit = 50
 		}
 	}
-	queryRequest := QueryRequest{DatasetID: source.DatasetID, Table: source.Table, Filters: filters, OrderBy: orders, Limit: limit, Offset: req.Offset}
+	queryRequest := QueryRequest{DatasetID: source.DatasetID, Table: source.Table, Filters: filters, OrderBy: stableReportOrders(orders, schema), Limit: limit, Offset: req.Offset}
+	project := req.VisibleOnly && !report.CanEdit && !report.CanDelete && !report.CanDrillDown
 	var analysisFields []Field
-	if req.analysis {
+	if req.analysis || project {
 		shapes := fieldMap(schema)
 		for _, column := range report.Fields {
 			if field, ok := shapes[strings.ToLower(column.FieldName)]; ok && column.IsShow {
@@ -243,7 +267,7 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 				queryRequest.Fields = append(queryRequest.Fields, field.Name)
 			}
 		}
-		if len(analysisFields) == 0 {
+		if len(analysisFields) == 0 && req.analysis {
 			return nil, Error(400, "report_analysis_fields_required", "该报表没有可分析的显示列")
 		}
 		queryRequest.allowHiddenOrder = true
@@ -254,7 +278,7 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 	}
 	var identity reportRowIdentity
 	var identityErr error
-	if !req.analysis {
+	if !req.analysis && !project {
 		identity, identityErr = reportIdentity(schema, source.Table)
 		if identityErr != nil && (report.CanEdit || report.CanDelete || report.CanDrillDown) {
 			return nil, identityErr
@@ -300,6 +324,17 @@ func (a *App) queryEditorReport(ctx context.Context, cfg *SharedConfig, req *Res
 	// The page and row count belong to one completed snapshot. Projection and
 	// signing use only the copied rows and must not block the next query.
 	unlock()
+	if project {
+		result.Fields = analysisFields
+		if len(analysisFields) > 0 {
+			result.Rows = fullRows
+		} else {
+			for range fullRows {
+				result.Rows = append(result.Rows, map[string]any{})
+			}
+		}
+		return result, nil
+	}
 	var projection []string
 	result.Fields, projection = reportProjection(report, schema)
 	result.Rows = make([]map[string]any, 0, len(fullRows))

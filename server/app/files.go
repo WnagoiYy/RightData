@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"mime/multipart"
 	"os"
 	"path/filepath"
@@ -298,13 +299,7 @@ func (a *App) dataFile(ctx context.Context, id string) (dataFileRecord, error) {
 	if source.Valid {
 		item.SourceID = source.String
 	}
-	validPath := pathWithin(a.dataFilesDir(), item.Path)
-	if item.Kind == "system" {
-		expected, _ := filepath.Abs(filepath.Join(a.Config.DataDir, "system.duckdb"))
-		actual, _ := filepath.Abs(item.Path)
-		validPath = expected == actual
-	}
-	if !validPath {
+	if !a.validDataFilePath(item.Kind, item.Path) {
 		return item, Error(409, "invalid_storage_record", "数据库文件登记路径无效")
 	}
 	item.HasPassword = item.Password != ""
@@ -330,41 +325,52 @@ func (a *App) dataFile(ctx context.Context, id string) (dataFileRecord, error) {
 	return item, nil
 }
 
-func (a *App) listDataFiles(ctx context.Context, user *User) ([]DataFile, error) {
-	query := `SELECT id FROM data_files`
-	if !HasPermission(user, "*") {
-		query += ` WHERE kind='business' OR (kind='backup' AND source_id<>'system')`
+func (a *App) validDataFilePath(kind, path string) bool {
+	if kind != "system" {
+		return pathWithin(a.dataFilesDir(), path)
 	}
-	query += ` ORDER BY created_at DESC,id`
-	rows, err := a.DB.QueryContext(ctx, query)
+	expected, e := filepath.Abs(filepath.Join(a.Config.DataDir, "system.duckdb"))
+	actual, err := filepath.Abs(path)
+	return e == nil && err == nil && actual == expected
+}
+
+func (a *App) listDataFiles(ctx context.Context, user *User) ([]DataFile, error) {
+	// One snapshot for both the files and their connections. Never fetch passwords here.
+	query := `SELECT d.id,d.name,d.kind,d.source_id,d.path,d.password<>'',d.owner_id,d.created_at,d.database_name,d.remark,c.id,c.name
+ FROM data_files d LEFT JOIN connections c ON c.file_id=d.id`
+	if !HasPermission(user, "*") {
+		query += ` WHERE d.kind='business' OR (d.kind='backup' AND d.source_id<>'system')`
+	}
+	rows, err := a.DB.QueryContext(ctx, query+" ORDER BY d.created_at DESC,d.id,c.created_at,c.id")
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	ids := []string{}
+	items := []DataFile{}
 	for rows.Next() {
-		var id string
-		if err = rows.Scan(&id); err != nil {
+		var f DataFile
+		var path string
+		var source, id, name sql.NullString
+		if err = rows.Scan(&f.ID, &f.Name, &f.Kind, &source, &path, &f.HasPassword, &f.OwnerID, &f.CreatedAt, &f.DatabaseName, &f.Remark, &id, &name); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
-	}
-	if err = rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
-	}
-	if err = rows.Close(); err != nil {
-		return nil, err
-	}
-	items := make([]DataFile, 0, len(ids))
-	for _, id := range ids {
-		item, readErr := a.dataFile(ctx, id)
-		if readErr != nil {
-			return nil, readErr
+		if len(items) == 0 || items[len(items)-1].ID != f.ID {
+			if !a.validDataFilePath(f.Kind, path) {
+				return nil, Error(409, "invalid_storage_record", "数据库文件登记路径无效")
+			}
+			f.SourceID = source.String
+			f.Connections = []FileConnection{}
+			if info, e := os.Stat(path); e == nil {
+				f.Size = info.Size()
+			}
+			items = append(items, f)
 		}
-		items = append(items, item.DataFile)
+		last := &items[len(items)-1]
+		if id.Valid {
+			last.Connections = append(last.Connections, FileConnection{ID: id.String, Name: name.String})
+		}
 	}
-	return items, nil
+	return items, rows.Err()
 }
 
 func (a *App) registerConnection(ctx context.Context, user *User, fileID, name string) (FileConnection, error) {
@@ -577,6 +583,66 @@ func (a *App) createBackupWithID(ctx context.Context, user *User, sourceID, id s
 	return item, nil
 }
 
+func (item dataFileRecord) requireOwner(user *User) error {
+	if item.Kind == "system" || item.ID == "system" {
+		return Error(409, "system_file_protected", "系统数据库不允许此操作")
+	}
+	if user == nil || user.ID == "" || user.ID != item.OwnerID {
+		return Error(403, "forbidden", "仅数据库创建人可执行此操作")
+	}
+	return nil
+}
+
+// A checkpoint can move bytes from the WAL into the main file.
+func databaseFootprint(path string) (int64, error) {
+	data, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	wal, err := os.Stat(path + ".wal")
+	if errors.Is(err, os.ErrNotExist) {
+		return data.Size(), nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return data.Size() + wal.Size(), nil
+}
+
+func (a *App) reclaimDataFile(ctx context.Context, user *User, id string) (*ReclaimDataFileRes, error) {
+	item, err := a.dataFile(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if err = item.requireOwner(user); err != nil {
+		return nil, err
+	}
+	if item.Kind != "business" {
+		return nil, Error(409, "not_business", "仅业务库支持释放空间")
+	}
+	db, err := a.DatasetDB(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if !db.Mu.TryLock() {
+		return nil, Error(409, "file_in_use", "数据库正在使用，请稍后重试")
+	}
+	defer db.Mu.Unlock()
+	before, err := databaseFootprint(db.Path)
+	if err != nil {
+		return nil, err
+	}
+	// All business files share one engine. Checkpoint only this catalog.
+	if _, err = db.DB.ExecContext(ctx, "CHECKPOINT "+quoteIdentifier(db.Catalog)); err != nil {
+		return nil, err
+	}
+	after, err := databaseFootprint(db.Path)
+	if err != nil {
+		return nil, err
+	}
+	return &ReclaimDataFileRes{BeforeBytes: before, AfterBytes: after, ReclaimedBytes: max(0, before-after)}, nil
+}
+
 func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -587,8 +653,8 @@ func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 	if err != nil {
 		return err
 	}
-	if item.Kind == "system" {
-		return Error(409, "system_file_protected", "系统数据库不能删除")
+	if err = item.requireOwner(user); err != nil {
+		return err
 	}
 	if item.Kind == "backup" && item.SourceID == "system" && !HasPermission(user, "*") {
 		return Error(403, "forbidden", "系统数据库备份需要系统管理权限")
@@ -610,31 +676,91 @@ func (a *App) deleteDataFile(ctx context.Context, user *User, id string) error {
 			delete(a.handles, id)
 		}
 	}
-	restoreHandle := func() {
-		if managed == nil {
-			return
-		}
-		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		defer cancel()
-		if reopened, openErr := a.attachBusiness(restoreCtx, id, item.Path, item.Password); openErr == nil {
-			a.handles[id] = reopened
-		}
+	// Keep the handle detached. DatasetDB verifies the file before reopening it.
+	pending := item.Path + deleteSuffix
+	if _, statErr := os.Lstat(pending); !errors.Is(statErr, os.ErrNotExist) {
+		return Error(409, "delete_conflict", "存在未完成的删除，请检查数据库文件")
 	}
-	pending := item.Path + ".deleting-" + NewID()
 	if err = os.Rename(item.Path, pending); err != nil {
-		restoreHandle()
 		if errors.Is(err, os.ErrNotExist) {
 			return Error(409, "file_missing", "数据库文件缺失，未删除登记")
 		}
 		return Error(500, "storage_unavailable", "数据库文件暂时不可删除")
 	}
 	if err = a.deleteDataFileRegistration(ctx, id); err != nil {
-		_ = os.Rename(pending, item.Path)
-		restoreHandle()
+		// Commit errors can be ambiguous. Check the persisted registration first.
+		recovery, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if e := a.reconcileDeletion(recovery, item.Path); e != nil {
+			return Error(500, "delete_recovery", "删除中断，已保留数据库文件，请检查登记")
+		}
 		return err
 	}
 	a.tableCatalogPending.Delete(id)
+	if err = os.Remove(pending); err != nil {
+		return Error(500, "delete_pending", "登记已删除，文件清理将在服务重启时重试")
+	}
+	return nil
+}
+
+var pendingDatabaseName = regexp.MustCompile(`^[0-9a-f]{48}\.duckdb$`)
+
+const deleteSuffix = ".rd-deleting"
+
+func (a *App) reconcileDeletion(ctx context.Context, path string) error {
+	pending := path + deleteSuffix
+	if err := requireRegularFile(pending); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("删除恢复路径冲突 %s", path)
+	}
+	var registered string
+	id := strings.TrimSuffix(filepath.Base(path), ".duckdb")
+	err := a.DB.QueryRowContext(ctx, "SELECT path FROM data_files WHERE id=?", id).Scan(&registered)
+	if err == nil {
+		if filepath.Clean(registered) != filepath.Clean(path) {
+			return fmt.Errorf("删除恢复登记冲突 %s", id)
+		}
+		return os.Rename(pending, path)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	return os.Remove(pending)
+}
+
+func (a *App) recoverDeletions(ctx context.Context) error {
+	for _, dir := range []string{a.dataFilesDir(), a.snapshotsDir()} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("无效的数据库目录 %s", dir)
+		}
+		entries, err := os.ReadDir(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name, ok := strings.CutSuffix(entry.Name(), deleteSuffix)
+			if !ok || !pendingDatabaseName.MatchString(name) || !entry.Type().IsRegular() {
+				continue
+			}
+			if err = a.reconcileDeletion(ctx, filepath.Join(dir, name)); err != nil {
+				// An inaccessible file must not stop every other dataset from opening.
+				log.Printf("数据库删除恢复未完成 %s: %v", name, err)
+			}
+		}
+	}
+	return nil
 }
 
 func (a *App) deleteDataFileRegistration(ctx context.Context, id string) error {

@@ -13,13 +13,17 @@ test('all menu layouts keep labeled filters left and scroll records beneath fixe
     await expect(toolbar).toBeVisible();
     await expect(page.locator('.keep-alive-page:not([hidden]) .workspace-table')).toBeVisible();
     await expect(page.locator('.app-content .ant-alert-error')).toHaveCount(0);
-    const filter = toolbar.locator('.filter-field').first();
-    await expect(filter).toBeVisible();
-    const geometry = await toolbar.evaluate(element => {
-      const label = element.querySelector('.filter-field');
+    const leading = route === 'files' ? 'button[aria-label="收起目录"], button[aria-label="展开目录"]' : '.filter-field';
+    await expect(toolbar.locator(leading).first()).toBeVisible();
+    if (route === 'files') {
+      await expect(toolbar.getByRole('navigation', { name: '目录路径' })).toBeVisible();
+      await expect(toolbar.getByRole('searchbox', { name: '查找文件' })).toBeVisible();
+    }
+    const geometry = await toolbar.evaluate((element, selector) => {
+      const label = element.querySelector(selector);
       const content = document.querySelector('.app-content');
       return { left: label.getBoundingClientRect().left - element.getBoundingClientRect().left, background: getComputedStyle(element).backgroundColor, overflow: content.scrollHeight - content.clientHeight };
-    });
+    }, leading);
     expect(geometry.left, route).toBeLessThan(24);
     expect(geometry.background, route).toBe('rgb(255, 255, 255)');
     expect(geometry.overflow, route).toBeLessThanOrEqual(2);
@@ -37,7 +41,10 @@ test('all menu layouts keep labeled filters left and scroll records beneath fixe
     await page.goto(`/#${route}`);
     await expect(page.locator('.app-content')).toBeVisible();
     if (route === 'data') await expect(page.getByRole('button', { name: /查询$/ })).toBeEnabled();
-    if (route === 'import') await expect(page.getByRole('button', { name: '导入记录', exact: true })).toBeVisible();
+    if (route === 'import') {
+      await expect(page.getByRole('button', { name: '导入记录', exact: true })).toBeVisible();
+      await expect(page.getByRole('button', { name: /提交导入任务$/ })).toBeDisabled();
+    }
     if (route === 'databases') await expect(page.locator('.keep-alive-page:not([hidden]) .workspace-table')).toBeVisible();
     await expect(page.getByPlaceholder('任务 ID')).toHaveCount(0);
     await page.screenshot({ path: `../test/results/layout-${route}.png` });

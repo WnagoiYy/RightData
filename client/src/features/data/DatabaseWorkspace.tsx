@@ -21,6 +21,7 @@ import {
   CloudUploadOutlined,
   CopyOutlined,
   DatabaseOutlined,
+  DeleteOutlined,
   DownloadOutlined,
   EditOutlined,
   EyeOutlined,
@@ -29,6 +30,7 @@ import {
   LoadingOutlined,
   PlusOutlined,
   ReloadOutlined,
+  ClearOutlined,
   SafetyCertificateOutlined,
 } from '@ant-design/icons'
 import { useCallback, useEffect, useMemo, useState } from 'react'
@@ -47,8 +49,9 @@ function duckdbName(value: string): string {
   return name.toLocaleLowerCase().endsWith('.duckdb') ? name : `${name}.duckdb`
 }
 
-export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeatureProps) {
+export function DatabaseWorkspace({ api, permissions, taskScope, userId }: DataFeatureProps & { userId: string }) {
   const { message, modal, notification } = App.useApp()
+  const [maintenance, setMaintenance] = useState<{ id: string; action: 'delete' | 'reclaim' } | null>(null)
   const [transfer, setTransfer] = useState<'export' | 'restore' | null>(null)
   const [pendingRestart, setPendingRestart] = useState(false)
   const confirmTransfer = (restore: boolean) => {
@@ -255,6 +258,48 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
     }
   }
 
+  const ownsBusinessFile = (file: DataFile) => !!userId && file.ownerId === userId && file.kind === 'business'
+  const maintenanceDisabled = !!maintenance || !!transfer || pendingRestart
+  const maintain = async (file: DataFile, action: 'delete' | 'reclaim') => {
+    if (maintenanceDisabled || !ownsBusinessFile(file)) return
+    const key = 'database-maintenance-' + file.id
+    const path = '/api/v1/data-files/' + encodePath(file.id)
+    const removing = action === 'delete'
+    setMaintenance({ id: file.id, action })
+    notification.open({ key, message: removing ? '正在删除数据库' : '正在释放空间', description: file.name, duration: 0, icon: <LoadingOutlined /> })
+    try {
+      if (removing) {
+        await api.request(path, { method: 'DELETE' })
+        setFiles(current => current.filter(item => item.id !== file.id))
+        notification.success({ key, message: '数据库已删除', description: file.name })
+      } else {
+        const result = await api.request<{ reclaimedBytes: number }>(path + '/reclaim', { method: 'POST' })
+        notification.success({ key, message: result.reclaimedBytes > 0 ? '已释放 ' + formatBytes(result.reclaimedBytes) : '本次未释放磁盘空间', description: file.name })
+      }
+      await loadFiles()
+    } catch (error) {
+      notification.error({ key, message: removing ? '删除数据库失败' : '释放空间失败', description: errorMessage(error) })
+    } finally {
+      setMaintenance(null)
+    }
+  }
+
+  const confirmDelete = (file: DataFile) => {
+    modal.confirm({
+      centered: true,
+      title: '删除数据库「' + file.name + '」？',
+      content: <>
+        <p>{file.databaseName && file.databaseName + ' · '}{formatBytes(file.size)} · {new Date(file.createdAt).toLocaleString('zh-CN', { hour12: false })}</p>
+        {files.some(item => item.id !== file.id && item.name === file.name) && <p>文件标识 {file.id}</p>}
+        将永久删除该文件及全部数据表，依赖它的报表和任务可能无法运行。已有备份保留，此操作不可撤销。
+      </>,
+      okText: '永久删除',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      onOk: () => { void maintain(file, 'delete') },
+    })
+  }
+
   const visibleFiles = useMemo(() => filter === 'all' ? files : files.filter((file) => file.kind === filter), [files, filter])
   const businessCount = files.filter((file) => file.kind === 'business').length
   const backupCount = files.filter((file) => file.kind === 'backup').length
@@ -279,12 +324,21 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
       title: '操作',
       key: 'actions',
       fixed: 'right',
-      width: 150,
+      width: 190,
       render: (_value, file) => <Space size={1}>
         <Button type="text" size="small" icon={<EditOutlined/>} onClick={()=>{setDetails(file);detailsForm.setFieldsValue({databaseName:file.databaseName,remark:file.remark})}}>编辑</Button>
         {file.kind === 'business' && <Tooltip title="创建一致性备份"><Button type="text" size="small" icon={<SafetyCertificateOutlined />} disabled={Boolean(backupJob && !terminalStates.has(backupJob.state))} onClick={() => void createBackup(file)}>备份</Button></Tooltip>}
         {canRevealPassword && <Tooltip title="查看数据库密码"><Button type="text" size="small" icon={<EyeOutlined />} onClick={() => void revealPassword(file)}>密码</Button></Tooltip>}
         {canDownload && <Tooltip title="保存数据库文件"><Button type="text" size="small" icon={<DownloadOutlined />} onClick={() => void downloadDatabase(file)}>下载</Button></Tooltip>}
+        {ownsBusinessFile(file) && <Button
+          icon={<ClearOutlined />} disabled={maintenanceDisabled}
+          loading={maintenance?.id === file.id && maintenance.action === 'reclaim'}
+          onClick={() => void maintain(file, 'reclaim')}>释放空间</Button>}
+        {ownsBusinessFile(file) && <Tooltip title={file.connections.length ? '请先在连接管理中移除关联连接' : '删除数据库'}>
+          <Button danger icon={<DeleteOutlined />} disabled={!!file.connections.length || maintenanceDisabled}
+            loading={maintenance?.id === file.id && maintenance.action === 'delete'}
+            onClick={() => confirmDelete(file)}>删除数据库</Button>
+        </Tooltip>}
       </Space>,
     },
   ]
@@ -320,8 +374,8 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
     />}
         <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void loadFiles()}>刷新</Button>
         {permissions?.includes('*') && <>
-          <Button icon={<DownloadOutlined />} loading={transfer === 'export'} disabled={!!transfer} onClick={() => confirmTransfer(false)}>一键导出</Button>
-          <Button icon={<CloudUploadOutlined />} loading={transfer === 'restore'} disabled={!!transfer || pendingRestart} onClick={() => confirmTransfer(true)}>一键上传</Button>
+          <Button icon={<DownloadOutlined />} loading={transfer === 'export'} disabled={!!transfer || !!maintenance} onClick={() => confirmTransfer(false)}>一键导出</Button>
+          <Button icon={<CloudUploadOutlined />} loading={transfer === 'restore'} disabled={maintenanceDisabled} onClick={() => confirmTransfer(true)}>一键上传</Button>
         </>}
         <Button icon={<CloudUploadOutlined />} onClick={() => setUploadOpen(true)}>上传数据库</Button>
         <Button type="primary" icon={<PlusOutlined />} onClick={() => setCreateOpen(true)}>新建数据库</Button>
@@ -347,7 +401,7 @@ export function DatabaseWorkspace({ api, permissions, taskScope }: DataFeaturePr
         columns={columns}
         dataSource={visibleFiles}
         pagination={{ pageSize: 20, showSizeChanger: true, showTotal: (total) => `共 ${total} 个文件` }}
-        scroll={{ x: 1320 }}
+        scroll={{ x: 1360 }}
         locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据库文件" /> }}
       />
     </div>

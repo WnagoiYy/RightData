@@ -84,7 +84,8 @@ func TestBusinessEngineDetach(t *testing.T) {
 		}
 	}
 	files := &app.FilesController{App: a}
-	if _, err := files.DeleteDataFile(ctx, &app.DeleteDataFileReq{ID: "right"}); err != nil {
+	owner := userContext(t, &app.User{ID: "test-owner", Permissions: []string{"datasets.manage"}, MenuIDs: []string{"page:databases"}})
+	if _, err := files.DeleteDataFile(owner, &app.DeleteDataFileReq{ID: "right"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.DatasetDB(ctx, "right"); err == nil {

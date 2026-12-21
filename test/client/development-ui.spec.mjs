@@ -225,3 +225,35 @@ test('月账期手动补数按月选择并提交月末日期', async ({ page }) 
   await submit.click();
   await expect.poll(() => runs[1]).toMatchObject({ start: '20240131', end: '20240430' });
 });
+
+test('补数和主动执行共用一条可停止的实时采集日志', async ({page}) => {
+  const control = await installNativeMock(page);
+  let finish;
+  let stopped = false;
+  const record = {day:'20261220',state:'succeeded',rows:36,error:'',ms:1200};
+  control.development = q => {
+    if (q.action === 'list') return [{id:'d',name:'日报',mode:'partition',table:'orders',days:1,
+      schedule:{enabled:false,dateOffsetDays:-1},sources:[],sql:'select 1'}];
+    if (q.action === 'run') return new Promise(resolve => {finish = resolve});
+    if (q.action === 'cancel') {stopped = true; finish([]);}
+    return [];
+  };
+  await page.goto('/#development');
+  await page.getByRole('button',{name:'补数',exact:true}).click();
+  await page.getByRole('button',{name:'开始补数'}).click();
+  await expect(page.getByRole('dialog')).toBeHidden();
+  const log = page.getByRole('log',{name:'采集日志'});
+  await expect(log).toHaveCount(1);
+  await page.evaluate(row => window.emitDevelopmentProgress(row),record);
+  await expect(log).toContainText('成功 36 行');
+  finish([record]);
+  await expect(page.getByText(/完成 1 个账期/)).toBeVisible();
+  await page.getByRole('button',{name:'执行',exact:true}).click();
+  await expect(page.getByText(/完成 1 个账期/)).toBeHidden();
+  await expect(log).toHaveCount(1);
+  await expect(log).toContainText('准备采集');
+  await page.evaluate(() => window.emitDevelopmentProgress({day:'20261221',stage:'正在采集 · 订单'}));
+  await expect(log).toContainText('20261221 · 正在采集 · 订单');
+  await page.getByRole('button',{name:/停\s*止/}).click();
+  await expect.poll(() => stopped).toBe(true);
+});

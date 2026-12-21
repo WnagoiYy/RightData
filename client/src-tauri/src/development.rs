@@ -333,6 +333,14 @@ async fn check_sources(
     Ok(count)
 }
 
+type Progress<'a> = Option<&'a tauri::ipc::Channel<Value>>;
+
+fn report_progress(progress: Progress<'_>, day: &str, stage: &str) {
+    if let Some(channel) = progress {
+        let _ = channel.send(json!({"day":day, "stage":stage}));
+    }
+}
+
 async fn collect(
     state: &AppState,
     manager: &DacpManager,
@@ -341,8 +349,11 @@ async fn collect(
     date: time::Date,
     preview: bool,
     direct_preview: bool,
+    progress: Progress<'_>,
 ) -> Result<Value> {
     let calendar = DateVariables::new(date);
+    let period = day_str(date, job);
+    report_progress(progress, &period, "检查数据源");
     check_sources(state, manager, root, job, &calendar).await?;
     let sql = calendar.sql(string(job, "sql"))?;
     let mut inputs = Vec::new();
@@ -355,6 +366,7 @@ async fn collect(
             continue;
         }
         let alias = string(source, "alias");
+        report_progress(progress, &period, &format!("正在采集 · {alias}"));
         let result: Result<Value> = async {
             let mut config = source.clone();
             calendar.expand_values(&mut config)?;
@@ -509,8 +521,9 @@ async fn run_day(
     job: &Value,
     date: time::Date,
     run: &str,
+    progress: Progress<'_>,
 ) -> Result<Value> {
-    let data = tokio::select! {r=collect(state,manager,root,job,date,false,false)=>r?,_=async{while !CANCEL.load(std::sync::atomic::Ordering::Relaxed){tokio::time::sleep(std::time::Duration::from_millis(250)).await}}=>return Err(invalid("已取消采集"))};
+    let data = tokio::select! {r=collect(state,manager,root,job,date,false,false,progress)=>r?,_=async{while !CANCEL.load(std::sync::atomic::Ordering::Relaxed){tokio::time::sleep(std::time::Duration::from_millis(250)).await}}=>return Err(invalid("已取消采集"))};
     if data["rows"].as_array().is_some_and(Vec::is_empty) {
         // A valid empty batch must never reach replace/delete operations.
         return Ok(json!({"rowCount":0}));
@@ -532,6 +545,7 @@ async fn run_day(
     } else {
         run.to_owned()
     };
+    report_progress(progress, &day_str(date, job), "写入目标表");
     super::write_dataset(
         state,
         &target,
@@ -709,6 +723,7 @@ async fn execute(
     root: &Path,
     job: &Value,
     request: &Value,
+    progress: Progress<'_>,
 ) -> Result<Value> {
     validate(job)?;
     let _busy = BUSY
@@ -720,6 +735,7 @@ async fn execute(
     if days.len() > 1 && job["mode"] == "replace" {
         return Err(invalid("整表覆盖仅支持单个账期"));
     }
+    report_progress(progress, "", "核对待采集账期");
     let existing = if request["force"] == true {
         json!({})
     } else {
@@ -778,7 +794,7 @@ async fn execute(
         let run = uuid::Uuid::new_v4().to_string();
         let started = std::time::Instant::now();
         let res = match &sig {
-            Ok(_) => run_day(state, manager, root, job, *day, &run).await,
+            Ok(_) => run_day(state, manager, root, job, *day, &run, progress).await,
             Err(e) => Err(e.clone()),
         };
         let (status, n, error) = match &res {
@@ -792,6 +808,11 @@ async fn execute(
         };
         let record = json!({"signature":sig.ok(),"id":run,"task":job["id"],"name":job["name"],"table":job["table"],"day":period,"state":status,"rows":n,"error":error,"ms":started.elapsed().as_millis(),"at":OffsetDateTime::now_utc().unix_timestamp()});
         record_day(root, &record)?;
+        if let Some(channel) = progress {
+            let _ = channel.send(
+                json!({"day":period,"state":status,"rows":n,"error":error,"ms":record["ms"]}),
+            );
+        }
         result.push(record);
         if root != manager.scope(state).await? {
             break;
@@ -812,6 +833,7 @@ pub async fn development_command(
     state: tauri::State<'_, AppState>,
     manager: tauri::State<'_, DacpManager>,
     request: Value,
+    progress: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<Value> {
     crate::dacp::require_main(&window)?;
     let action = string(&request, "action");
@@ -893,6 +915,7 @@ pub async fn development_command(
                 date,
                 true,
                 request["listagg"] != true,
+                None,
             )
             .await?;
             if let Some(rows) = data["rows"].as_array_mut() {
@@ -917,7 +940,8 @@ pub async fn development_command(
                 )
                 .await;
             }
-            execute(&state, &manager, &root, &job, &request).await
+            let progress = progress.map(|id| id.channel_on(window));
+            execute(&state, &manager, &root, &job, &request, progress.as_ref()).await
         }
         _ => Err(invalid("不支持的采集操作")),
     }
@@ -957,7 +981,16 @@ pub(crate) async fn tick(state: &AppState, manager: &DacpManager) {
         }) {
             continue;
         }
-        if let Err(e) = execute(state, manager, &root, &job, &json!({"scheduled":true})).await {
+        if let Err(e) = execute(
+            state,
+            manager,
+            &root,
+            &job,
+            &json!({"scheduled":true}),
+            None,
+        )
+        .await
+        {
             eprintln!("development: {}", e.message)
         }
     }

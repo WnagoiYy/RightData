@@ -272,10 +272,16 @@ async fn put_idle(pool: &Pool, mut idle: Idle) {
     }
     idle.since = tokio::time::Instant::now();
     // Leave room for streaming uploads and uncached requests.
-    let limit = if idle.route.1.is_some() { crate::network::tunnel_capacity() / 2 } else { 1 };
+    // Reuse completed LAN connections from a burst. Never dial speculatively
+    // or borrow additional peer slots. Discard obsolete routes first.
+    let limit = if idle.route.1.is_some() { crate::network::tunnel_capacity() / 2 } else { 2 };
     let mut entries = pool.idle.lock().await;
+    entries.retain(|entry| entry.route.0 == idle.route.0
+        && entry.changes.has_changed().ok() == Some(false)
+        && entry.since.elapsed() < IDLE && entry.sender.is_ready());
     if entries.len() >= limit {
-        entries.remove(0);
+        let discard = entries.len() + 1 - limit;
+        entries.drain(..discard);
     }
     entries.push(idle);
 }
@@ -553,6 +559,28 @@ pub async fn serve(service: Arc<Network>, listener: TcpListener) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn direct_bursts_reuse_two_connections_and_drop_stale_routes() {
+        let pool = Arc::new(Upstreams {
+            idle: Mutex::new(Vec::new()),
+            requests: tokio::sync::Semaphore::new(2),
+        });
+        let (changes, _) = watch::channel(());
+        let mut backends = Vec::new();
+        for i in 0..4 {
+            if i == 3 { changes.send_replace(()); }
+            let (stream, backend) = tokio::io::duplex(1024);
+            backends.push(backend);
+            let (sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            tokio::spawn(async move { let _ = connection.await; });
+            put_idle(&pool, Idle {
+                route: ("direct".into(), None), sender,
+                changes: changes.subscribe(), since: tokio::time::Instant::now(),
+            }).await;
+            assert_eq!(pool.idle.lock().await.len(), [1, 2, 2, 1][i]);
+        }
+    }
+
     #[tokio::test]
     async fn downstream_chunks_are_complete_only_after_a_valid_response() {
         for complete in [true, false] {

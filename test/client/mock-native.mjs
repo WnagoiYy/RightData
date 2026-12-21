@@ -100,7 +100,8 @@ export async function installNativeMock(page, options = {}) {
   control.query = query;
   await page.exposeFunction('__rightdataTestNative', async (command, args) => {
     const input = args?.request || args?.input || {};
-    control.requests.push({ command, ...input });
+    control.requests.push({ command, ...input, ...(args?.cancelId ? { cancelId: args.cancelId } : {}) });
+    if (command === 'cancel_query') return { ok: true, value: null };
     try {
       if (control.failNext) { const error = control.failNext; control.failNext = undefined; throw error; }
       if (command === 'development_command') return { ok: true, value: await control.development?.(input) ?? (['list','logs'].includes(input.action)?[]:{}) };
@@ -457,6 +458,12 @@ export async function installNativeMock(page, options = {}) {
     window.__TAURI_INTERNALS__ = { transformCallback: callback => { const id = ++callbackId; callbacks.set(id, callback); return id; }, unregisterCallback: id => callbacks.delete(id), invoke: async (command, args) => {
       if (command.startsWith('agent_') && window.__rightdataTestAgent) {
         return window.__rightdataTestAgent(command, args, callbacks);
+      }
+      if (command === 'development_command' && args.progress) {
+        const callback = callbacks.get(args.progress.id);
+        let index = 0;
+        window.emitDevelopmentProgress = message => callback({index:index++,message});
+        args = {request:args.request};
       }
       if (command === 'collector_preview' && args.progress) {
         if (args.request.agent) {

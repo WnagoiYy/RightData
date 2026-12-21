@@ -6,6 +6,13 @@ for (const [route, id, label] of [['reports', 'daily-report', '报表'], ['dashb
     const control = await installNativeMock(page);
     const original = control.configs.get(id);
     original.ownerName = '创建者';
+    if (route === 'reports') {
+      original.body = {
+        enabled: true, pageSize: 20, definitionIds: [],
+        source: { datasetId: 'rights-db', table: '权益明细' },
+        fields: [{ fieldName: '编号', labelName: '编号', dataType: 'BIGINT', isShow: true, width: 180, searchType: '无' }],
+      };
+    }
     const before = structuredClone(original);
     await page.goto(`/#${route}`);
     const row = page.getByRole('row').filter({ has: page.getByRole('button', { name: original.name, exact: true }) });
@@ -16,11 +23,16 @@ for (const [route, id, label] of [['reports', 'daily-report', '报表'], ['dashb
     await expect(editor.getByLabel(`${label}名称`, { exact: true })).toHaveValue(`${original.name} 副本`);
     await expect(editor.locator('.rd-editor-toolbar').getByRole('switch', { name: '启用', exact: true })).not.toBeChecked();
     await expect(page.getByText('访问权限', { exact: true })).toHaveCount(0);
+    if (route === 'reports') {
+      await editor.getByLabel('编号系列').click();
+      await page.locator('.ant-select-item-option-content').filter({ hasText: 'R · 通用报表' }).click();
+    }
     await editor.getByLabel(`${label}名称`, { exact: true }).fill(`${original.name} 复制测试`);
     await editor.getByRole('button', { name: '保存', exact: true }).click();
     await expect.poll(() => [...control.configs.values()].find(item => item.name === `${original.name} 复制测试`)?.version).toBe(1);
     const copy = [...control.configs.values()].find(item => item.name === `${original.name} 复制测试`);
     expect(copy.id).not.toBe(original.id);
+    if (route === 'reports') expect(copy.body.source).toEqual(original.body.source);
     expect(copy.body).not.toHaveProperty('permissions');
     expect(control.configs.get(original.id)).toEqual(before);
   });

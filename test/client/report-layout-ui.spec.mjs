@@ -62,7 +62,10 @@ test('数据源导出沿用当前筛选排序，无导出权限不显示入口',
   await page.getByRole('button', { name: '查询', exact: true }).click();
   await page.getByRole('columnheader', { name: '金额' }).click();
   await page.getByRole('button', { name: '导出', exact: true }).click();
-  await expect.poll(() => control.requests.find(item => item.path === '/api/v1/resources/daily-report/export-jobs')?.body).toEqual({ version: 1, filters: [{ field: '地市', op: 'eq', value: '贵阳' }], orderBy: [{ field: '金额', direction: 'asc' }] });
+  await expect.poll(() => control.requests.find(item => item.path === '/api/v1/resources/daily-report/export-jobs')?.body).toEqual({
+    version: 1, clearSort: false, clientMaxBytes: 64 * 1024 * 1024,
+    filters: [{ field: '地市', op: 'eq', value: '贵阳' }], orderBy: [{ field: '金额', direction: 'asc' }],
+  });
   await expect.poll(() => control.saves.length).toBe(1);
   await expect(page.getByRole('button', { name: '下载 Excel' })).toHaveCount(0);
   control.user.permissions = ['data.read'];

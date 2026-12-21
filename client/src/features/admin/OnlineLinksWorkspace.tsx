@@ -1,5 +1,6 @@
 import { ResourceBrowser, recordRecent } from '../../components/ResourceBrowser';
-import { useCallback, useContext, useEffect, useRef, useState } from 'react';
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useEventCallback } from '../../lib/use-event-callback';
 import { AccountOverlay } from '../../lib/page-visibility';
 import { listen } from '@tauri-apps/api/event';
 import { App, Button, Form, Input, Modal, Popconfirm, Rate, Select, Space, Tag, Tooltip } from 'antd';
@@ -88,7 +89,7 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
 
   useEffect(() => () => { openGeneration.current++; if (!embeddedRef.current) return; embeddedRef.current = false; void native('online_link_close').catch(() => {}); }, []);
 
-  const open = async (item: OnlineLink) => {
+  const open = useEventCallback(async (item: OnlineLink) => {
     if (openingRef.current || !activeRef.current) return;
     openingRef.current = true;
     const generation = ++openGeneration.current;
@@ -114,7 +115,7 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
       }
     }
     finally { openingRef.current = false; }
-  };
+  });
   const close = useCallback(async () => {
     openGeneration.current++;
     embeddedRef.current = false; setOpened(undefined); lastBounds.current = undefined;
@@ -128,7 +129,6 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
     });
     return () => { alive = false; void listener.then(stop => stop()).catch(() => {}); };
   }, [active, opened, close]);
-  const canManage = (item: OnlineLink) => admin || item.ownerId === user.id;
   const save = async () => {
     if (saving) return;
     const values = await form.validateFields().catch(() => undefined);
@@ -163,10 +163,28 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
     } catch (cause) { message.error(errorMessage(cause)); }
     finally { setSaving(false); }
   };
-  const remove = async (item: OnlineLink) => {
+  const remove = useEventCallback(async (item: OnlineLink) => {
     try { await api.request(`/api/v1/online-links/${encodeURIComponent(item.id)}`, { method: 'DELETE' }); refresh(v=>v+1); message.success('在线链接已删除'); }
     catch (cause) { message.error(errorMessage(cause)); }
-  };
+  });
+  // Visibility and editor changes do not affect the list.
+  const listing = useMemo(() => {
+    const canManage = (item: OnlineLink) => admin || item.ownerId === user.id;
+    return (
+      <ResourceBrowser<OnlineLink> kind="online-links" api={api} user={user} revision={revision} onParent={setFolderId} searchLabel="查找在线链接" nameTitle="名称"
+        create={<Button aria-label="新建链接" type="primary" icon={<PlusOutlined />} onClick={() => { setEditing(undefined); form.resetFields(); form.setFieldsValue({ rating: 0, tags: [] }); setEditorOpen(true); }}>新建链接</Button>}
+        nameCell={item=><Space><LinkOutlined className="muted"/>{item.name}</Space>}
+        columns={[
+          { title: '链接', dataIndex: 'url', width: 300, ellipsis: true, render: (value: string, item) => <Tooltip title={value}>
+            <a href={value} className="online-link-url" onClick={event => { event.preventDefault(); void open(item); }}>{value}</a>
+          </Tooltip> },
+          { title: '密码', dataIndex: 'passwordConfigured', width: 90, align: 'center', render: (value: boolean) => value ? <Tag color="green">已设置</Tag> : <span className="muted">未设置</span> },
+          { title: '标签', dataIndex: 'tags', width: 190, render: (values: string[]) => <Space size={[4, 2]} wrap>{values.map(value => <Tag key={value}>{value}</Tag>)}</Space> },
+          { title: '星级', dataIndex: 'rating', width: 130, align: 'center', render: (value: number) => <Rate disabled value={value} count={5} /> },
+        ]}
+        actions={item=><Space size={2}><Button type="link" size="small" onClick={() => void open(item)}>打开</Button>{canManage(item) && <><Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(item); form.setFieldsValue({ name: item.name, url: item.url, tags: item.tags, rating: item.rating, password: '' }); setEditorOpen(true); }}>编辑</Button><Popconfirm title={`删除“${item.name}”？`} onConfirm={() => void remove(item)}><Button type="link" danger size="small" icon={<DeleteOutlined />}>删除</Button></Popconfirm></>}</Space>}/>
+    );
+  }, [admin, api, form, open, remove, revision, user]);
   if (opened) {
     return <div className={`online-links-workspace${active ? ' is-active' : ''}`}>
       <div ref={hostRef} className="online-link-embed-host" aria-label={`${opened.name}内容区`}>
@@ -176,17 +194,7 @@ export function OnlineLinksWorkspace({ api, user, permissions, active = true }: 
   }
 
   return <div className={`online-links-workspace${active ? ' is-active' : ''}`}>
-    <ResourceBrowser<OnlineLink> kind="online-links" api={api} user={user} revision={revision} onParent={setFolderId} searchLabel="查找在线链接" nameTitle="名称"
-      create={<Button aria-label="新建链接" type="primary" icon={<PlusOutlined />} onClick={() => { setEditing(undefined); form.resetFields(); form.setFieldsValue({ rating: 0, tags: [] }); setEditorOpen(true); }}>新建链接</Button>}
-      nameCell={item=><Space><LinkOutlined className="muted"/>{item.name}</Space>}
-      columns={[      { title: '链接', dataIndex: 'url', width: 300, ellipsis: true, render: (value: string, item) => <Tooltip title={value}>
-        <a href={value} className="online-link-url" onClick={event => { event.preventDefault(); void open(item); }}>{value}</a>
-      </Tooltip> },
-      { title: '密码', dataIndex: 'passwordConfigured', width: 90, align: 'center', render: (value: boolean) => value ? <Tag color="green">已设置</Tag> : <span className="muted">未设置</span> },
-      { title: '标签', dataIndex: 'tags', width: 190, render: (values: string[]) => <Space size={[4, 2]} wrap>{values.map(value => <Tag key={value}>{value}</Tag>)}</Space> },
-      { title: '星级', dataIndex: 'rating', width: 130, align: 'center', render: (value: number) => <Rate disabled value={value} count={5} /> },
-]}
-      actions={item=><Space size={2}>{canManage(item) && <><Button type="link" size="small" onClick={() => void open(item)}>打开</Button><Button type="link" size="small" icon={<EditOutlined />} onClick={() => { setEditing(item); form.setFieldsValue({ name: item.name, url: item.url, tags: item.tags, rating: item.rating, password: '' }); setEditorOpen(true); }}>编辑</Button><Popconfirm title={`删除“${item.name}”？`} onConfirm={() => void remove(item)}><Button type="link" danger size="small" icon={<DeleteOutlined />}>删除</Button></Popconfirm></>}</Space>}/>
+    {listing}
     <Modal title={editing?.id ? '编辑在线链接' : '新建在线链接'} open={editorOpen} onCancel={() => { setEditorOpen(false); setEditing(undefined); form.resetFields(); }} onOk={() => void save()} confirmLoading={saving} destroyOnHidden>
       <Form form={form} layout="horizontal" labelCol={{ flex: '82px' }} wrapperCol={{ flex: 1 }}>
         <Form.Item name="name" label="名称" normalize={editing ? undefined : stripLinkWhitespace} rules={[{ required: true, message: '请输入名称' }]}><Input maxLength={200} /></Form.Item>

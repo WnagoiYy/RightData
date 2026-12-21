@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { App, Button } from 'antd'
 import { stableOperation, settleOperation } from '../data/data-utils'
-import { ExcelExportNotice } from '../data/ExcelExportNotice'
+import { ExcelExportNotice, excelDownloadLimit } from '../data/ExcelExportNotice'
 import type { DataJob, ExportJobReceipt } from '../data/types'
 import { formatError } from './core'
 import type { ConfigApi, ExecuteOptions } from './types'
@@ -30,7 +30,7 @@ export function ReportFullExport({ api, resourceId, version, name, options }: { 
   const submit = async () => {
     if (submittingRef.current || saving || (job && !terminal.has(job.state))) return
     if (!api.readDownload || !api.saveFile) { notification.error({ title: '当前客户端不支持 Excel 导出' }); return }
-    const body = { version, filters: options.filters, orderBy: options.orderBy }
+    const body = { clientMaxBytes: excelDownloadLimit, version, filters: options.filters, orderBy: options.orderBy, clearSort: options.orderBy?.length === 0 }
     const operation = stableOperation('report-export', { resourceId, ...body })
     submittingRef.current = true; setSubmitting(true)
     try {

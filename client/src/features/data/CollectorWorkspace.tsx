@@ -1,6 +1,6 @@
 import { TaskLocation } from './TaskLocation';
 import { StringPicker } from '../../components/StringPicker';
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { App, AutoComplete, Button, Drawer, Dropdown, Input, InputNumber, Modal, Select, Space, Spin, Switch, Table, Tag, Tooltip } from 'antd';
 import {
   FullscreenOutlined,
@@ -519,15 +519,22 @@ export default function CollectorWorkspace({ permissions, api }: { permissions: 
     setPanelRequest(value => value + 1);
   };
 
+  // A drag or label edit must not invalidate the insertion menu on every edge.
+  const previousKinds = useRef(new Map<string, CollectorNodeKind>());
+  const kinds = useMemo(() => {
+    const previous = previousKinds.current;
+    if (previous.size === nodes.length && nodes.every(node => previous.get(node.id) === node.data.kind)) return previous;
+    return new Map(nodes.map(node => [node.id, node.data.kind as CollectorNodeKind]));
+  }, [nodes]);
+  useLayoutEffect(() => { previousKinds.current = kinds; }, [kinds]);
   const insertOptions = useMemo(() => {
-    const kinds = new Map(nodes.map(node => [node.id, node.data.kind]));
     return (edge: Pick<CollectorEdge, 'source' | 'target'>) => {
       const from = kinds.get(edge.source), to = kinds.get(edge.target);
       if (from === 'start') return to === 'end' || isRowSink(to) ? sourceOptions : noInsertOptions;
       if (isRowSink(from) || from === 'excel') return noInsertOptions;
       return to === 'end' ? endOptions : processingOptions;
     };
-  }, [nodes]);
+  }, [kinds]);
 
   const insertNode = useEventCallback((edgeId: string, type: string) => {
     const edge = edges.find(item => item.id === edgeId);
@@ -553,6 +560,7 @@ export default function CollectorWorkspace({ permissions, api }: { permissions: 
     if (patch.config && (testing || testedDate || Object.keys(steps).length)) resetResults();
     setNodes(current => current.map(node => {
       if (node.id !== selectedNodeId) return node;
+      if (!patch.config) return { ...node, data: { ...node.data, ...patch } };
       const kind = node.data.kind as CollectorNodeKind;
       const config = { ...configOf(node), ...(patch.config as Record<string, unknown> || {}) };
       return { ...node, data: { ...node.data, ...patch, config, summary: summaryFor(kind, config) } };

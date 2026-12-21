@@ -14,7 +14,7 @@ import (
 // bytes back the normal batches, key checks and ordered transaction retry.
 type importCSV struct {
 	text          string
-	ends          []int
+	ends          []uint32
 	width, height int
 }
 
@@ -27,7 +27,7 @@ func (csv *importCSV) cell(row, column int) csvCell {
 	index := row*csv.width + column
 	start := 0
 	if index > 0 {
-		start = csv.ends[index-1] + 1
+		start = int(csv.ends[index-1]) + 1
 	}
 	value := csv.text[start:csv.ends[index]]
 	if len(value) > 0 && value[0] == '"' {
@@ -53,7 +53,7 @@ func readImportCSV(upload storedFileRecord, limit int64, expectedSHA256 string) 
 	if err != nil {
 		return nil, Error(422, "upload_read_failed", "无法读取导入上传")
 	}
-	if size > limit {
+	if size > limit || size > 1<<32-1 {
 		return nil, Error(413, "upload_too_large", "导入上传超过大小限制")
 	}
 	if expectedSHA256 == "" || !strings.EqualFold(expectedSHA256, hex.EncodeToString(hash.Sum(nil))) {
@@ -80,7 +80,7 @@ func parseStrictCSV(data string) (*importCSV, error) {
 
 	// Delimiters inside quotes only overestimate this bounded allocation.
 	capacity := min(maxCSVCells, 1+strings.Count(data, ",")+strings.Count(data, "\n"))
-	csv := &importCSV{text: data, ends: make([]int, 0, capacity)}
+	csv := &importCSV{text: data, ends: make([]uint32, 0, capacity)}
 	start, columns, badWidth := 0, 0, 0
 	quoted, closed := false, false
 	for i := 0; i <= len(data); i++ {
@@ -120,7 +120,7 @@ func parseStrictCSV(data string) (*importCSV, error) {
 				return nil, Error(422, "csv_too_many_columns", "CSV 每条记录不能超过 1024 个字段")
 			}
 			columns++
-			csv.ends = append(csv.ends, i)
+			csv.ends = append(csv.ends, uint32(i))
 			start, closed = i+1, false
 			if b == ',' {
 				continue

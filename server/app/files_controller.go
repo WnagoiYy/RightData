@@ -63,6 +63,15 @@ type DeleteDataFileReq struct {
 type DeleteDataFileRes struct {
 	Deleted bool `json:"deleted"`
 }
+type ReclaimDataFileReq struct {
+	g.Meta `path:"/api/v1/data-files/{id}/reclaim" method:"post" tags:"Data files" summary:"Reclaim unused business database space"`
+	ID     string `json:"id" in:"path" v:"required"`
+}
+type ReclaimDataFileRes struct {
+	BeforeBytes    int64 `json:"beforeBytes"`
+	AfterBytes     int64 `json:"afterBytes"`
+	ReclaimedBytes int64 `json:"reclaimedBytes"`
+}
 type CreateConnectionReq struct {
 	g.Meta `path:"/api/v1/connections" method:"post" tags:"Data files" summary:"Register database connection"`
 	FileID string `json:"fileId" v:"required"`
@@ -267,6 +276,22 @@ func (c *FilesController) DownloadDataFile(ctx context.Context, req *DownloadDat
 		_ = c.App.deleteDataFile(context.WithoutCancel(ctx), user, temporary)
 	}
 	return &DownloadDataFileRes{}, nil
+}
+
+func (c *FilesController) ReclaimDataFile(ctx context.Context, req *ReclaimDataFileReq) (*ReclaimDataFileRes, error) {
+	user, err := RequirePage(ctx, "datasets.manage", "databases")
+	if err != nil {
+		return nil, err
+	}
+	start := time.Now()
+	result, err := c.App.reclaimDataFile(ctx, user, req.ID)
+	outcome := "success"
+	if err != nil {
+		outcome = "failed"
+		err = safePublicError(err, "释放数据库空间失败")
+	}
+	c.App.Audit(ctx, user.ID, "data_file", "reclaim", req.ID, outcome, time.Since(start))
+	return result, err
 }
 
 func (c *FilesController) DeleteDataFile(ctx context.Context, req *DeleteDataFileReq) (*DeleteDataFileRes, error) {

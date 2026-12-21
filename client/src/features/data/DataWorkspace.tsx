@@ -65,7 +65,7 @@ import type {
   JobState,
 } from './types'
 import { DataJobHistory, useRecoverableJob } from './job-recovery'
-import { ExcelExportNotice } from './ExcelExportNotice'
+import { ExcelExportNotice, excelDownloadLimit } from './ExcelExportNotice'
 import { QueryPanels } from './QueryPanels'
 import './data-workspace.css'
 
@@ -319,6 +319,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const submitExport = async () => {
     if (!datasetId || !tableName || exportSubmittingRef.current || exportSaving || (exportJob && !terminalJobStates.has(exportJob.state))) return
     const body = {
+      clientMaxBytes: excelDownloadLimit,
       datasetId,
       table: tableName,
       fields: selectedFields.length ? selectedFields : fields.map((field) => field.name),

@@ -438,8 +438,21 @@ fn dacp_client() -> CommandResult<&'static reqwest::Client> {
     Ok(CLIENT.get().unwrap())
 }
 
-async fn dacp_json(credential: &str, request: reqwest::RequestBuilder) -> CommandResult<Value> {
+async fn dacp_json(
+    credential: &str,
+    request: reqwest::RequestBuilder,
+    stage: &str,
+    timeout_secs: u64,
+) -> CommandResult<Value> {
+    let transport_error = |err: reqwest::Error| {
+        let mut error = TransportError::from_reqwest(err);
+        if error.code == "request_timeout" {
+            error.message = format!("DACP {stage}请求超时（上限 {timeout_secs} 秒）");
+        }
+        error
+    };
     let response = request
+        .timeout(std::time::Duration::from_secs(timeout_secs))
         .header("Cookie", format!("JSESSIONID={credential}"))
         .header("X-Requested-With", "XMLHttpRequest")
         .header(
@@ -449,10 +462,18 @@ async fn dacp_json(credential: &str, request: reqwest::RequestBuilder) -> Comman
         .header("Accept", "application/json, text/plain, */*")
         .send()
         .await
-        .map_err(TransportError::from_reqwest)?;
+        .map_err(transport_error)?;
     let status = response.status();
     if status.is_redirection() || matches!(status.as_u16(), 401 | 403) {
         return Err(dacp_auth_error());
+    }
+    if matches!(status.as_u16(), 408 | 504) {
+        return Err(TransportError::server(
+            status.as_u16(),
+            "dacp_gateway_timeout",
+            format!("DACP {stage}服务端超时（HTTP {}）", status.as_u16()),
+            None,
+        ));
     }
     if !status.is_success() {
         return Err(TransportError::server(
@@ -462,10 +483,7 @@ async fn dacp_json(credential: &str, request: reqwest::RequestBuilder) -> Comman
             None,
         ));
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(TransportError::from_reqwest)?;
+    let bytes = response.bytes().await.map_err(transport_error)?;
     if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'<') {
         return Err(dacp_auth_error());
     }
@@ -476,9 +494,9 @@ async fn dacp_json(credential: &str, request: reqwest::RequestBuilder) -> Comman
 pub(crate) async fn check_dacp_session(credential: &str) -> CommandResult<()> {
     let member = dacp_json(
         credential,
-        dacp_client()?
-            .get("http://135.10.141.31:9000/dacp/dataps/user/member")
-            .timeout(std::time::Duration::from_secs(12)),
+        dacp_client()?.get("http://135.10.141.31:9000/dacp/dataps/user/member"),
+        "登录检查",
+        12,
     )
     .await?;
     if member
@@ -546,8 +564,9 @@ pub(crate) async fn fetch_dacp_page(credential: &str, body: Value) -> CommandRes
         dacp_client()?
             .post(DACP_SQL_URL)
             .header("Content-Type", "application/json;charset=UTF-8")
-            .json(&body)
-            .timeout(std::time::Duration::from_secs(90)),
+            .json(&body),
+        "SQL 查询",
+        300,
     )
     .await?;
     if !value
@@ -708,7 +727,7 @@ pub async fn workflow_file_dialog(
     crate::dacp::require_main(&window)?;
     let (filter, extensions): (&str, &[&str]) = match kind.as_str() {
         "spreadsheet-source" => ("Excel", &["xls", "xlsx"]),
-        "data-file" => ("数据文件", &["xls","xlsx","csv","txt","tsv"]),
+        "data-file" => ("数据文件", &["xls", "xlsx", "csv", "txt", "tsv"]),
         "text-source" => ("文本数据", &["csv", "tsv", "txt"]),
         "json-source" => ("JSON", &["json"]),
         "excel" | "excel-write" => ("Excel", &["xlsx"]),

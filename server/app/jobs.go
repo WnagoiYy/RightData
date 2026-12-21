@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -60,13 +61,14 @@ type ImportJobSpec struct {
 }
 
 type ExportJobSpec struct {
-	DatasetID  string      `json:"datasetId"`
-	Table      string      `json:"table"`
-	Fields     []string    `json:"fields"`
-	GroupBy    []string    `json:"groupBy,omitempty"`
-	Aggregates []Aggregate `json:"aggregates,omitempty"`
-	Filters    []Filter    `json:"filters,omitempty"`
-	OrderBy    []Order     `json:"orderBy,omitempty"`
+	ClientMaxBytes int64       `json:"clientMaxBytes,omitempty"`
+	DatasetID      string      `json:"datasetId"`
+	Table          string      `json:"table"`
+	Fields         []string    `json:"fields"`
+	GroupBy        []string    `json:"groupBy,omitempty"`
+	Aggregates     []Aggregate `json:"aggregates,omitempty"`
+	Filters        []Filter    `json:"filters,omitempty"`
+	OrderBy        []Order     `json:"orderBy,omitempty"`
 }
 
 type BackupJobSpec struct {
@@ -100,6 +102,11 @@ type jobArtifact struct {
 }
 
 func (a *App) readJob(ctx context.Context, id string) (Job, error) {
+	if pending, ok := a.pendingJobResults.Load(id); ok {
+		if err := a.persistJobResult(ctx, id, pending.(*jobCompletion)); err != nil {
+			return Job{}, err
+		}
+	}
 	var job Job
 	var progress, payload string
 	var result, message sql.NullString
@@ -308,13 +315,21 @@ func (a *App) startJob(job Job, user *User) {
 			case a.taskSlots <- struct{}{}:
 				defer func() { <-a.taskSlots }()
 			case <-ctx.Done():
-				a.finishCanceledJob(job.ID)
+				a.finishStoppedJob(job.ID, ctx.Err(), true)
 				return
 			}
 		}
+		if ctx.Err() != nil {
+			a.finishStoppedJob(job.ID, ctx.Err(), true)
+			return
+		}
 		currentUser, refreshErr := a.refreshJobUser(ctx, user.ID)
 		if refreshErr != nil {
-			a.finishFailedJob(job.ID, refreshErr)
+			if ctx.Err() != nil {
+				a.finishStoppedJob(job.ID, ctx.Err(), false)
+			} else {
+				a.finishFailedJob(job.ID, refreshErr)
+			}
 			return
 		}
 		ctx = WithUser(ctx, currentUser)
@@ -326,8 +341,11 @@ func (a *App) startJob(job Job, user *User) {
 			if job.Kind == "backup" && a.resolveCommittedBackup(job) {
 				return
 			}
-			if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
-				a.finishCanceledJob(job.ID)
+			if ctx.Err() != nil || errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
+				if ctx.Err() != nil {
+					runErr = ctx.Err()
+				}
+				a.finishStoppedJob(job.ID, runErr, false)
 				return
 			}
 			a.finishFailedJob(job.ID, runErr)
@@ -384,7 +402,7 @@ func (a *App) resolveCommittedBackup(job Job) bool {
 }
 
 func (a *App) runJob(ctx context.Context, job Job) (jobArtifact, error) {
-	progress := `{"phase":"running"}`
+	progress := fmt.Sprintf(`{"phase":"running","queueMs":%d}`, max(0, time.Since(job.CreatedAt).Milliseconds()))
 	result, err := a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,updated_at=? WHERE id=? AND state=?`, jobRunning, progress, time.Now().UTC(), job.ID, jobQueued)
 	if err != nil {
 		return jobArtifact{}, err
@@ -433,10 +451,65 @@ func (a *App) runJob(ctx context.Context, job Job) (jobArtifact, error) {
 	}
 }
 
+type jobCompletion struct {
+	state, progress string
+	result, message any
+}
+
+// Retry only the conditional status update, never the job itself.
+func (a *App) persistJobResult(ctx context.Context, id string, end *jobCompletion) error {
+	from := jobQueued
+	if end.state == jobSucceeded {
+		from = jobRunning
+	}
+	res, err := a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,result=?,error=?,updated_at=? WHERE id=? AND state IN (?,?)`, end.state, end.progress, end.result, end.message, time.Now().UTC(), id, from, jobRunning)
+	if err != nil {
+		return err
+	}
+	changed, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if changed == 0 {
+		var state string
+		if err = a.DB.QueryRowContext(ctx, "SELECT state FROM jobs WHERE id=?", id).Scan(&state); err != nil {
+			return err
+		}
+		if state != end.state && state != jobExpired && !(state == jobCanceled && end.state != jobSucceeded) {
+			return fmt.Errorf("job %s: unexpected state %s", id, state)
+		}
+	}
+	a.pendingJobResults.CompareAndDelete(id, end)
+	return nil
+}
+
+func (a *App) completeJob(id string, end *jobCompletion) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(a.baseContext()), 5*time.Second)
+	defer cancel()
+	var err error
+	if err = a.persistJobResult(ctx, id, end); err == nil {
+		return
+	}
+	for _, delay := range []time.Duration{50 * time.Millisecond, 200 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		if err = a.persistJobResult(ctx, id, end); err == nil {
+			return
+		}
+	}
+	a.pendingJobResults.Store(id, end)
+	log.Printf("任务 %s 状态暂存，等待重新写入: %v", id, err)
+}
+
 func (a *App) finishSuccessfulJob(id string, result jobArtifact) {
 	result.RolledBack = false
 	body, _ := json.Marshal(result)
-	_, _ = a.DB.ExecContext(context.WithoutCancel(a.baseContext()), `UPDATE jobs SET state=?,progress=?,result=?,error=NULL,updated_at=? WHERE id=? AND state=?`, jobSucceeded, `{"phase":"complete","percent":100}`, string(body), time.Now().UTC(), id, jobRunning)
+	a.completeJob(id, &jobCompletion{state: jobSucceeded, progress: `{"phase":"complete","percent":100}`, result: string(body)})
 }
 
 func (a *App) finishFailedJob(id string, runErr error) {
@@ -444,11 +517,19 @@ func (a *App) finishFailedJob(id string, runErr error) {
 	if apiErr := new(APIError); errors.As(runErr, &apiErr) {
 		message = apiErr.Message
 	}
-	_, _ = a.DB.ExecContext(context.WithoutCancel(a.baseContext()), `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=? AND state IN (?,?)`, jobFailed, `{"phase":"failed"}`, message, time.Now().UTC(), id, jobQueued, jobRunning)
+	a.completeJob(id, &jobCompletion{state: jobFailed, progress: `{"phase":"failed"}`, message: message})
 }
 
-func (a *App) finishCanceledJob(id string) {
-	_, _ = a.DB.ExecContext(context.WithoutCancel(a.baseContext()), `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=? AND state IN (?,?)`, jobCanceled, `{"phase":"canceled"}`, "任务已取消，未提交修改已回滚", time.Now().UTC(), id, jobQueued, jobRunning)
+func (a *App) finishStoppedJob(id string, cause error, queued bool) {
+	if errors.Is(cause, context.DeadlineExceeded) {
+		message := "任务执行超时"
+		if queued {
+			message = "任务排队超时，尚未执行"
+		}
+		a.finishFailedJob(id, Error(408, "job_timeout", message))
+		return
+	}
+	a.completeJob(id, &jobCompletion{state: jobCanceled, progress: `{"phase":"canceled"}`, message: "任务已取消，未提交修改已回滚"})
 }
 
 func (a *App) baseContext() context.Context {
@@ -461,12 +542,13 @@ func (a *App) baseContext() context.Context {
 type importColumn struct {
 	Name     string
 	DataType string
+	Default  sql.NullString
 }
 
 func jobQuote(name string) string { return `"` + strings.ReplaceAll(name, `"`, `""`) + `"` }
 
 func readImportColumns(ctx context.Context, tx *sql.Tx, table string) ([]importColumn, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT column_name,data_type FROM duckdb_columns()
+	rows, err := tx.QueryContext(ctx, `SELECT column_name,data_type,column_default FROM duckdb_columns()
 		WHERE database_name=current_database() AND schema_name='main' AND table_name=? ORDER BY column_index`, table)
 	if err != nil {
 		return nil, err
@@ -475,7 +557,7 @@ func readImportColumns(ctx context.Context, tx *sql.Tx, table string) ([]importC
 	result := []importColumn{}
 	for rows.Next() {
 		var item importColumn
-		if err = rows.Scan(&item.Name, &item.DataType); err != nil {
+		if err = rows.Scan(&item.Name, &item.DataType, &item.Default); err != nil {
 			return nil, err
 		}
 		result = append(result, item)
@@ -639,7 +721,22 @@ func (a *App) writeImport(ctx context.Context, database *Database, job Job, spec
 	}
 	batchKeys := map[string]bool{}
 	rowIndex := 1
-	if batchEnd > 16 && len(headers) == len(columns) {
+	canBatch := len(headers) == len(columns)
+	if !canBatch && mode == "append" && batchEnd > 16 {
+		// A volatile default (e.g. nextval) must not be evaluated twice on batch rollback.
+		provided := make(map[string]bool, len(headers))
+		for _, name := range headers {
+			provided[strings.ToLower(name)] = true
+		}
+		canBatch = true
+		for name, column := range byName {
+			if !provided[name] && column.Default.Valid && !safeUploadedDefault.MatchString(column.Default.String) {
+				canBatch = false
+				break
+			}
+		}
+	}
+	if batchEnd > 16 && canBatch {
 		rowIndex, err = batchImport(ctx, tx, spec.Table, mode, columnSQL, byName, keyIndexes, rows, batchEnd, &artifact)
 		if err != nil {
 			if ctx.Err() != nil {
@@ -929,6 +1026,9 @@ func (a *App) runExportJob(ctx context.Context, job Job, spec ExportJobSpec) (jo
 	if sizeLimit <= 0 {
 		sizeLimit = 256 << 20
 	}
+	if spec.ClientMaxBytes > 0 {
+		sizeLimit = min(sizeLimit, spec.ClientMaxBytes)
+	}
 	writer := &hashingLimitWriter{Writer: file, Hash: hash, Limit: sizeLimit}
 	encoder := json.NewEncoder(writer)
 	encoder.SetEscapeHTML(false)
@@ -1029,7 +1129,10 @@ func (a *App) cancelJob(ctx context.Context, user *User, id string) (Job, error)
 		cancel()
 	}
 	if job.State == jobQueued {
-		a.finishCanceledJob(id)
+		// A worker may have started since readJob. Only the worker can finalize a running job.
+		if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=? AND state=?`, jobCanceled, `{"phase":"canceled"}`, "任务已取消，未提交修改已回滚", time.Now().UTC(), id, jobQueued); err != nil {
+			return Job{}, err
+		}
 	}
 	return a.readJob(ctx, id)
 }
@@ -1054,6 +1157,10 @@ func (a *App) RecoverJobs(ctx context.Context) error {
 		}
 		items = append(items, item)
 	}
+	if err = rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
 	err = rows.Close()
 	if err != nil {
 		return err
@@ -1064,9 +1171,13 @@ func (a *App) RecoverJobs(ctx context.Context) error {
 			_ = a.DB.QueryRowContext(ctx, `SELECT result FROM jobs WHERE id=?`, item.id).Scan(&result)
 			var artifact jobArtifact
 			if result.Valid && json.Unmarshal([]byte(result.String), &artifact) == nil && artifact.Path != "" && pathWithin(a.resultsDir(), artifact.Path) && requireRegularFile(artifact.Path) == nil {
-				_, _ = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=NULL,updated_at=? WHERE id=?`, jobSucceeded, `{"phase":"complete","percent":100}`, time.Now().UTC(), item.id)
+				if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=NULL,updated_at=? WHERE id=?`, jobSucceeded, `{"phase":"complete","percent":100}`, time.Now().UTC(), item.id); err != nil {
+					return err
+				}
 			} else {
-				_, _ = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启时导出未完成，请重新创建任务", time.Now().UTC(), item.id)
+				if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启时导出未完成，请重新创建任务", time.Now().UTC(), item.id); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -1078,23 +1189,33 @@ func (a *App) RecoverJobs(ctx context.Context) error {
 			}
 			if payload.Backup != nil && record.ID != "" && record.Kind == "backup" && record.SourceID == payload.Backup.SourceID && requireRegularFile(record.Path) == nil {
 				result, _ := json.Marshal(jobArtifact{DataFileID: record.ID, Name: record.Name, Size: record.Size})
-				_, _ = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,result=?,error=NULL,updated_at=? WHERE id=?`, jobSucceeded, `{"phase":"complete","percent":100}`, string(result), time.Now().UTC(), item.id)
+				if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,result=?,error=NULL,updated_at=? WHERE id=?`, jobSucceeded, `{"phase":"complete","percent":100}`, string(result), time.Now().UTC(), item.id); err != nil {
+					return err
+				}
 			} else {
-				_, _ = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启时备份未完成，请重新创建任务", time.Now().UTC(), item.id)
+				if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启时备份未完成，请重新创建任务", time.Now().UTC(), item.id); err != nil {
+					return err
+				}
 			}
 			continue
 		}
 		database, openErr := a.DatasetDB(ctx, item.dataset)
 		if openErr != nil {
-			_, _ = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启后无法核实导入提交状态", time.Now().UTC(), item.id)
+			if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启后无法核实导入提交状态", time.Now().UTC(), item.id); err != nil {
+				return err
+			}
 			continue
 		}
 		var actor, fingerprint, result string
 		queryErr := database.DB.QueryRowContext(ctx, `SELECT actor,fingerprint,result FROM _rd_operations WHERE key=?`, item.key).Scan(&actor, &fingerprint, &result)
 		if queryErr == nil && actor == item.actor && fingerprint == item.fingerprint {
-			_, _ = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,result=?,error=NULL,updated_at=? WHERE id=?`, jobSucceeded, `{"phase":"complete","percent":100}`, result, time.Now().UTC(), item.id)
+			if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,result=?,error=NULL,updated_at=? WHERE id=?`, jobSucceeded, `{"phase":"complete","percent":100}`, result, time.Now().UTC(), item.id); err != nil {
+				return err
+			}
 		} else {
-			_, _ = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启后未发现已提交记录，导入未自动重跑", time.Now().UTC(), item.id)
+			if _, err = a.DB.ExecContext(ctx, `UPDATE jobs SET state=?,progress=?,error=?,updated_at=? WHERE id=?`, jobFailed, `{"phase":"failed"}`, "服务重启后未发现已提交记录，导入未自动重跑", time.Now().UTC(), item.id); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1131,6 +1252,12 @@ func (a *App) StartCleanup() {
 func (a *App) cleanupExpired(ctx context.Context) {
 	a.snapshotMu.RLock()
 	defer a.snapshotMu.RUnlock()
+	a.pendingJobResults.Range(func(k, v any) bool {
+		if err := a.persistJobResult(ctx, k.(string), v.(*jobCompletion)); err != nil {
+			log.Printf("任务状态写入失败: %v", err)
+		}
+		return ctx.Err() == nil
+	})
 	now := time.Now().UTC()
 	rows, err := a.DB.QueryContext(ctx, `SELECT id,result FROM jobs WHERE expires_at<? AND result IS NOT NULL`, now)
 	if err == nil {

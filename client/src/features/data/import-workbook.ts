@@ -50,7 +50,9 @@ export async function openImportWorkbook(file: File): Promise<ParsedWorkbook> {
       try {
         normalizeExcelDates(sheet, book.Workbook?.WBProps?.date1904 === true)
         const matrix = XLSX.utils.sheet_to_json(sheet, { header: 1, raw: true, defval: null, blankrows: false }) as unknown[][]
-        parsed.set(name, normalizeParsedRows(file.name, name, matrix))
+        delete book.Sheets[name]
+        delete sheet['!data']
+        parsed.set(name, normalizeParsedRows(file.name, name, matrix, true))
       } catch (error) {
         parsed.set(name, error instanceof Error ? error : new Error('读取工作表失败'))
       }

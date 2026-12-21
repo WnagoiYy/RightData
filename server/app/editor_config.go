@@ -79,9 +79,9 @@ func validateEditorFields(fields []ReportField, schema []Field, requireVisible b
 	return nil
 }
 
-func reportOrders(report ReportConfig, requested []Order) ([]Order, error) {
+func reportOrders(report ReportConfig, requested []Order, clearSort bool) ([]Order, error) {
 	orders := append([]Order{}, requested...)
-	if len(orders) == 0 {
+	if len(orders) == 0 && !clearSort {
 		for _, rule := range report.SortRules {
 			name, direction := strings.TrimSpace(rule), "asc"
 			if index := strings.LastIndexAny(name, " \t"); index >= 0 {
@@ -130,7 +130,7 @@ func (a *App) validateEditorConfig(ctx context.Context, id, kind string, body js
 		if _, _, err = editorWhere(report.FixedFilters, fields); err != nil {
 			return err
 		}
-		if _, err = reportOrders(report, nil); err != nil {
+		if _, err = reportOrders(report, nil, false); err != nil {
 			return err
 		}
 		if report.PageSize < 0 || report.PageSize > a.Config.MaxResultRows {

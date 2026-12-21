@@ -14,19 +14,24 @@ export function WorkspaceTable<T extends object>({ scroll, ...props }: TableProp
     const measure = () => {
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(() => {
+        // A hidden keep-alive page has zero dimensions. Keep the last real
+        // scroll region until ResizeObserver reports the visible size again.
+        const available = element.clientHeight;
+        if (!available || !element.clientWidth) return;
         const header = element.querySelector('.ant-table-header')?.getBoundingClientRect().height ?? 40;
         const pagination = element.querySelector('.ant-table-pagination');
         const pager = pagination ? pagination.getBoundingClientRect().height + 32 : 0;
         const body = element.querySelector('.ant-table-body, .ant-table-tbody-virtual-holder');
+        const width = body?.clientWidth ?? element.clientWidth;
         if (body) {
-          element.style.setProperty('--workspace-table-empty-height', `${body.clientHeight}px`);
-          element.style.setProperty('--workspace-table-body-width', `${body.clientWidth}px`);
+          const height = body.clientHeight + 'px';
+          if (element.style.getPropertyValue('--workspace-table-empty-height') !== height)
+            element.style.setProperty('--workspace-table-empty-height', height);
+          if (element.style.getPropertyValue('--workspace-table-body-width') !== width + 'px')
+            element.style.setProperty('--workspace-table-body-width', width + 'px');
         }
-        setHeight(previous => {
-          const next = Math.max(100, Math.floor(element.clientHeight - header - pager - 2));
-          return previous === next ? previous : next;
-        });
-        if (props.virtual) setWidth(body?.clientWidth ?? element.clientWidth);
+        setHeight(Math.max(100, Math.floor(available - header - pager - 2)));
+        if (props.virtual) setWidth(width);
       });
     };
     // Observe the flex region only. Observing the table body as well creates a

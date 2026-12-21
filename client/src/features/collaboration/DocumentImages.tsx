@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react';
 import { App, Image } from 'antd';
 import { commands } from '@uiw/react-md-editor';
+export { default as MDEditor } from '@uiw/react-md-editor';
 import rehypeSanitize from 'rehype-sanitize';
 import type { Api } from '../../lib/api';
 

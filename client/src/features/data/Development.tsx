@@ -1,3 +1,4 @@
+import { Channel } from '@tauri-apps/api/core';
 import type { DataField } from './types';
 import { TaskLocation } from './TaskLocation';
 import { StringPicker } from '../../components/StringPicker';
@@ -97,6 +98,29 @@ type Log = {
   day: string;
   ms: number;
 };
+type RunEvent = { day: string; stage: string } | Pick<Log, 'day' | 'state' | 'rows' | 'error' | 'ms'>;
+type RunRecord = Extract<RunEvent, { state: string }>;
+
+function StageElapsed() {
+  const [start] = useState(Date.now);
+  const [seconds, setSeconds] = useState(0);
+  useEffect(() => {
+    const timer = window.setInterval(() => setSeconds(Math.floor((Date.now() - start) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [start]);
+  return seconds > 0 ? <span> · {seconds} 秒</span> : null;
+}
+
+function RunLog({ stage, entries }: { stage?: string; entries: RunRecord[] }) {
+  return <div role="log" aria-label="采集日志" style={{ maxHeight: '30vh', overflowY: 'auto', overflowWrap: 'anywhere' }}>
+    {stage && <div>{stage}<StageElapsed key={stage} /></div>}
+    {entries.map(entry => <div key={entry.day}>
+      {entry.day} · {entry.state === 'succeeded' ? `成功 ${entry.rows} 行` : entry.state === 'waiting' ? '待就绪' : '失败'} · {(entry.ms / 1000).toFixed(1)} 秒
+      {entry.error && <div>{entry.error}</div>}
+    </div>)}
+  </div>;
+}
+
 type Preview = { rows: Record<string, unknown>[]; columns: string[] };
 type Option = { name: string; datasetId: string };
 const call = <T,>(action: string, options: object = {}) =>
@@ -381,25 +405,56 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       setBusy('');
     }
   };
+  const runNotice = useRef(0);
   const run = (job: Job, manual = false, day?: dayjs.Dayjs) =>
     perform(job.id, async () => {
-      const key = 'development-run';
-      notification.open({
-        key,
-        title: job.name + ' · 正在采集',
-        placement: 'bottomRight',
-        duration: 0,
-        actions: <Button onClick={() => void call('cancel').catch(fail)}>停止</Button>,
-      });
+      setBackfill(undefined);
+      if (runNotice.current) notification.destroy('development-run-' + runNotice.current);
+      const key = 'development-run-' + ++runNotice.current;
+      let stage = '准备采集';
+      let stopping = false;
+      let dismissed = false;
+      let finished = false;
+      const entries: RunRecord[] = [];
+      const progress = new Channel<RunEvent>();
+      const show = () => {
+        if (dismissed || finished) return;
+        notification.open({
+          key, title: job.name + (stopping ? ' · 正在停止' : ' · 正在采集'),
+          placement: 'bottomRight', duration: 0,
+          description: <RunLog stage={stage} entries={[...entries]} />,
+          onClose: () => { dismissed = true; },
+          actions: <Button disabled={stopping} onClick={() => {
+            stopping = true;
+            show();
+            void call('cancel').catch(error => {
+              stopping = false;
+              stage = errorMessage(error);
+              show();
+            });
+          }}>停止</Button>,
+        });
+      };
+      progress.onmessage = event => {
+        if (finished) return;
+        if ('stage' in event) stage = [event.day, event.stage].filter(Boolean).join(' · ');
+        else {
+          entries.unshift(event);
+          entries.length = Math.min(entries.length, 10);
+          stage = '';
+        }
+        show();
+      };
+      show();
       try {
-        const result = await call<Log[]>('run', {
-          id: job.id,
-          manual,
+        const result = await native<Log[]>('development_command', { progress, request: {
+          action: 'run', id: job.id, manual,
           force: !!day || (manual && force),
           ...(day || manual
             ? { start: (day ?? range[0]).format('YYYYMMDD'), end: (day ?? range[1]).format('YYYYMMDD') }
             : {}),
-        });
+        } });
+        finished = true;
         const failed = result.filter((r) => r.state === 'failed');
         const waiting = result.filter((r) => r.state === 'waiting');
         notification[failed.length ? 'warning' : waiting.length ? 'info' : 'success']({
@@ -408,26 +463,31 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
           title: result.length
             ? `完成 ${result.length - failed.length - waiting.length} 个账期，待就绪 ${waiting.length} 个，失败 ${failed.length} 个`
             : '没有需要补齐的账期',
-          description: failed[0]?.error || waiting[0]?.error,
+          description: result.length ? <RunLog entries={[...failed, ...waiting, ...result.filter(r => r.state === 'succeeded')].slice(0, 10)} /> : undefined,
           duration: 5,
         });
-        setBackfill(undefined);
       } catch (e) {
-        notification.destroy(key);
-        throw e;
+        finished = true;
+        const stopped = errorMessage(e).includes('已停止采集') || (e as { code?: string })?.code === 'canceled';
+        notification[stopped ? 'info' : 'error']({
+          key, title: errorMessage(e), placement: 'bottomRight', duration: 5,
+          description: entries.length ? <RunLog entries={entries} /> : undefined,
+        });
       } finally {
         await load();
       }
     });
   const launch = (job: Job, manual = false, day?: dayjs.Dayjs) => {
-    if (job.mode === 'replace' || (job.mode === 'partition' && (!!day || (manual && force))))
+    if (job.mode === 'replace' || (job.mode === 'partition' && (!!day || (manual && force)))) {
+      if (manual) setBackfill(undefined);
       modal.confirm({
         centered: true,
         title: job.mode === 'replace' ? '覆盖整张目标表？' : '重新写入所选账期？',
         content: job.table + ' 的对应原有数据将在写入成功后被替换。',
-        onOk: () => run(job, manual, day),
+        onCancel: () => { if (manual) setBackfill(job); },
+        onOk: () => { void run(job, manual, day); },
       });
-    else void run(job, manual, day);
+    } else void run(job, manual, day);
   };
   const save = (job: Job) =>
     perform('save', async () => {
@@ -792,6 +852,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                     </Button>
                     <Button
                       type="link"
+                      disabled={!!busy}
                       onClick={() => {
                         setBackfill(j);
                         setForce(false);

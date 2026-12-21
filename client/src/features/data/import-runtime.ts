@@ -52,7 +52,7 @@ if (typeof window === 'undefined' && typeof self !== 'undefined') {
 }
 
 export async function openImportSession(file: File, signal: AbortSignal): Promise<ImportSession> {
-  const worker = file.size >= 256 * 1024
+  const worker = file.size >= 256 * 1024 || (/\.xlsx$/i.test(file.name) && file.size >= 64 * 1024)
     ? await startFileWorker(import.meta.url, 'rightdata-import', signal) : null
   if (signal.aborted) {
     worker?.terminate()

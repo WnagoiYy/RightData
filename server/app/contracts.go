@@ -41,22 +41,24 @@ type App struct {
 	tableCatalogMu      sync.Mutex
 	tableCatalogPending sync.Map
 	folderMu            sync.Mutex
+	linkKeys            map[string]struct{} // hashed duplicate candidates, guarded by folderMu
 	todoMu              sync.Mutex
 	authMu              sync.RWMutex
 	profileLocks        [32]sync.Mutex
 	grants              grantMemo
 	overview            overviewCache
 	systemStatements
-	logWrites  auditQueue
-	taskMu     sync.Mutex
-	tasks      map[string]activeJob
-	jobWaiters int
-	taskSlots  chan struct{}
-	wg         sync.WaitGroup
-	ctx        context.Context
-	cancel     context.CancelFunc
-	closed     bool
-	unlock     func()
+	logWrites         auditQueue
+	pendingJobResults sync.Map // job ID -> *jobCompletion after a transient system store failure
+	taskMu            sync.Mutex
+	tasks             map[string]activeJob
+	jobWaiters        int
+	taskSlots         chan struct{}
+	wg                sync.WaitGroup
+	ctx               context.Context
+	cancel            context.CancelFunc
+	closed            bool
+	unlock            func()
 }
 
 type Database struct {

@@ -129,7 +129,8 @@ export async function queryDashboardWidgets(
       const key = widget.source ? `widget:${widget.id}` : JSON.stringify([widget.definitionId, values])
       let task = shared.get(key)
       if (!task) {
-        task = schedule(() => execute(widget.source ? '' : widget.definitionId ?? '', values, widget.source ? { widgetId: widget.id } : undefined))
+        const options = widget.source ? { widgetId: widget.id } : undefined
+        task = schedule(() => execute(widget.source ? '' : widget.definitionId ?? '', values, signal ? { ...options, signal } : options))
         shared.set(key, task)
       }
       const result = await task

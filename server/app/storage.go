@@ -306,6 +306,11 @@ func Open(ctx context.Context, c Config) (*App, error) {
 		cancel()
 		return nil, err
 	}
+	if err = a.recoverDeletions(ctx); err != nil {
+		db.Close()
+		cancel()
+		return nil, fmt.Errorf("恢复数据库删除失败: %w", err)
+	}
 	if err = a.RecoverJobs(ctx); err != nil {
 		db.Close()
 		cancel()

@@ -69,7 +69,18 @@ export function ResourceView({ api, resourceId, permissions, params: controlledP
   const execute = useCallback(async (definitionId: string, values: Record<string, unknown>, options?: ExecuteOptions) => {
     const requestResourceId = currentResourceId
     if (activeFrame.current !== frame) throw new DOMException('已离开此资源', 'AbortError')
-    const body = { definitionId: definitionId || undefined, params: values, ...options }
+    const { signal, ...query } = options ?? {}
+    const body = { definitionId: definitionId || undefined, params: values, ...query }
+    const frameSignal = executionController.current.signal
+    const combined = signal ? new AbortController() : undefined
+    const abort = () => combined?.abort()
+    if (combined) {
+      if (signal?.aborted || frameSignal.aborted) abort()
+      else {
+        signal?.addEventListener('abort', abort, { once: true })
+        frameSignal.addEventListener('abort', abort, { once: true })
+      }
+    }
     const report = !options?.optionField && resource?.id === requestResourceId && resource.kind === 'report' ? resource : undefined
     const sequence = report ? ++reportExecution.current : 0
     if (report) {
@@ -77,7 +88,7 @@ export function ResourceView({ api, resourceId, permissions, params: controlledP
       if (definitionId) legacyParamsAtQuery.current = paramsKey
     }
     try {
-      const result = await api.request<QueryResult>(resourceExecutePath(requestResourceId), { method: 'POST', body, signal: executionController.current.signal })
+      const result = await api.request<QueryResult>(resourceExecutePath(requestResourceId), { method: 'POST', body, signal: combined?.signal ?? frameSignal })
       if (report && activeFrame.current === frame && sequence === reportExecution.current) {
         appliedReport.current = {
           frame,
@@ -91,6 +102,11 @@ export function ResourceView({ api, resourceId, permissions, params: controlledP
     } catch (cause) {
       if (activeFrame.current === frame && isAccessRevoked(cause)) { setResource(undefined); setError(formatError(cause, '当前会话或资源权限已失效')) }
       throw cause
+    } finally {
+      if (combined) {
+        signal?.removeEventListener('abort', abort)
+        frameSignal.removeEventListener('abort', abort)
+      }
     }
   }, [api, currentResourceId, resource, paramsKey, frame])
 

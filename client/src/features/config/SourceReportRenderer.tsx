@@ -1,3 +1,4 @@
+import { useEventCallback } from '../../lib/use-event-callback'
 import { Failure } from '../../components/Feedback'
 import { ReportFullExport } from './ReportFullExport'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -55,12 +56,13 @@ function AutoOptions({ field, value, onChange, execute }: SearchProps & { execut
   const name = field.fieldName
   useEffect(() => {
     if (!open) return
+    const controller = new AbortController()
     let active = true
     setLoading(true)
     setOptions([])
     const timer = window.setTimeout(async () => {
       try {
-        const result = await execute('', {}, { optionField: name, optionSearch: keyword })
+        const result = await execute('', {}, { signal: controller.signal, optionField: name, optionSearch: keyword })
         if (active) setOptions(result.rows.flatMap(row => {
           const raw = row[result.fields?.[0]?.name ?? name] ?? row[name]
           return raw == null ? [] : [{ label: String(raw), value: String(raw) }]
@@ -71,7 +73,7 @@ function AutoOptions({ field, value, onChange, execute }: SearchProps & { execut
         if (active) setLoading(false)
       }
     }, keyword ? 250 : 0)
-    return () => { active = false; window.clearTimeout(timer) }
+    return () => { active = false; controller.abort(); window.clearTimeout(timer) }
   }, [execute, name, open, keyword])
   return <Select aria-label={field.labelName} allowClear showSearch filterOption={false} loading={loading}
     onOpenChange={next => { setOpen(next); if (!next) setKeyword('') }} onSearch={setKeyword}
@@ -117,7 +119,8 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const [filters, setFilters] = useState<ResourceFilter[]>(() => initialFilters ?? reportFieldFilters(body.fields ?? [], params))
   const defaultOrder = useMemo(() => configuredOrder(body.sortRules), [body.sortRules])
   const [manualOrder, setSorts] = useState<ExecuteOptions['orderBy']>(initialOrderBy)
-  const sorts = manualOrder?.length ? manualOrder : defaultOrder
+  // undefined follows the report configuration; [] explicitly clears all sorting.
+  const sorts = manualOrder ?? defaultOrder
   const [edit, setEdit] = useState<{ action: 'insert' | 'update'; token?: string; values: Record<string, unknown> }>()
   const [mutating, setMutating] = useState(false)
   const executor = useRef(execute)
@@ -131,7 +134,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   useLayoutEffect(() => {
     const element = surface.current
     if (!element || !hasPercent) return
-    const measure = () => setAvailableWidth(element.clientWidth)
+    const measure = () => { if (element.clientWidth) setAvailableWidth(element.clientWidth) }
     measure()
     const observer = new ResizeObserver(measure)
     observer.observe(element)
@@ -143,11 +146,12 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const activeFilters = useMemo(() => analysisFilters ? [...analysisFilters, ...filters] : filters, [analysisFilters, filters])
   const requestKey = useMemo(() => JSON.stringify({ body, activeFilters, sorts, page, pageSize, revision }), [body, activeFilters, sorts, page, pageSize, revision])
   useEffect(() => {
+    const controller = new AbortController()
     let active = true
     setLoading(true); setError(''); setResult(undefined)
     const load = async () => {
       try {
-        const data = await executor.current('', {}, { filters: activeFilters, orderBy: sorts, offset: (page - 1) * pageSize, limit: pageSize })
+        const data = await executor.current('', {}, { signal: controller.signal, visibleOnly: true, filters: activeFilters, orderBy: sorts, clearSort: sorts?.length === 0, offset: (page - 1) * pageSize, limit: pageSize })
         if (active) setResult(data)
       } catch (cause) {
         if (active) setError(formatError(cause, '报表查询失败'))
@@ -156,7 +160,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       }
     }
     void load()
-    return () => { active = false }
+    return () => { active = false; controller.abort() }
   }, [requestKey])
 
   const originalParams = useRef(JSON.stringify(params))
@@ -167,7 +171,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
     setRevision(current => current + 1)
   }
   const submit = () => search(initialFilters && JSON.stringify(params) === originalParams.current ? initialFilters : reportFieldFilters(fields, params))
-  const mutate = async (action: 'insert' | 'update' | 'delete', token?: string) => {
+  const mutate = useEventCallback(async (action: 'insert' | 'update' | 'delete', token?: string) => {
     if (!api || !canWrite || mutating) return
     const writable = fields.filter(field => !bound(field) && (action === 'insert' ? field.canAdd : field.canEdit))
     const values = action === 'delete' ? undefined : Object.fromEntries(writable.filter(field => edit?.values[field.fieldName] !== undefined).map(field => [field.fieldName, edit!.values[field.fieldName]]))
@@ -179,28 +183,37 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       settleOperation(operation); setEdit(undefined); setRevision(current => current + 1); message.success('记录已保存')
     } catch (cause) { message.error(formatError(cause, '记录操作失败')) }
     finally { setMutating(false) }
-  }
-  const drill = async (rowToken?: string) => {
+  })
+  const drill = useEventCallback(async (rowToken?: string) => {
     if (!api || !rowToken || !onDrill || preview) return
     try {
       const response = await api.request<{ resourceId: string; params: Record<string, unknown>; filters: ResourceFilter[] }>(`/api/v1/resources/${encodeURIComponent(resource.id)}/drilldown`, { method: 'POST', body: { rowToken } })
       onDrill(response.resourceId, response.params, response.filters)
     } catch (cause) { message.error(formatError(cause, '下钻失败')) }
-  }
-  const columns: ColumnsType<Record<string, unknown>> = visible.map(field => ({
-    key: field.fieldName, dataIndex: field.fieldName, title: field.labelName, align: field.align,
-    width: Math.round(reportColumnWidth(field, availableWidth)), ellipsis: true,
-    showSorterTooltip: { title: field.labelName, placement: 'bottom' },
-    sorter: true, sortOrder: sorts?.find(sort => sort.field === field.fieldName)?.direction === 'asc' ? 'ascend' : sorts?.find(sort => sort.field === field.fieldName)?.direction === 'desc' ? 'descend' : null,
-    render: (value, _row, index) => {
-      const display = field.showType === '复选' ? <Checkbox checked={value === true || value === 1 || value === 'true'} disabled /> : field.showType === '标签' ? <Tag>{String(value ?? '')}</Tag> : formatReportValue(value, field)
-      return body.canDrillDown && !preview && onDrill && field.drillDownField ? <Button size="small" type="link" onClick={() => void drill(result?.rowTokens?.[index])}>{display}</Button> : display
-    },
-  }))
-  if (canWrite && (body.canEdit || body.canDelete)) columns.push({ key: '__actions', title: '操作', width: 120, fixed: 'right', render: (_, row, index) => <Space size={0}>
-    {body.canEdit && fields.some(field => field.canEdit && !bound(field)) && <Button size="small" type="link" disabled={!result?.rowTokens?.[index] || mutating} onClick={() => setEdit({ action: 'update', token: result?.rowTokens?.[index], values: Object.fromEntries(fields.filter(field => field.canEdit).map(field => [field.fieldName, row[field.fieldName]])) })}>编辑</Button>}
-    {body.canDelete && <Popconfirm title="删除这条记录？" okText="删除" cancelText="取消" onConfirm={() => mutate('delete', result?.rowTokens?.[index])}><Button size="small" type="link" danger disabled={!result?.rowTokens?.[index] || mutating}>删除</Button></Popconfirm>}
-  </Space> })
+  })
+  const canDrill = !!(body.canDrillDown && !preview && onDrill)
+  const canEdit = body.canEdit && fields.some(field => field.canEdit && !bound(field))
+  // Draft filter and edit values do not change the last submitted result.
+  const table = useMemo(() => {
+    const columns: ColumnsType<Record<string, unknown>> = visible.map(field => ({
+      key: field.fieldName, dataIndex: field.fieldName, title: field.labelName, align: field.align,
+      width: Math.round(reportColumnWidth(field, availableWidth)), ellipsis: true,
+      showSorterTooltip: { title: field.labelName, placement: 'bottom' },
+      sorter: true, sortOrder: sorts?.find(sort => sort.field === field.fieldName)?.direction === 'asc' ? 'ascend' : sorts?.find(sort => sort.field === field.fieldName)?.direction === 'desc' ? 'descend' : null,
+      render: (value, _row, index) => {
+        const display = field.showType === '复选' ? <Checkbox checked={value === true || value === 1 || value === 'true'} disabled /> : field.showType === '标签' ? <Tag>{String(value ?? '')}</Tag> : formatReportValue(value, field)
+        return canDrill && field.drillDownField ? <Button size="small" type="link" onClick={() => void drill(result?.rowTokens?.[index])}>{display}</Button> : display
+      },
+    }))
+    if (canWrite && (body.canEdit || body.canDelete)) columns.push({ key: '__actions', title: '操作', width: 120, fixed: 'right', render: (_, row, index) => <Space size={0}>
+      {canEdit && <Button size="small" type="link" disabled={!result?.rowTokens?.[index] || mutating} onClick={() => setEdit({ action: 'update', token: result?.rowTokens?.[index], values: Object.fromEntries(fields.filter(field => field.canEdit).map(field => [field.fieldName, row[field.fieldName]])) })}>编辑</Button>}
+      {body.canDelete && <Popconfirm title="删除这条记录？" okText="删除" cancelText="取消" onConfirm={() => mutate('delete', result?.rowTokens?.[index])}><Button size="small" type="link" danger disabled={!result?.rowTokens?.[index] || mutating}>删除</Button></Popconfirm>}
+    </Space> })
+    return <div className="rd-config-data-surface" ref={surface}><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} tableLayout="fixed" scroll={{ x: columns.reduce((total, column) => total + Number(column.width), 0) }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
+        if (extra.action === 'paginate') { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50) }
+        else if (extra.action === 'sort') { setPage(1); setSorts((Array.isArray(sorter) ? sorter : [sorter]).filter(item => item.order).map(item => ({ field: String(item.field), direction: item.order === 'ascend' ? 'asc' : 'desc' }))) }
+      }} summary={currentRows => body.useSummary && currentRows.length > 0 && visible.some(field => field.canSummary) ? <Table.Summary.Row>{visible.map((field, index) => <Table.Summary.Cell key={field.fieldName} index={index}>{field.canSummary ? `合计：${pageSum(currentRows, field)}` : ''}</Table.Summary.Cell>)}{columns.length > visible.length && <Table.Summary.Cell index={visible.length} />}</Table.Summary.Row> : null} /></div>
+  }, [body, availableWidth, sorts, result, loading, page, pageSize, canWrite, canEdit, canDrill, mutating, mutate, drill])
   return <div className="rd-config-runtime rd-report-runtime">
     <ReportFilterBar fields={searchFields.map(field => ({
       key: field.fieldName,
@@ -214,10 +227,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       {canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters: activeFilters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}
     </>} />
     <Failure error={error} retry={() => setRevision(current => current + 1)} />
-    <div className="rd-config-data-surface" ref={surface}><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} tableLayout="fixed" scroll={{ x: columns.reduce((total, column) => total + Number(column.width), 0) }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
-      if (extra.action === 'paginate') { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50) }
-      else if (extra.action === 'sort') { setPage(1); setSorts((Array.isArray(sorter) ? sorter : [sorter]).filter(item => item.order).map(item => ({ field: String(item.field), direction: item.order === 'ascend' ? 'asc' : 'desc' }))) }
-    }} summary={currentRows => body.useSummary && currentRows.length > 0 && visible.some(field => field.canSummary) ? <Table.Summary.Row>{visible.map((field, index) => <Table.Summary.Cell key={field.fieldName} index={index}>{field.canSummary ? `合计：${pageSum(currentRows, field)}` : ''}</Table.Summary.Cell>)}{columns.length > visible.length && <Table.Summary.Cell index={visible.length} />}</Table.Summary.Row> : null} /></div>
+    {table}
     <Modal className="rd-config-modal" open={!!edit} title={edit?.action === 'insert' ? '新增记录' : '编辑记录'} okText="保存" cancelText="取消" confirmLoading={mutating} onCancel={() => !mutating && setEdit(undefined)} onOk={() => edit && void mutate(edit.action, edit.token)}>
       <div className="rd-config-form-grid">{fields.filter(field => edit?.action === 'insert' ? field.canAdd || (bound(field) && field.isShow) : field.canEdit && (!bound(field) || field.isShow)).map(field => <label className="rd-config-field" key={field.fieldName}><span>{field.labelName}</span>{bound(field) ? <Input readOnly value={edit?.action === 'insert' ? result?.boundValues?.[field.fieldName] : String(edit?.values[field.fieldName] ?? '')} /> : field.dataType === 'BOOLEAN' ? <Switch checked={edit?.values[field.fieldName] === true || edit?.values[field.fieldName] === 1 || edit?.values[field.fieldName] === 'true'} onChange={value => setEdit(current => current && { ...current, values: { ...current.values, [field.fieldName]: value } })} /> : <SearchControl field={{ ...field, searchType: field.editType || '文本' }} value={edit?.values[field.fieldName]} onChange={value => setEdit(current => current && { ...current, values: { ...current.values, [field.fieldName]: value } })} />}</label>)}</div>
     </Modal>

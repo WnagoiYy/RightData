@@ -170,3 +170,16 @@ test('新建链接自动清理空白，重复时保留输入并提示', async ({
   expect(submitted.map(item=>item.duplicatePolicy)).toEqual(['prompt','prompt','allow']);
   expect(submitted[2]).toMatchObject({name:'测试链接',url:'https://example.com/report?a=1'});
 });
+
+test('普通用户可以打开他人在线链接但不能编辑或删除', async ({page}) => {
+  const control = await installNativeMock(page, {permissions:['resources.read'],menuIds:['page:online-links']});
+  const item = control.onlineLinks[0];
+  item.ownerId = 'someone-else';
+  item.ownerName = '其他用户';
+  await page.goto('/#online-links');
+  const row = page.getByRole('row').filter({hasText:item.name});
+  await expect(row).toBeVisible();
+  await expect(row.getByRole('button',{name:/编辑|删除/})).toHaveCount(0);
+  await row.getByRole('button',{name:/打\s*开/}).click();
+  await expect.poll(() => control.onlineLinkOpen).toMatchObject({id:item.id,url:item.url});
+});

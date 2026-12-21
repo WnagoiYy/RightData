@@ -157,6 +157,36 @@ test('报表字段列表固定页签和表头，结算月份选项可批量录�
     .toEqual([{field:'结算月份',op:'eq',value:'202603'}]);
 });
 
+test('切换关键词时只取消旧下拉查询，迟到结果不覆盖新选项', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const path = '/api/v1/resources/daily-report/execute';
+  let resume;
+  const delayed = new Promise(resolve => { resume = resolve; });
+  control.requestHandlers = new Map([[path, async ({ body }) => {
+    if (body.optionSearch === '旧') await delayed;
+    return { fields: [{ name: '地区' }], rows: body.optionField ? [{ 地区: body.optionSearch + '选项' }] : [], total: 1 };
+  }]]);
+  Object.assign(control.configs.get('daily-report').body, {
+    source: { datasetId: 'rights-db', table: '权益明细' }, canSearch: true,
+    fields: [{ fieldName: '地区', labelName: '地区', dataType: 'VARCHAR', searchType: '下拉选项(自动读取)', isShow: true }],
+  });
+  await page.goto('/#resource:daily-menu');
+  const combo = page.getByRole('combobox', { name: '地区', exact: true });
+  await combo.click();
+  try {
+    await combo.fill('旧');
+    const old = () => control.requests.find(r => r.path === path && r.body?.optionSearch === '旧');
+    await expect.poll(() => old()?.cancelId).toBeTruthy();
+    expect(old().body).not.toHaveProperty('signal');
+    await combo.fill('新');
+    await expect.poll(() => control.requests.some(r => r.command === 'cancel_query' && r.cancelId === old().cancelId)).toBe(true);
+    await expect(page.locator('.ant-select-item-option-content:visible').filter({ hasText: '新选项' })).toBeVisible();
+  } finally {
+    resume();
+  }
+  await expect(page.getByText('旧选项', { exact: true })).toHaveCount(0);
+});
+
 test('自动下拉按关键词加载，月份按六位账期筛选', async ({ page }) => {
   const control = await installNativeMock(page);
   const path = '/api/v1/resources/daily-report/execute';

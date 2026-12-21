@@ -7,21 +7,25 @@ import (
 )
 
 type ReportExportSpec struct {
-	ScopeHash  string         `json:"scopeHash,omitempty"`
-	ResourceID string         `json:"resourceId"`
-	Version    int64          `json:"version"`
-	Params     map[string]any `json:"params,omitempty"`
-	Filters    []Filter       `json:"filters,omitempty"`
-	OrderBy    []Order        `json:"orderBy,omitempty"`
+	ClientMaxBytes int64          `json:"clientMaxBytes,omitempty"`
+	ScopeHash      string         `json:"scopeHash,omitempty"`
+	ResourceID     string         `json:"resourceId"`
+	Version        int64          `json:"version"`
+	Params         map[string]any `json:"params,omitempty"`
+	Filters        []Filter       `json:"filters,omitempty"`
+	OrderBy        []Order        `json:"orderBy,omitempty"`
+	ClearSort      bool           `json:"clearSort,omitempty"`
 }
 
 type ResourceExportReq struct {
+	ClientMaxBytes int64 `json:"clientMaxBytes,omitempty"`
 	g.Meta         `path:"/api/v1/resources/{id}/export-jobs" method:"post" tags:"资源访问" summary:"按报表配置导出全部匹配记录"`
 	ID             string         `json:"id" in:"path" v:"required|length:1,100"`
 	Version        int64          `json:"version" v:"min:1"`
 	Params         map[string]any `json:"params,omitempty"`
 	Filters        []Filter       `json:"filters,omitempty"`
 	OrderBy        []Order        `json:"orderBy,omitempty"`
+	ClearSort      bool           `json:"clearSort,omitempty"`
 	IdempotencyKey string         `p:"Idempotency-Key" in:"header" json:"-"`
 }
 
@@ -76,10 +80,11 @@ func (a *App) reportExportSpec(ctx context.Context, request *ReportExportSpec, s
 	if err != nil {
 		return ExportJobSpec{}, err
 	}
-	orders, err := reportOrders(report, request.OrderBy)
+	orders, err := reportOrders(report, request.OrderBy, request.ClearSort)
 	if err != nil {
 		return ExportJobSpec{}, err
 	}
+	orders = stableReportOrders(orders, schema)
 	fields := []string{}
 	for _, field := range report.Fields {
 		if field.IsShow {
@@ -90,11 +95,11 @@ func (a *App) reportExportSpec(ctx context.Context, request *ReportExportSpec, s
 	if _, err = a.prepareQuery(query, schema, false); err != nil {
 		return ExportJobSpec{}, err
 	}
-	return ExportJobSpec{DatasetID: source.DatasetID, Table: source.Table, Fields: fields, Filters: filters, OrderBy: orders}, nil
+	return ExportJobSpec{ClientMaxBytes: request.ClientMaxBytes, DatasetID: source.DatasetID, Table: source.Table, Fields: fields, Filters: filters, OrderBy: orders}, nil
 }
 
 func (c *ResourceController) CreateExport(ctx context.Context, req *ResourceExportReq) (*CreateExportJobRes, error) {
-	request := ReportExportSpec{ResourceID: req.ID, Version: req.Version, Params: req.Params, Filters: req.Filters, OrderBy: req.OrderBy}
+	request := ReportExportSpec{ClientMaxBytes: req.ClientMaxBytes, ResourceID: req.ID, Version: req.Version, Params: req.Params, Filters: req.Filters, OrderBy: req.OrderBy, ClearSort: req.ClearSort}
 	spec, err := c.App.reportExportSpec(ctx, &request, true)
 	if err != nil {
 		return nil, err

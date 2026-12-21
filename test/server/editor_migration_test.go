@@ -331,6 +331,13 @@ func TestFilteredReportOrder(t *testing.T) {
 	editorMenu(t, a, "ordered-menu", "ordered-report", "report")
 	ctx := userContext(t, editorRoleUser(t, a, "menu:ordered-menu"))
 	c := &app.ResourceController{App: a}
+	unsorted, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "ordered-report", ClearSort: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unsorted.Rows) != 4 || unsorted.Rows[0]["amount"] != "10.25" {
+		t.Fatalf("cleared sort still applied report order: %#v", unsorted.Rows)
+	}
 	for i, expected := range []string{"30", "10.25", "20.5", "15"} {
 		page, err := c.Execute(ctx, &app.ResourceExecuteReq{ID: "ordered-report", Filters: []app.Filter{{Field: "amount", Op: "gte", Value: "10"}}, Limit: 1, Offset: i})
 		if err != nil {

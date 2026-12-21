@@ -69,12 +69,24 @@ export const api: Api = {
   },
   async rawRequest(path: string, options: RequestOptions = {}) {
     if (options.signal?.aborted) throw new DOMException('已取消', 'AbortError');
-    const response = await native<NativeResponse>('api_request', { request: {
-      method: options.method || 'GET', path, query: options.query, body: options.body,
-      idempotencyKey: options.idempotencyKey,
-    } });
-    if (options.signal?.aborted) throw new DOMException('已取消', 'AbortError');
-    return response;
+    const signal = options.signal;
+    const cancelId = signal && options.method === 'POST' && /^\/api\/v1\/resources\/(?:preview|[^/]+\/execute)$/.test(path)
+      ? crypto.randomUUID() : undefined;
+    const cancel = () => { void native('cancel_query', { cancelId }).catch(() => {}); };
+    if (cancelId) signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const response = await native<NativeResponse>('api_request', { cancelId, request: {
+        method: options.method || 'GET', path, query: options.query, body: options.body,
+        idempotencyKey: options.idempotencyKey,
+      } });
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+      return response;
+    } catch (error) {
+      if (signal?.aborted) throw new DOMException('已取消', 'AbortError');
+      throw error;
+    } finally {
+      if (cancelId) signal?.removeEventListener('abort', cancel);
+    }
   },
   async request<T>(path: string, options: RequestOptions = {}) {
     return unwrap<T>(await api.rawRequest(path, options));

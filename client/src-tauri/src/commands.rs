@@ -83,6 +83,31 @@ impl PreviewStore {
     }
 }
 
+type QueryKey = (String, String);
+
+#[derive(Default)]
+pub struct QueryCancellations(tokio::sync::Mutex<BTreeMap<QueryKey, tokio::sync::oneshot::Sender<()>>>);
+
+fn cancellable_query(method: &str, path: &str) -> bool {
+    method == "POST" && (path == "/api/v1/resources/preview"
+        || path.strip_prefix("/api/v1/resources/")
+            .and_then(|tail| tail.strip_suffix("/execute"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/')))
+}
+
+#[tauri::command]
+pub async fn cancel_query(
+    window: Webview,
+    pending: tauri::State<'_, QueryCancellations>,
+    cancel_id: String,
+) -> Result<()> {
+    require_trusted_window(&window)?;
+    if let Some(sender) = pending.0.lock().await.remove(&(window.label().to_owned(), cancel_id)) {
+        let _ = sender.send(());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn transport_get_state(
     window: Webview,
@@ -479,9 +504,29 @@ pub async fn api_request(
     previews: tauri::State<'_, PreviewStore>,
     screens: tauri::State<'_, ScreenManager>,
     request: ApiRequestInput,
+    pending: tauri::State<'_, QueryCancellations>,
+    cancel_id: Option<String>,
 ) -> Result<ApiResponse> {
     require_trusted_window(&window)?;
-    let result = state.webview_request(request).await;
+    let result = if let Some(id) = cancel_id.filter(|id| id.len() <= 64 && cancellable_query(&request.method, &request.path)) {
+        let key = (window.label().to_owned(), id);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        {
+            let mut queries = pending.0.lock().await;
+            if queries.contains_key(&key) {
+                return Err(TransportError::validation("duplicate_query", "查询标识重复"));
+            }
+            queries.insert(key.clone(), sender);
+        }
+        let result = tokio::select! {
+            response = state.webview_request(request) => response,
+            _ = receiver => return Err(TransportError::validation("canceled", "已取消查询")),
+        };
+        pending.0.lock().await.remove(&key);
+        result
+    } else {
+        state.webview_request(request).await
+    };
     state.refresh_service_status().await;
     if result
         .as_ref()

@@ -3,6 +3,8 @@ import { useEffect, useId, useRef } from 'react'
 import { errorMessage, jobStateText, parseJobProgress } from './data-utils'
 import type { DataApi, DataJob } from './types'
 
+export const excelDownloadLimit = 64 * 1024 * 1024
+
 export function ExcelExportNotice({ api, job, revision, name, fileName, onBusy, onCancel, onSettled, noticeKey }: {
   api: Pick<DataApi, 'readDownload' | 'saveFile' | 'recordExportEvent'>
   job?: DataJob | null
@@ -50,7 +52,7 @@ export function ExcelExportNotice({ api, job, revision, name, fileName, onBusy, 
     void (async () => {
       let outcome: 'success' | 'failed' | 'canceled' = 'success'
       try {
-        const bytes = await api.readDownload(`/api/v1/jobs/${encodeURIComponent(job.id)}/download`, 64 * 1024 * 1024)
+        const bytes = await api.readDownload(`/api/v1/jobs/${encodeURIComponent(job.id)}/download`, excelDownloadLimit)
         const { workbookBytes } = await import('./export-runtime')
         const workbook = await workbookBytes(bytes, name)
         if (onSettled && !mounted.current) return
