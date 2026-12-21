@@ -184,14 +184,53 @@ function importValue(value: unknown) {
   return time === '00:00:00' && !ms ? day : day + ' ' + time + (ms ? '.' + String(ms).padStart(3, '0') : '')
 }
 
-export function inferColumnType(values: unknown[]): string {
+// Parse calendar components directly. Local time zones must not shift a business date.
+function calendarValue(value: unknown): string | undefined {
+  const text = String(value).trim()
+  const parts = /^(\d{4})(\d{2})(\d{2})(?:(\d{2})(\d{2})(\d{2}))?$/.exec(text)
+    ?? /^(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{2}):(\d{2})(?::(\d{2})(\.\d{1,9})?)?)?$/.exec(
+      /^\d{4}\/\d{2}\/\d{2}/.test(text) ? text.replace(/\//g, '-') : text)
+  if (!parts) return
+  const [, y, m, d, hour, minute, second = '00', fraction = ''] = parts
+  const year = Number(y)
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const days = [0, 31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if (!year || !days[+m] || +d < 1 || +d > days[+m]) return
+  const date = [y, m, d].join('-')
+  if (!hour) return date
+  if (+hour > 23 || +minute > 59 || +second > 59) return
+  return date + ' ' + [hour, minute, second].join(':') + fraction
+}
+
+export function dateCell(value: unknown, type: string): string | null | undefined {
+  if (value == null || String(value).trim() === '') return null
+  const normalized = calendarValue(importValue(value))
+  if (!normalized) return undefined
+  if (type === 'DATE') return normalized.slice(0, 10)
+  return normalized.length === 10 ? normalized + ' 00:00:00' : normalized
+}
+
+export function inferColumnType(values: unknown[], name = ''): string {
   const nonEmpty = values.map(importValue).filter((value) => value !== null && value !== undefined && value !== '')
   if (!nonEmpty.length) return 'VARCHAR'
   if (nonEmpty.every((value) => typeof value === 'boolean' || /^(true|false)$/i.test(String(value)))) return 'BOOLEAN'
+  const identifier = /编号|编码|号码|单号|账号|帐号|工号|流水号|手机|电话|证件|身份证|(?:id|code|_no|number|phone|mobile)$/i.test(name.trim())
+    && !/^task_?id$/i.test(name.trim())
+  if (!identifier) {
+    const dates = nonEmpty.map(value => {
+      const text = String(value).trim()
+      if (/^\d+$/.test(text) && !/^(19|20|21)/.test(text)) return undefined
+      return calendarValue(text)
+    })
+    // A bad calendar day in a clearly named date column must not silently turn the column into BIGINT.
+    const dateField = /日期|时间|账期|date|time|^day$|^task_?id$/i.test(name)
+    const dateLike = dateField && dates.some(Boolean) && nonEmpty.every(value =>
+      /^(?:\d{8}(?:\d{6})?|\d{4}[-/]\d{2}[-/]\d{2}(?:[ T].+)?)$/.test(String(value).trim()))
+    if (dates.every(Boolean) || dateLike) return dates.some(d => d && d.length > 10) ? 'TIMESTAMP' : 'DATE'
+  }
+  if (nonEmpty.some(value => typeof value === 'string' && /^0\d+$/.test(value))) return 'VARCHAR'
   if (nonEmpty.every((value) => Number.isInteger(typeof value === 'number' ? value : Number(value)))) return 'BIGINT'
   if (nonEmpty.every((value) => !Number.isNaN(Number(value)))) return 'DOUBLE'
-  if (nonEmpty.every((value) => /^\d{4}-\d{2}-\d{2}$/.test(String(value)))) return 'DATE'
-  if (nonEmpty.every((value) => /^\d{4}-\d{2}-\d{2}(?:$|[T ]\d{2}:\d{2})/.test(String(value)))) return 'TIMESTAMP'
   return 'VARCHAR'
 }
 
@@ -217,9 +256,9 @@ export function normalizeParsedRows(name: string, sheetName: string, matrix: unk
   if (!rows.length) throw new Error('文件只有表头，没有数据行')
   const sample = rows.slice(0, 200)
   const inferredTypes = headers.map((_header, index) => {
-    const type = inferColumnType(sample.map((row) => row[index]))
+    const type = inferColumnType(sample.map((row) => row[index]), _header)
     // Do not truncate times that first occur beyond the inference sample.
-    if (type === 'DATE' && rows.some((row, i) => i >= sample.length && /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(String(row[index])))) {
+    if (type === 'DATE' && rows.some((row, i) => i >= sample.length && (calendarValue(row[index])?.length ?? 0) > 10)) {
       return 'TIMESTAMP'
     }
     return type
@@ -246,12 +285,23 @@ export function createImportCsv(parsed: ParsedDataFile, mappings: ImportMapping[
   }
   const positions = new Map(parsed.headers.map((header, index) => [header, index]))
   const sourceIndexes = selected.map((mapping) => positions.get(mapping.source) ?? -1)
+  const dateTypes = selected.map(m => /^(DATE|TIMESTAMP)$/i.test(m.dataType) ? m.dataType.toUpperCase() : '')
+  const invalidDates = new Map<string, { count: number; example: string }>()
   const parts: BlobPart[] = []
   const lines = [targets.map(csvValue).join(',')]
   const cells = new Array<string>(sourceIndexes.length)
   let length = lines[0].length
   for (const row of parsed.rows) {
-    for (let i = 0; i < sourceIndexes.length; i++) cells[i] = csvValue(row[sourceIndexes[i]])
+    for (let i = 0; i < sourceIndexes.length; i++) {
+      const raw = row[sourceIndexes[i]]
+      const value = dateTypes[i] ? dateCell(raw, dateTypes[i]) : raw
+      if (dateTypes[i] && value === undefined) {
+        const issue = invalidDates.get(targets[i]) ?? { count: 0, example: String(raw).slice(0, 48) }
+        issue.count++
+        invalidDates.set(targets[i], issue)
+      }
+      cells[i] = csvValue(value)
+    }
     const line = cells.join(',')
     length += line.length + 1
     lines.push(line)
@@ -263,6 +313,8 @@ export function createImportCsv(parsed: ParsedDataFile, mappings: ImportMapping[
       length = 0
     }
   }
+  if (invalidDates.size) throw new Error([...invalidDates].map(([name, issue]) =>
+    `字段「${name}」有 ${issue.count} 个无效日期，例如 ${issue.example}`).join('；'))
   if (lines.length > 1 || !parts.length) parts.push(lines.join('\n'))
   const baseName = parsed.name.replace(/\.[^.]+$/, '') || 'import'
   return new File(parts, `${baseName}.csv`, { type: 'application/vnd.rightdata.import+csv' })

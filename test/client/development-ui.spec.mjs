@@ -23,7 +23,7 @@ test('数据开发支持本地 SQL、十日补数及图标操作', async ({ page
       return q.job.sources[0].checkSql.includes('SELECT 0;')
         ? { ready: false, reason: '订单明细 · 第 1 条前置检查未通过，等待数据就绪' }
         : { ready: true, count: 2 };
-    if (q.action === 'preview') return { columns: ['编号'], rows: [{ 编号: '00123' }] };
+    if (q.action === 'preview') return { columns: ['编号','op_time','创建时间'], rows: [{ 编号: '00123', op_time: 20261220, 创建时间: '20261220153045' }] };
     if (q.action === 'components') return { version: '2.0.1', loaded: ['excel'], path: 'components' };
     return {};
   };
@@ -106,6 +106,8 @@ test('数据开发支持本地 SQL、十日补数及图标操作', async ({ page
   await button('解析测试').click();
   await expect(page.getByText('00123')).toBeVisible();
   expect(previews()[2].job.sources[0].type).toBe('file');
+  await expect(page.locator('.dev-preview')).toContainText('2026-12-20 15:30:45');
+  await expect(page.locator('.dev-preview').getByText('2026-12-20',{exact:true})).toBeVisible();
   await add('本地 SQL');
   await button('预览结果').click();
   await expect(page.getByText('00123')).toBeVisible();
@@ -350,4 +352,34 @@ test('任务监控切换今日记录和等待调度，只停止当前运行实�
   await dialog.getByRole('button', { name: /停\s*止/ }).click();
   await expect.poll(() => canceled).toBe('instance-1');
   await expect(dialog).toContainText('当前没有正在运行的采集任务');
+});
+
+test('按预览建表识别日期时间，已有表按列顺序转换', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const columns = ['op_time','创建时间','用户编号','月份'];
+  control.development = q => q.action === 'preview' ? {
+    columns, rows: [{ op_time: 20261220, 创建时间: '20261220153045', 用户编号: 20261220, 月份: 202612 }],
+  } : [];
+  const schema = ['BIGINT','TIMESTAMP','DATE','VARCHAR'].map((dataType,i) => ({ name: '目标'+i, dataType }));
+  control.requestHandlers = new Map([
+    ['/api/v1/datasets/rights-db/tables', () => ({ tables: ['old_table'] })],
+    ['/api/v1/datasets/rights-db/tables/old_table/schema', () => ({fields:schema})],
+  ]);
+  await page.goto('/#development');
+  await page.getByRole('button', { name: /新建任务/ }).click();
+  await page.getByLabel('目标数据库', {exact:true}).click();
+  await page.locator('.ant-select-item-option:visible').filter({hasText:'权益业务库'}).first().click();
+  const table = page.getByLabel('目标表',{exact:true});
+  await table.click();
+  await page.locator('.ant-select-item-option:visible').filter({hasText:'old_table'}).first().click();
+  await page.getByRole('button',{name:'测试查询',exact:true}).click();
+  const row = page.locator('.dev-preview .ant-table-row').first();
+  await expect(row.locator('td').first()).toHaveText('20261220');
+  await expect(row.locator('td').nth(2)).toHaveText('2026-12-20');
+  await table.fill('new_orders');
+  await table.press('Escape');
+  await page.getByRole('button',{name:'按预览建表'}).click();
+  await page.locator('.ant-popconfirm .ant-btn-primary').click();
+  await expect.poll(() => control.requests.find(r => r.path?.endsWith('/schema:mutate'))?.body.fields.map(f=>f.dataType))
+    .toEqual(['DATE','TIMESTAMP','BIGINT','BIGINT']);
 });

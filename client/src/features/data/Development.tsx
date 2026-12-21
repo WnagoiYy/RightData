@@ -1,4 +1,5 @@
 import { Channel } from '@tauri-apps/api/core';
+import { dateCell, inferColumnType } from './data-utils';
 import type { DataField } from './types';
 import { TaskLocation } from './TaskLocation';
 import { StringPicker } from '../../components/StringPicker';
@@ -243,7 +244,7 @@ function BackfillDialog({ tasks, day, close, refresh }: {
   </Modal>;
 }
 
-type Preview = { rows: Record<string, unknown>[]; columns: string[] };
+type Preview = { rows: Record<string, unknown>[]; columns: string[]; types?: string[] };
 type Option = { name: string; datasetId: string };
 const call = <T,>(action: string, options: object = {}) =>
   native<T>('development_command', { request: { action, ...options } });
@@ -1163,10 +1164,12 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       });
       if (previewTicket.current !== ticket) return;
       if (!output.columns?.length) output.columns = Object.keys(output.rows?.[0] ?? {});
-      setPreview(output);
+      const inferred = output.columns.map(name => inferColumnType(output.rows.map(row => row[name]), name));
+      setPreview({ ...output, types: inferred });
       if (!output.rows.length)
         notification.info({ title: '查询成功，结果为 0 行', placement: 'bottomRight' });
-      if (!j.datasetId || !j.table) return;
+      if (!j.datasetId || !j.table || (j.sql && !legacy)) return;
+      if (!schemaPath) return;
       let fields = targetFields;
       if (!fields.length) {
         const path =
@@ -1188,7 +1191,6 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         }
       }
       if (ticket !== previewTicket.current) return;
-      if (j.sql && !legacy) return;
       const written = [...output.columns];
       if (j.mode === 'partition' && j.addPeriod && j.periodField) written.push(j.periodField);
       if (written.length !== fields.length) {
@@ -1275,7 +1277,11 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         fields: [
           ...preview.columns,
           ...(j.mode === 'partition' && j.addPeriod ? [j.periodField] : []),
-        ].map((name) => ({ name, dataType: 'VARCHAR', nullable: true })),
+        ].map((name, index) => ({
+          name,
+          dataType: preview.types?.[index] ?? (j.periodFormat === 'iso' ? 'DATE' : 'BIGINT'),
+          nullable: true,
+        })),
       },
     });
     setTables([...tables, j.table]);
@@ -1568,11 +1574,18 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                 dataSource={preview.rows}
                 pagination={false}
                 scroll={{ x: Math.max(600, preview.columns.length * 150) }}
-                columns={preview.columns.map((k) => ({
+                columns={preview.columns.map((k, index) => ({
                   title: k,
                   dataIndex: k,
                   ellipsis: true,
-                  render: (v) => String(v ?? ''),
+                  render: (v) => {
+                    const type = schemaPath && (!j.sql || legacy)
+                      ? orderedTargets[index]?.dataType.toUpperCase()
+                      : preview.types?.[index];
+                    if (type !== 'DATE' && type !== 'TIMESTAMP') return String(v ?? '');
+                    const value = dateCell(v, type);
+                    return value === undefined ? <span title="无效日期" style={{ color: '#cf1322' }}>{String(v)}</span> : value ?? '';
+                  },
                 }))}
               />
             </div>
@@ -1786,7 +1799,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
               <>
                 <Space>
                   <strong>按顺序写入</strong>
-                  <Popconfirm title="按预览顺序创建文本字段表？" onConfirm={() => perform('create', create)}>
+                  <Popconfirm title="按预览字段和识别类型建表？" onConfirm={() => perform('create', create)}>
                     <Button disabled={!j.table || !j.datasetId || tables.includes(j.table)}>
                       按预览建表
                     </Button>
@@ -1799,6 +1812,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                       <Input
                         readOnly
                         value={schemaPath ? orderedTargets[index]?.name ?? '' : k}
+                        suffix={schemaPath ? undefined : preview.types?.[index]}
                         placeholder="无对应列"
                       />
                     </label>

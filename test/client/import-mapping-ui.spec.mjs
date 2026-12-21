@@ -170,3 +170,43 @@ test('新建表先选模式再选文件默认全选，更换文件不沿用旧�
   await expect(mapping.getByRole('switch', { checked: true })).toHaveCount(2);
   await expect(mapping.getByRole('textbox').first()).toHaveValue('code');
 });
+
+test('CSV 新建表预览自动区分日期、时间和业务编号', async ({ page }) => {
+  await installNativeMock(page, { menuIds: ['page:import'], permissions: ['data.read', 'data.write', 'schema.manage'] });
+  await page.goto('/#import');
+  await page.getByText('新建表导入', { exact: true }).click();
+  await upload(page, 'op_time,创建时间,订单编号,月份\n20240229,20261220153045,20261220,202612');
+  const table = page.locator('.rd-preview-table');
+  for (const text of ['2024-02-29', '2026-12-20 15:30:45', '20261220', '202612']) {
+    await expect(table.getByText(text,{exact:true})).toBeVisible();
+  }
+});
+
+test('已有表按目标类型预览并上传，非法日期阻止提交', async ({ page }) => {
+  await installNativeMock(page, { fields: ['DATE','BIGINT','VARCHAR','TIMESTAMP'].map((dataType, ordinal) => ({
+    name: '列' + ordinal, dataType, ordinal, nullable: true,
+  })) });
+  await page.addInitScript(() => {
+    const invoke = window.__TAURI_INTERNALS__.invoke;
+    window.__TAURI_INTERNALS__.invoke = async (command, args) => {
+      if (command === 'api_upload') {
+        const payload = new Uint8Array(args);
+        const offset = 4 + new DataView(payload.buffer).getUint32(0, true);
+        window.uploadText = new TextDecoder().decode(payload.subarray(offset));
+      }
+      return invoke(command, args);
+    };
+  });
+  await page.goto('/#import');
+  const csv = '列0,列1,列2,列3\n';
+  const submit = page.getByRole('button', { name: '提交导入任务' });
+  await upload(page, csv + '20260229,20261220,20261220,20261220101213');
+  await expect(page.getByText('4/4 个字段参与导入')).toBeVisible();
+  await submit.click();
+  await expect(page.getByText(/列0.*1 个无效日期.*20260229/)).toBeVisible();
+  expect(await page.evaluate(() => window.uploadText)).toBeUndefined();
+  await upload(page, csv + '20261220,20261220,20261220,20261220101213', 'ready.csv');
+  await expect(page.locator('.rd-preview-table').getByText('2026-12-20', {exact:true})).toBeVisible();
+  await submit.click();
+  await expect.poll(() => page.evaluate(() => window.uploadText)).toContain('2026-12-20,20261220,20261220,2026-12-20 10:12:13');
+});

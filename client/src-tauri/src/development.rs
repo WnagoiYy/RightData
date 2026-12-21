@@ -9,6 +9,8 @@ use std::{collections::HashSet, fs};
 mod components;
 #[path = "development_monitor.rs"]
 mod monitor;
+#[path = "development_dates.rs"]
+mod dates;
 #[path = "development_engine.rs"]
 pub(crate) mod engine;
 fn io_error(err: impl std::fmt::Display) -> crate::error::TransportError {
@@ -492,7 +494,7 @@ fn align_columns(data: &mut Value, job: &Value, schema: &Value) -> Result<()> {
         }
     }
     data["columns"] = json!(targets);
-    Ok(())
+    dates::convert(data, fields)
 }
 
 async fn counts(state: &AppState, job: &Value, days: &[time::Date]) -> Result<Value> {

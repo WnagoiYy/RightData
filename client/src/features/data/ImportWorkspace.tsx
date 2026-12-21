@@ -27,6 +27,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   DATA_TYPES,
+  dateCell,
   encodePath,
   errorMessage,
   formatBytes,
@@ -213,6 +214,11 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     }
   }
 
+  const effectiveMappings = useMemo(() => {
+    if (targetMode === 'create') return mappings
+    const types = new Map(targetFields.map(field => [field.name, field.dataType.toUpperCase()]))
+    return mappings.map(mapping => ({ ...mapping, dataType: types.get(mapping.target) ?? 'VARCHAR' }))
+  }, [mappings, targetMode, targetFields])
   const selectedMappings = useMemo(() => mappings.filter((mapping) => mapping.included && mapping.target), [mappings])
   const availableTargetNames = targetMode === 'create' ? selectedMappings.map((mapping) => mapping.target) : targetFields.map((field) => field.name)
 
@@ -238,7 +244,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     setSubmitting(true)
     let schemaOperation: ReturnType<typeof stableOperation> | undefined
     try {
-      const csv = await workbook.csv(parsed.sheetName, mappings)
+      const csv = await workbook.csv(parsed.sheetName, effectiveMappings)
       const fingerprint = csv.sha256
       let receipt = uploadCache.current?.fingerprint === fingerprint && usableUpload(uploadCache.current.receipt)
         ? uploadCache.current.receipt
@@ -329,14 +335,22 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
   ]
 
   const previewRows = useMemo(() => parsed?.rows.map((row, rowIndex) => ({ ...Object.fromEntries(row.map((value, index) => [String(index), value])), __rightdataClientRowKey: String(rowIndex) })) ?? [], [parsed])
-  const previewColumns = useMemo<ColumnsType<Record<string, unknown>>>(() => parsed?.headers.map((header, index) => ({
-    title: <span className="rd-column-heading"><b>{header}</b><small>{parsed.inferredTypes[index]}</small></span>,
-    dataIndex: String(index),
-    key: `${header}-${index}`,
-    width: 150,
-    ellipsis: true,
-    render: (value: unknown) => value == null ? <span className="rd-null">NULL</span> : formatCell(value),
-  })) ?? [], [parsed])
+  const previewColumns = useMemo<ColumnsType<Record<string, unknown>>>(() => parsed?.headers.map((header, index) => {
+    const mapping = effectiveMappings[index]
+    const type = mapping?.included && mapping.target ? mapping.dataType : parsed.inferredTypes[index]
+    return {
+      title: <span className="rd-column-heading"><b>{header}</b><small>{type}</small></span>,
+      dataIndex: String(index),
+      key: `${header}-${index}`,
+      width: 150,
+      ellipsis: true,
+      render: (value: unknown) => {
+        const converted = type === 'DATE' || type === 'TIMESTAMP' ? dateCell(value, type) : value
+        if (converted === undefined && value != null) return <span title="无效日期" style={{ color: '#cf1322' }}>{String(value)}</span>
+        return converted == null ? <span className="rd-null">NULL</span> : formatCell(converted)
+      },
+    }
+  }) ?? [], [parsed, effectiveMappings])
 
   if (!canWrite) {
     return <div className="rd-workspace rd-permission-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有数据写入权限" /></div>

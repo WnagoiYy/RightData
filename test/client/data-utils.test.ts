@@ -169,3 +169,29 @@ test('job progress accepts server objects and encoded JSON', () => {
   assert.deepEqual(parseJobProgress({ phase: 'complete', percent: 100 }), { phase: 'complete', percent: 100 })
   assert.deepEqual(parseJobProgress('{"phase":"running"}'), { phase: 'running', percent: undefined })
 })
+
+test('紧凑日期按实际目标类型写入，编号、月份与原值保留', async () => {
+  const parsed = normalizeParsedRows('dates.csv', 'sheet', [
+    ['op_time', '创建时间', '日期', '订单编号', 'user_id', '月份', '编号', '普通数字'],
+    [20240229, '20261220153045', '2026/12/20', 20261220, '20261220', 202612, '00123', 12345678],
+    [null, '2026-12-20 11:22:33', '', 20261221, '20261221', 202612, '00012', 12345679],
+  ])
+  assert.deepEqual(parsed.inferredTypes, ['DATE', 'TIMESTAMP', 'DATE', 'BIGINT', 'BIGINT', 'BIGINT', 'VARCHAR', 'BIGINT'])
+  const mappings = parsed.headers.map((source,i) => ({source,target:source,included:true,dataType:parsed.inferredTypes[i]}))
+  const csv = await createImportCsv(parsed, mappings).text()
+  assert.equal(csv.split('\n')[1], '2024-02-29,2026-12-20 15:30:45,2026-12-20,20261220,20261220,202612,00123,12345678')
+  assert.ok(csv.split('\n')[2].startsWith('\\N,2026-12-20 11:22:33,\\N,'))
+  mappings[0].dataType = 'BIGINT'
+  mappings[1].dataType = 'VARCHAR'
+  mappings[3].dataType = 'DATE'
+  assert.ok((await createImportCsv(parsed, mappings).text()).includes('20240229,20261220153045,2026-12-20,2026-12-20,'))
+})
+
+test('整批日期校验覆盖抽样之外的错误与时间', () => {
+  const mixed = normalizeParsedRows('mixed.csv','s', [['op_time'], [20261220], [20260230]])
+  assert.deepEqual(mixed.inferredTypes, ['DATE'])
+  assert.throws(() => createImportCsv(mixed,[{source:'op_time',target:'op_time',included:true,dataType:'DATE'}]), /无效日期.*20260230/)
+  const parsed = normalizeParsedRows('bad.csv','s', [['时间'], ...Array.from({length:200}, () => [20261220]), [20261220120000], [20260229], [20261220240000]])
+  assert.deepEqual(parsed.inferredTypes, ['TIMESTAMP'])
+  assert.throws(() => createImportCsv(parsed,[{source:'时间',target:'入库时间',included:true,dataType:'TIMESTAMP'}]), /入库时间.*2 个无效日期.*20260229/)
+})
