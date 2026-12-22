@@ -58,7 +58,7 @@ test('报表字段钻取通过目标资源授权端点并可返回', async ({ pa
   await page.getByRole('button', { name: '贵阳' }).click();
   await expect.poll(() => control.requests.some((item) => item.path === '/api/v1/resources/daily-board')).toBe(true);
   await expect.poll(() => control.requests.filter((item) => item.path === '/api/v1/resources/daily-board/execute').at(-1)?.body?.params).toEqual({ targetCity: '贵阳' });
-  await page.getByRole('button', { name: '返回' }).click();
+  await page.getByRole('button', { name: '返回', exact: true }).click();
   await expect(page.getByRole('button', { name: '贵阳' })).toBeVisible();
 });
 
@@ -82,4 +82,18 @@ test('旧版报表按当前页计算平均值，忽略空值', async ({ page }) 
   await expect(page.getByText('当前页平均：61,728,394,506,172,839.55元')).toBeVisible();
   await page.locator('.ant-pagination-item-2').click();
   await expect(page.getByText('当前页平均：0.10元')).toBeVisible();
+});
+
+test('查询定义报表的长表头保留最小字号、全名和排序', async ({ page }) => {
+  const label = '全省融合产品当月累计办理客户总数（含优选会员及其他融合客户）';
+  control.configs.get('daily-report').body.columns[3].title = label;
+  await page.setViewportSize({width: 980, height: 680});
+  await page.goto('/#resource:daily-menu');
+  const header = page.locator('.rd-report-runtime .ant-table-header th').filter({hasText:label});
+  await expect(header.locator('.rd-report-heading > span')).toHaveCSS('font-size', '10px');
+  await header.hover();
+  await expect(page.getByRole('tooltip')).toHaveText(label);
+  await expect(header).toHaveAttribute('aria-sort', 'descending');
+  await header.click();
+  await expect(header).not.toHaveAttribute('aria-sort', 'descending');
 });

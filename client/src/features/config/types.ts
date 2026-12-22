@@ -121,6 +121,7 @@ export type ReportMaintenance = {
 export type ReportBody = ResourcePolicy & {
   source?: ResourceSource
   fields?: ReportField[]
+  autoColumnWidth?: boolean
   canDownload?: boolean
   canSearch?: boolean
   canAdd?: boolean

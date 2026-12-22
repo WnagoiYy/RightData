@@ -1042,6 +1042,8 @@
 .app-content > .rd-report-view { overflow: hidden; min-height: 0; }
 .rd-config-runtime.rd-report-runtime { flex: 1; overflow: hidden; padding: 0; }
 .rd-report-runtime > .rd-config-data-surface { display: flex; flex: 1; min-height: 0; padding: 0; border: 0; background: transparent; }
+/* Keep the shared colgroup widths even when the result is narrower than the viewport. */
+.rd-report-runtime[data-auto-width="true"] :is(.ant-table-body, .ant-table-header) > table { min-width: 0 !important; }
 .rd-report-runtime .workspace-table { border-color: #e1eaf9; }
 .rd-report-runtime .workspace-table .ant-table { color: #354b7d; }
 .rd-report-runtime .workspace-table .ant-table-thead > tr > :is(th, td) {
@@ -1055,7 +1057,26 @@
   scrollbar-gutter: stable;
 }
 .rd-report-runtime .ant-table-thead .ant-table-column-title {
+  flex: 1 1 0;
   min-width: 0;
+  overflow: hidden;
+}
+.rd-report-runtime .ant-table-column-sorters { align-items: center; }
+.rd-report-runtime .rd-report-heading { display: block; text-align: center; }
+.rd-report-runtime .rd-report-heading > span {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  white-space: normal;
+  word-break: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  line-height: 17px;
+}
+.rd-report-runtime .ant-table-tbody > .ant-table-row > td {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;

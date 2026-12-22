@@ -40,6 +40,9 @@ export function WorkspaceTable<T extends object>({ scroll, ...props }: TableProp
     // to slowly shrink.
     const observer = new ResizeObserver(measure);
     observer.observe(element);
+    // A percentage column can wrap its heading without resizing the table region.
+    const reportHeader = element.closest('.rd-report-runtime') && element.querySelector('.ant-table-header');
+    if (reportHeader) observer.observe(reportHeader);
     measure();
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
   }, [pagination === false, pagination && pagination.total, pagination && pagination.pageSize, props.dataSource?.length, props.virtual]);

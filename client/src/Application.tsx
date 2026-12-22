@@ -134,13 +134,16 @@ const readRoute = () => { try { return decodeURIComponent(window.location.hash.s
 function MenuLabel({ children, code }: { children: string; code?: string }) {
   const ref = useRef<HTMLSpanElement>(null);
   const [open, setOpen] = useState(false);
+  const title = resourceLabel({ name: children, resourceCode: code });
   const toggle = (next: boolean) => {
     const label = ref.current;
     setOpen(next && !!label && label.scrollWidth > label.clientWidth && !label.closest('.ant-menu-inline-collapsed'));
   };
   return (
-    <Tooltip title={resourceLabel({ name: children, resourceCode: code })} placement="right" mouseEnterDelay={0.3} open={open} onOpenChange={toggle}>
-      <span ref={ref} className="side-menu-label" onClick={() => setOpen(false)}>{code && <span className="side-menu-code">[{code}]</span>}{children}</span>
+    <Tooltip title={title} placement="right" mouseEnterDelay={0.3} open={open} onOpenChange={toggle}>
+      <span ref={ref} className="side-menu-label rd-fit-label" data-label={title} onClick={() => setOpen(false)}>
+        <span>{code ? <><span className="side-menu-code">[{code}]</span><span className="side-menu-name"> {children}</span></> : children}</span>
+      </span>
     </Tooltip>
   );
 }
@@ -457,7 +460,7 @@ function Application() {
     const buildDynamic = (parentId = '', depth = 0): NonNullable<MenuProps['items']> => depth > 32 ? [] : (childrenByParent.get(parentId) || []).flatMap(menu => {
       const children = buildDynamic(menu.id, depth + 1);
       if (!children.length && !menu.resourceId) return [];
-      return [{ key: `resource:${menu.id}`, label: <MenuLabel code={menu.resourceCode}>{menu.name}</MenuLabel>, ...(menu.resourceId ? warm(`resource:${menu.id}`) : {}), icon: resourceIcon(menu), ...(children.length ? { children } : {}) }];
+      return [{ key: `resource:${menu.id}`, label: <MenuLabel code={menu.resourceCode}>{menu.name}</MenuLabel>, ...(menu.resourceId ? warm(`resource:${menu.id}`) : {}), icon: menu.resourceCode ? undefined : resourceIcon(menu), ...(children.length ? { children } : {}) }];
     });
     const items: NonNullable<MenuProps['items']> = [];
     if (menusLoaded && systemMenus !== undefined) {

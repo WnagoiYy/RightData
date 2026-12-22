@@ -1,5 +1,6 @@
+import { reportSizer } from './report-width'
 import { Failure } from '../../components/Feedback'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { App, Button, Empty, Input, message, Modal, Popconfirm, Space, Table } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import { WorkspaceTable } from '../../components/WorkspaceTable'
@@ -10,6 +11,36 @@ import { formatError } from './core'
 import { reportExportAvailability, reportExportColumns, reportExportFileName, reportXlsxBytes } from './report-export'
 import { compareCellValues, parameterDefaults, ResourceParameterBar, type RendererProps } from './resource-ui'
 import type { QueryResult, ReportBody, ReportColumn, ReportDrilldown, ReportField } from './types'
+
+// Only re-fit changed widths. Batch reads and writes across all visible headers.
+const headingWidths = new WeakMap<Element, number>()
+const headingObserver = new ResizeObserver(entries => {
+  let labels: HTMLElement[] = []
+  for (const { target, contentRect } of entries) {
+    const label = target.firstElementChild
+    if (!(label instanceof HTMLElement) || !contentRect.width || headingWidths.get(target) === contentRect.width) continue
+    headingWidths.set(target, contentRect.width)
+    labels.push(label)
+  }
+  for (let px = 13; px >= 10 && labels.length; px--) {
+    for (const label of labels) label.style.fontSize = px + 'px'
+    if (px > 10) labels = labels.filter(label => label.scrollHeight > label.clientHeight || label.scrollWidth > label.clientWidth)
+  }
+})
+
+export function ReportHeaderLabel({ label }: { label: string }) {
+  const ref = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    const node = ref.current
+    if (!node) return
+    headingObserver.observe(node)
+    return () => {
+      headingObserver.unobserve(node)
+      headingWidths.delete(node)
+    }
+  }, [label])
+  return <span ref={ref} className="rd-report-heading"><span>{label}</span></span>
+}
 
 type ExtendedQueryResult = QueryResult & { truncated?: boolean }
 type MutationAction = 'insert' | 'update'
@@ -259,14 +290,16 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
   const updateFields = maintenance?.writableFields.filter((field) => !maintenance.keyFields.includes(field)) ?? []
 
   const columns = useMemo<ColumnsType<Record<string, unknown>>>(() => {
+    const size = reportSizer(body.autoColumnWidth, [resource.id, body.definitionIds], result?.rows)
     const next: ColumnsType<Record<string, unknown>> = visibleColumns.map((column) => {
       const sortIndex = sorts.findIndex((sort) => sort.key === column.key)
       const drilldown: ReportDrilldown | undefined = drilldowns.find((item) => item.triggerField === column.key && item.targetResourceId)
       return {
-        title: column.title || column.key,
+        title: <ReportHeaderLabel label={column.title || column.key} />,
         dataIndex: column.key,
         key: column.key,
-        width: column.width || 140,
+        width: size(column.width || 140, column.key, column.title || column.key,
+          [column.format, column.decimals, column.unit], value => formattedCell(value, column), drilldown && onDrill ? 16 : 0),
         showSorterTooltip: { title: column.title || column.key },
         align: column.align,
         ellipsis: true,
@@ -290,7 +323,7 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
     return next
   // mutate is a function declaration and reads the dependencies listed here.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visibleColumns, sorts, drilldowns, onDrill, canWrite, maintenance, updateFields, result, edit, mutating])
+  }, [body.autoColumnWidth, body.definitionIds, resource.id, visibleColumns, sorts, drilldowns, onDrill, canWrite, maintenance, updateFields, result, edit, mutating])
 
   async function mutate(action: MutationAction | 'delete', row?: Record<string, unknown>) {
     if (!api || !maintenance || !canWrite || mutating) return
@@ -324,7 +357,7 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
 
   const fullResult = !!result && result.truncated !== true && result.rows.length === result.total
   const hasSummaries = visibleColumns.some((column) => column.summary)
-  return <div className="rd-config-runtime rd-report-runtime">
+  return <div className="rd-config-runtime rd-report-runtime" data-auto-width={body.autoColumnWidth !== false}>
     <ResourceParameterBar report parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} actions={<>{canWrite && maintenance?.allowInsert ? <Button onClick={() => setEdit({ action: 'insert', values: {} })}>新增记录</Button> : null}{body.canDownload !== false && <ReportExportButtons name={resource.name} result={result} configuredColumns={body.columns} />}</>} />
     <Failure error={error} retry={() => void query()} />
     <div className="rd-config-data-surface">

@@ -12,6 +12,9 @@ test('主内容区报表配置读取字段、保存能力并预览精确整数',
   await expect(page.getByRole('dialog')).toHaveCount(0);
   const name = editor.getByLabel('报表名称', { exact: true });
   await expect(name).toHaveValue('');
+  const autoWidth = editor.getByRole('switch', { name: '自适应列宽' });
+  await expect(autoWidth).toBeChecked();
+  await autoWidth.click();
   await expect(editor.getByRole('switch', { name: '启用', exact: true })).toBeChecked();
   await expect(editor.getByText('请选择编号系列')).toBeVisible();
   await editor.getByLabel('数据库连接', { exact: true }).click();
@@ -47,6 +50,7 @@ test('主内容区报表配置读取字段、保存能力并预览精确整数',
   await expect.poll(() => [...control.configs.values()].find(item => item.name === '迁移报表')?.version).toBe(1);
   await page.getByRole('button', { name: '留在当前页' }).click();
   const saved = [...control.configs.values()].find(item => item.name === '迁移报表');
+  expect(saved.body.autoColumnWidth).toBe(false);
   expect(saved.body.source).toEqual({ datasetId: 'rights-db', table: '权益明细' });
   expect(saved.body.fields.find(field => field.fieldName === '金额').canEdit).toBe(true);
   expect(saved.body.fields.find(field => field.fieldName === '地市').searchType).toBe('文本精确匹配');
@@ -155,11 +159,11 @@ test('新建报表切换数据表时只更新自动填写的名称', async ({ pa
 test('长表头省略并展示完整名称，缩放和横向滚动后仍与数据对齐', async ({ page }) => {
   await page.setViewportSize({ width: 1240, height: 720 });
   const control = await installNativeMock(page);
-  const labels = ['地市ID', '地市', '黔心系会员日新增', '黔心系会员月累计新增', '黔心系会员日退订',
+  const labels = ['地市ID', '地市', '黔心系会员日新增', '黔心系会员累计新增', '黔心系会员本月累计退订客户数及当日退订客户数合计',
     '黔心系会员月累计退订', '黔心系会员当日在订', '黔心系会员当月累计在订', '黔心系会员当月累计办理'];
   control.configs.get('daily-report').body = {
     enabled: true, definitionIds: [], source: { datasetId: 'rights-db', table: '权益明细' },
-    pageSize: 50, canSearch: true, canEdit: true, canDelete: true,
+    autoColumnWidth: false, pageSize: 50, canSearch: true, canEdit: true, canDelete: true,
     fields: labels.map((labelName, i) => ({
       fieldName: '列' + i, labelName, dataType: 'VARCHAR', isShow: true, align: 'left',
       width: i === 1 ? 12 : 140, widthUnit: i === 1 ? '%' : 'px', showType: '文本', searchType: '无',
@@ -184,11 +188,32 @@ test('长表头省略并展示完整名称，缩放和横向滚动后仍与数�
     }, checkWidths)).toBe(true);
   };
   await aligned();
-  const title = table.locator('.ant-table-column-title').nth(3);
+  const labelsInTable = table.locator('.rd-report-heading > span');
+  await expect(labelsInTable.nth(1)).toHaveCSS('font-size', '13px');
+  await expect(body.locator('.ant-table-row').first().locator('td').first()).toHaveCSS('font-size', '13px');
+  const title = labelsInTable.nth(4);
+  await expect(title).toHaveCSS('font-size', '10px');
   await expect(title).toHaveCSS('text-overflow', 'ellipsis');
-  expect(await title.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+  await expect(title).toHaveCSS('-webkit-line-clamp', '2');
+  expect(await title.evaluate(el => el.scrollHeight > el.clientHeight && el.clientHeight === 34)).toBe(true);
+  const fitted = labelsInTable.nth(7);
+  await expect(fitted).toHaveCSS('font-size', '13px');
+  const lines = el => {
+    const counts = new Map();
+    const range = document.createRange();
+    for (let i = 0; i < el.textContent.length; i++) {
+      range.setStart(el.firstChild, i);
+      range.setEnd(el.firstChild, i + 1);
+      const top = range.getBoundingClientRect().top;
+      counts.set(top, (counts.get(top) ?? 0) + 1);
+    }
+    return [...counts.values()];
+  };
+  expect(await fitted.evaluate(lines)).toEqual([6, 5]);
+  expect(await labelsInTable.nth(1).evaluate(lines)).toEqual([2]);
+  await table.locator('.ant-table-header').screenshot({ path: '../test/results/report-fit-header.png' });
   await title.hover();
-  await expect(page.getByRole('tooltip')).toHaveText(labels[3]);
+  await expect(page.getByRole('tooltip')).toHaveText(labels[4]);
   await page.mouse.move(0, 0);
   for (const width of [1240, 980]) {
     await page.setViewportSize({ width, height: 720 });
@@ -205,6 +230,26 @@ test('长表头省略并展示完整名称，缩放和横向滚动后仍与数�
   await page.setViewportSize({ width: 1920, height: 900 });
   await expect.poll(() => body.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
   await aligned(false);
+
+  control.configs.get('daily-report').body.autoColumnWidth = true;
+  control.configs.get('daily-report').body.fields[1].width = 8;
+  await page.setViewportSize({ width: 980, height: 720 });
+  await page.reload();
+  await expect(body.locator('.ant-table-row').first()).toBeVisible();
+  for (const width of [980, 1240, 1920]) {
+    await page.setViewportSize({ width, height: 720 });
+    await expect.poll(() => table.evaluate(root => {
+      const limit = Math.round(root.closest('.rd-config-data-surface').clientWidth * 0.08);
+      return root.querySelector('.ant-table-row').children[1].offsetWidth === Math.min(limit, 78);
+    })).toBe(true);
+    const end = await body.evaluate(el => {
+      el.scrollLeft = el.scrollWidth;
+      return el.scrollLeft;
+    });
+    if (width === 980) expect(end).toBeGreaterThan(0);
+    await expect.poll(() => table.locator('.ant-table-header').evaluate(el => el.scrollLeft)).toBe(end);
+    await aligned(false);
+  }
 });
 
 test('报表筛选恢复配置的多字段排序，手动排序仅在本次分页内保留', async ({page}) => {
@@ -249,4 +294,99 @@ test('报表筛选恢复配置的多字段排序，手动排序仅在本次分�
     .toMatchObject({orderBy:[],clearSort:true});
   await table.getByRole('button',{name:'查询',exact:true}).click();
   await expect.poll(query).toMatchObject({orderBy:defaults,clearSort:false,offset:0});
+});
+
+test('自适应列宽按上限对齐，翻页和刷新复用，独立会话重新计算', async ({ page, context }) => {
+  const control = await installNativeMock(page);
+  const labels = ['统计日期', '省份', '活跃率', '当月截至当日累计客户数量'];
+  const report = control.configs.get('daily-report');
+  report.body = {
+    definitionIds: [], source: { datasetId: 'rights-db', table: '权益明细' },
+    pageSize: 50, canEdit: true, canDelete: true,
+    fields: labels.map((labelName, i) => ({
+      fieldName: labelName, labelName, dataType: 'VARCHAR', isShow: true, align: 'left',
+      width: i === 3 ? 110 : 140, widthUnit: 'px', showType: '文本', searchType: '无',
+    })),
+  };
+  control.rows = Array.from({length: 50}, () => ({统计日期:'2026-12-21', 省份:'贵州', 活跃率:'4.2', 当月截至当日累计客户数量:'12345678'}));
+  control.queryTotal = 51;
+  await page.addInitScript(() => {
+    window.probes = 0;
+    const measure = CanvasRenderingContext2D.prototype.measureText;
+    CanvasRenderingContext2D.prototype.measureText = function(text) {
+      if (text === '省份') window.probes++;
+      return measure.call(this, text);
+    };
+  });
+  await page.goto('/#resource:daily-menu');
+  const root = page.locator('.rd-report-runtime .workspace-table');
+  const bounds = () => root.evaluate(el => {
+    const edges = list => Array.from(list, node => {
+      const {left,right} = node.getBoundingClientRect();
+      return [left,right];
+    });
+    const head = edges(el.querySelectorAll('.ant-table-header th:not(.ant-table-cell-scrollbar)'));
+    const data = edges(el.querySelector('.ant-table-row')?.children || []);
+    return { aligned: data.length === 5 && head.length === 5 && head.every(([l,r],i) =>
+      Math.abs(l-data[i][0]) < 1 && Math.abs(r-data[i][1]) < 1), widths:data.map(([l,r]) => Math.round(r-l)) };
+  });
+  await expect(root.getByText('贵州').first()).toBeVisible();
+  await expect.poll(bounds).toMatchObject({aligned:true, widths:[expect.any(Number),expect.any(Number),expect.any(Number),110,120]});
+  const initial = await bounds();
+  const headerHeight = () => root.locator('.ant-table-header').evaluate(el => el.offsetHeight);
+  const initialHeight = await headerHeight();
+  const longTitle = root.locator('.rd-report-heading > span').nth(3);
+  await expect(longTitle).toHaveCSS('-webkit-line-clamp', '2');
+  expect(await longTitle.evaluate(el => el.clientHeight)).toBe(34);
+  console.log('自适应列宽', initial);
+  expect(initial.widths[1]).toBeLessThan(110);
+  expect(initial.widths[0]).toBeLessThanOrEqual(140);
+  expect(await page.evaluate(() => window.probes)).toBe(1);
+  control.rows = [{...control.rows[0], 省份:'很长很长的省份名称用于翻页测试'}];
+  await root.locator('.ant-pagination-next').click();
+  await expect(root.getByText(control.rows[0].省份)).toBeVisible();
+  await expect.poll(bounds).toEqual(initial);
+  expect(await headerHeight()).toBe(initialHeight);
+  const province = root.locator('.ant-table-row').first().locator('td').nth(1);
+  await expect(province).toHaveCSS('white-space', 'nowrap');
+  expect(await province.evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
+  expect(await page.evaluate(() => window.probes)).toBe(1);
+  await page.reload();
+  await expect(root.getByText(control.rows[0].省份)).toBeVisible();
+  await expect.poll(bounds).toEqual(initial);
+  expect(await page.evaluate(() => window.probes)).toBe(0);
+  const fresh = await context.newPage();
+  const mock = await installNativeMock(fresh);
+  mock.configs.get('daily-report').body = report.body;
+  mock.rows = control.rows;
+  await fresh.goto('/#resource:daily-menu');
+  await expect.poll(() => fresh.locator('.rd-report-runtime .ant-table-row').first().locator('td').nth(1).evaluate(el => el.offsetWidth)).toBe(140);
+  await fresh.close();
+});
+
+test('自适应列宽性能采样与缓存命中', async ({ page }) => {
+  await installNativeMock(page);
+  await page.goto('/');
+  const timing = await page.evaluate(async () => {
+    const { reportSizer } = await import('/src/features/config/report-width.ts');
+    const keys = Array.from({length:50}, (_, i) => '测试指标' + i);
+    const rows = Array.from({length:100}, (_, i) => Object.fromEntries(keys.map(k => [k, k + i])));
+    let count = 0;
+    const sample = id => {
+      const start = performance.now();
+      const size = reportSizer(true, id, rows);
+      for (const k of keys) size(140,k,k,'文本',v => { count++; return String(v); });
+      return performance.now()-start;
+    };
+    const cold = [], warm = [];
+    for (let i=0; i<11; i++) {
+      cold.push(sample(i));
+      const start = performance.now();
+      for (let j=0; j<100; j++) sample(i);
+      warm.push((performance.now()-start)/100);
+    }
+    return {count, coldMs:cold.sort((a,b)=>a-b)[5], warmMs:warm.sort((a,b)=>a-b)[5]};
+  });
+  console.log('50 列各抽样 50 行，11 轮中位数', timing);
+  expect(timing.count).toBe(11*50*50);
 });

@@ -79,11 +79,57 @@ button.brand:disabled { cursor:default; }
 .ant-menu-sub .side-menu-icon.ant-menu-item-icon + .ant-menu-title-content { margin-inline-start: 6px; }
 .ant-menu .ant-menu-item-selected > .side-menu-icon,
 .ant-menu .ant-menu-submenu-selected > .ant-menu-submenu-title > .side-menu-icon { color: #2f6bff; }
-.side-menu-code { color: var(--rd-muted); font-variant-numeric: tabular-nums; margin-inline-end: 4px; }
+.side-menu-code { color: var(--rd-muted); font-variant-numeric: tabular-nums; }
 .resource-search-results { margin-top: 8px; max-height: 50dvh; overflow: auto; }
 .resource-search-results button { display: block; width: 100%; text-align: left; color: var(--rd-text); background: transparent; border: 0; padding: 8px; font: inherit; cursor: pointer; overflow-wrap: anywhere; }
 .resource-search-results button:hover, .resource-search-results button:focus-visible { background: #eaf1ff; color: #2563eb; }
-.side-menu-label { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.rd-fit-label {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+@supports (text-fit: shrink calc(100% * (10px / 1em))) and (container-type: scroll-state) {
+  .rd-fit-label {
+    --rd-fit-min: 10px;
+    position: relative;
+    container: fit-label / scroll-state;
+    line-height: 1lh;
+    text-overflow: clip;
+  }
+  /* Chromium reserves ellipsis width before fitting. Keep a stable minimum-size overflow
+     probe so clipping the visible label never changes the query's result. */
+  .rd-fit-label::before {
+    content: attr(data-label);
+    position: absolute;
+    left: 0;
+    visibility: hidden;
+    font-size: var(--rd-fit-min);
+  }
+  .rd-fit-label > span {
+    display: block;
+    text-fit: shrink calc(100% * (var(--rd-fit-min) / 1em));
+  }
+  @container fit-label scroll-state(scrollable: right) {
+    .rd-fit-label > span {
+      text-fit: none;
+      font-size: var(--rd-fit-min);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+  }
+}
+.side-menu.ant-menu-inline-collapsed > .ant-menu-item:has(.side-menu-code) {
+  padding-inline: 0;
+  justify-content: center;
+}
+.side-menu.ant-menu-inline-collapsed > .ant-menu-item:has(.side-menu-code) > .ant-menu-title-content {
+  width: auto;
+  opacity: 1;
+  text-align: center;
+}
+.side-menu.ant-menu-inline-collapsed .side-menu-code { font-size: 12px; }
+.side-menu.ant-menu-inline-collapsed .side-menu-name { display: none; }
 .side-menu.ant-menu-inline-collapsed .ant-menu-item-group-title { padding-inline: 0; font-size: 0; height: 12px; }
 .header-menu-toggle { width: 34px; height: 34px; flex-shrink: 0; font-size: 16px; }
 .main-layout { min-width: 0; min-height: 0; height: 100%; }

@@ -1,3 +1,4 @@
+import { reportSizer } from './report-width'
 import { useEventCallback } from '../../lib/use-event-callback'
 import { Failure } from '../../components/Feedback'
 import { ReportFullExport } from './ReportFullExport'
@@ -8,7 +9,7 @@ import dayjs from 'dayjs'
 import { stableOperation, settleOperation } from '../data/data-utils'
 import { formatError } from './core'
 import { formatReportValue, reportColumnWidth } from './report-format'
-import { pageSum, ReportExportButtons } from './ReportRenderer'
+import { pageSum, ReportExportButtons, ReportHeaderLabel } from './ReportRenderer'
 import { ReportFilterBar } from './ReportFilterBar'
 import type { RendererProps } from './resource-ui'
 import { WorkspaceTable } from '../../components/WorkspaceTable'
@@ -199,9 +200,13 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const canEdit = body.canEdit && fields.some(field => field.canEdit && !bound(field))
   // Draft filter and edit values do not change the last submitted result.
   const table = useMemo(() => {
+    const size = reportSizer(body.autoColumnWidth, [resource.id, body.source], result?.rows)
     const columns: ColumnsType<Record<string, unknown>> = visible.map(field => ({
-      key: field.fieldName, dataIndex: field.fieldName, title: field.labelName, align: field.align,
-      width: Math.round(reportColumnWidth(field, availableWidth)), ellipsis: true,
+      key: field.fieldName, dataIndex: field.fieldName, title: <ReportHeaderLabel label={field.labelName} />, align: field.align,
+      width: size(Math.round(reportColumnWidth(field, availableWidth)), field.fieldName, field.labelName,
+        [field.dataType, field.showType, field.unitFormat],
+        value => field.showType === '复选' ? '' : field.showType === '标签' ? String(value ?? '') : formatReportValue(value, field),
+        (field.showType === '标签' ? 24 : 0) + (canDrill && field.drillDownField ? 16 : 0)), ellipsis: true,
       showSorterTooltip: { title: field.labelName, placement: 'bottom' },
       sorter: true, sortOrder: sorts?.find(sort => sort.field === field.fieldName)?.direction === 'asc' ? 'ascend' : sorts?.find(sort => sort.field === field.fieldName)?.direction === 'desc' ? 'descend' : null,
       render: (value, _row, index) => {
@@ -217,8 +222,8 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
         if (extra.action === 'paginate') { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50) }
         else if (extra.action === 'sort') { setPage(1); setSorts((Array.isArray(sorter) ? sorter : [sorter]).filter(item => item.order).map(item => ({ field: String(item.field), direction: item.order === 'ascend' ? 'asc' : 'desc' }))) }
       }} summary={currentRows => body.useSummary && currentRows.length > 0 && visible.some(field => field.canSummary) ? <Table.Summary.Row>{visible.map((field, index) => <Table.Summary.Cell key={field.fieldName} index={index}>{field.canSummary ? `合计：${pageSum(currentRows, field)}` : ''}</Table.Summary.Cell>)}{columns.length > visible.length && <Table.Summary.Cell index={visible.length} />}</Table.Summary.Row> : null} /></div>
-  }, [body, availableWidth, sorts, result, loading, page, pageSize, canWrite, canEdit, canDrill, mutating, mutate, drill])
-  return <div className="rd-config-runtime rd-report-runtime">
+  }, [body, resource.id, availableWidth, sorts, result, loading, page, pageSize, canWrite, canEdit, canDrill, mutating, mutate, drill])
+  return <div className="rd-config-runtime rd-report-runtime" data-auto-width={body.autoColumnWidth !== false}>
     <ReportFilterBar fields={searchFields.map(field => ({
       key: field.fieldName,
       label: field.labelName,

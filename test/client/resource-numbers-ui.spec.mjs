@@ -53,3 +53,51 @@ test('普通用户无法通过地址打开平台管理页面', async ({page}) =>
     await expect(page.getByText('平台管理')).toHaveCount(0);
   }
 });
+
+test('编号菜单隐藏图标并缩小名称，超长时省略并悬停显示全名', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const menu = control.configs.get('daily-menu');
+  menu.name = '本省外渠办理客户数日报表';
+  menu.body.resourceCode = 'E01';
+  const long = control.configs.get('board-menu');
+  long.name = '本省电渠办理客户数每日统计明细及当月累计新增和退订客户数汇总看板';
+  long.body.resourceCode = 'K02';
+  const folder = control.configs.get('screen-menu');
+  folder.name = '电渠报表';
+  folder.body = { enabled: true, parentId: '', order: 2 };
+  long.body.parentId = folder.id;
+  control.configs.set('child-menu', { ...menu, id: 'child-menu', name: '本省电渠办理客户数日统计', body: { ...menu.body, resourceCode: 'E02', parentId: folder.id } });
+  await page.goto('/#overview');
+  const sidebar = page.locator('.app-sider');
+  const item = code => sidebar.locator('.ant-menu-item').filter({hasText:code});
+  const first = item('[E01]');
+  await expect(first).toBeVisible();
+  await expect(first.locator('.side-menu-icon')).toHaveCount(0);
+  await expect(item('权益日报').locator('.side-menu-icon')).toBeVisible();
+  const fit = first.locator('.side-menu-label');
+  await expect.poll(() => fit.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  const size = await first.locator('.side-menu-name').evaluate(el => {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    return range.getBoundingClientRect().width / el.textContent.trim().length;
+  });
+  expect(size).toBeLessThan(13);
+  expect(size).toBeGreaterThanOrEqual(9.99);
+  const group = sidebar.locator('.ant-menu-submenu-title').filter({hasText:folder.name});
+  if (!await item('[K02]').isVisible()) await group.click();
+  await expect(item('[E02]').locator('.side-menu-icon')).toHaveCount(0);
+  await expect(item('[E02]').locator('.side-menu-name')).toBeVisible();
+  await sidebar.screenshot({path:'../test/results/sidebar-fit.png', animations:'disabled'});
+  const clipped = item('[K02]').locator('.side-menu-label > span');
+  await expect(clipped).toHaveCSS('font-size','10px');
+  await expect(clipped).toHaveCSS('text-overflow','ellipsis');
+  await clipped.hover();
+  await expect(page.getByRole('tooltip')).toHaveText('[K02] ' + long.name);
+  await page.mouse.move(300, 10);
+  await page.getByRole('button',{name:'收起菜单'}).click();
+  await expect(first.locator('.side-menu-code')).toBeVisible();
+  await expect(first.locator('.side-menu-name')).toBeHidden();
+  await expect(first.locator('.ant-menu-title-content')).toHaveCSS('opacity', '1');
+  await first.click();
+  await expect(page).toHaveURL(/#resource(%3A|:)daily-menu$/);
+});
