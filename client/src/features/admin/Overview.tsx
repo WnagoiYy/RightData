@@ -20,7 +20,7 @@ const types = {
 type Day = { date: string; users: number; reports: number };
 type Release = { resourceCode?: string; kind: keyof typeof types; name: string; publishedAt: string; menuId?: string; screenId?: string };
 type Snapshot = { counts: Record<typeof metrics[number][0], number>; days: Day[]; items: Release[] };
-type Props = { api: Api; menus: DynamicMenu[]; preparePage: (route: string) => void; reserveAssistantSpace?: boolean; navigate: (route: string) => void; openScreen: (id: string) => void };
+type Props = { api: Api; menus: DynamicMenu[]; preparePage: (route: string) => void; navigate: (route: string) => void; openScreen: (id: string) => void };
 
 function Trend({ days, metric }: { days: Day[]; metric: 'users' | 'reports' }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -75,7 +75,7 @@ function Trend({ days, metric }: { days: Day[]; metric: 'users' | 'reports' }) {
   </div>;
 }
 
-export function Overview({ api, menus, navigate, preparePage, openScreen, reserveAssistantSpace }: Props) {
+export function Overview({ api, menus, navigate, preparePage, openScreen }: Props) {
   const { message } = App.useApp();
   const visible = usePageVisible();
   const [revision, setRevision] = useState(0);
@@ -110,7 +110,7 @@ export function Overview({ api, menus, navigate, preparePage, openScreen, reserv
     navigate('resource:' + menuId);
   }
 
-  return <div className="workspace-stack overview-workspace" data-assistant={reserveAssistantSpace}>
+  return <div className="workspace-stack overview-workspace">
     <Failure error={error} retry={reload} />
     <div className="ov-metrics">{metrics.map(([key, label, Icon]) =>
       <div key={key} className="ov-card ov-stat"><Icon /><div>{label}<strong>{data?.counts[key]?.toLocaleString('zh-CN') ?? '—'}</strong></div></div>)}

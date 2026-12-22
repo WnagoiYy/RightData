@@ -1,4 +1,4 @@
-import { reportSizer } from './report-width'
+import { reportSizer, useReportViewport } from './report-width'
 import { Failure } from '../../components/Feedback'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { App, Button, Empty, Input, message, Modal, Popconfirm, Space, Table } from 'antd'
@@ -246,10 +246,10 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
   const canWrite = !preview && !!api && !!maintenance && maintenance.definitionId === definitionId
     && maintenance.keyFields.length > 0 && (permissions?.includes('*') || permissions?.includes('data.write'))
 
-  const query = useCallback(async () => {
+  const query = useCallback(async (manual = false) => {
     if (!definitionId) return
     const sequence = ++querySequence.current
-    setQuerying(true); setError('')
+    setQuerying(manual); setError('')
     try {
       const next = await execute(definitionId, mappedQueryParams(params, body.parameterBindings))
       if (sequence === querySequence.current) setResult(next)
@@ -289,8 +289,9 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
   const drilldowns = body.drilldowns ?? []
   const updateFields = maintenance?.writableFields.filter((field) => !maintenance.keyFields.includes(field)) ?? []
 
+  const { surface, bodyWidth } = useReportViewport(body.autoColumnWidth !== false, !!result)
   const columns = useMemo<ColumnsType<Record<string, unknown>>>(() => {
-    const size = reportSizer(body.autoColumnWidth, [resource.id, body.definitionIds], result?.rows)
+    const { size, fill } = reportSizer(body.autoColumnWidth, [resource.id, body.definitionIds], result?.rows)
     const next: ColumnsType<Record<string, unknown>> = visibleColumns.map((column) => {
       const sortIndex = sorts.findIndex((sort) => sort.key === column.key)
       const drilldown: ReportDrilldown | undefined = drilldowns.find((item) => item.triggerField === column.key && item.targetResourceId)
@@ -320,10 +321,11 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
         {maintenance.allowDelete ? <Popconfirm title="删除这条记录？" okText="删除" cancelText="取消" onConfirm={() => void mutate('delete', row)}><Button danger type="link" size="small" disabled={!rowFilter(row, maintenance.keyFields)}>删除</Button></Popconfirm> : null}
       </Space>,
     })
+    fill(next, bodyWidth)
     return next
   // mutate is a function declaration and reads the dependencies listed here.
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [body.autoColumnWidth, body.definitionIds, resource.id, visibleColumns, sorts, drilldowns, onDrill, canWrite, maintenance, updateFields, result, edit, mutating])
+  }, [bodyWidth, body.autoColumnWidth, body.definitionIds, resource.id, visibleColumns, sorts, drilldowns, onDrill, canWrite, maintenance, updateFields, result, edit, mutating])
 
   async function mutate(action: MutationAction | 'delete', row?: Record<string, unknown>) {
     if (!api || !maintenance || !canWrite || mutating) return
@@ -358,9 +360,9 @@ export function ReportRenderer({ resource, body, params, onParamsChange, execute
   const fullResult = !!result && result.truncated !== true && result.rows.length === result.total
   const hasSummaries = visibleColumns.some((column) => column.summary)
   return <div className="rd-config-runtime rd-report-runtime" data-auto-width={body.autoColumnWidth !== false}>
-    <ResourceParameterBar report parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query()} loading={querying} actions={<>{canWrite && maintenance?.allowInsert ? <Button onClick={() => setEdit({ action: 'insert', values: {} })}>新增记录</Button> : null}{body.canDownload !== false && <ReportExportButtons name={resource.name} result={result} configuredColumns={body.columns} />}</>} />
+    <ResourceParameterBar report parameters={body.parameters ?? []} value={params} onChange={onParamsChange} onSubmit={() => void query(true)} loading={querying} actions={<>{canWrite && maintenance?.allowInsert ? <Button onClick={() => setEdit({ action: 'insert', values: {} })}>新增记录</Button> : null}{body.canDownload !== false && <ReportExportButtons name={resource.name} result={result} configuredColumns={body.columns} />}</>} />
     <Failure error={error} retry={() => void query()} />
-    <div className="rd-config-data-surface">
+    <div className="rd-config-data-surface" ref={surface}>
       {!result ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="执行查询后显示数据" /> : <WorkspaceTable
         size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result.rows}
         pagination={{ pageSize: Math.max(1, body.pageSize ?? 20), hideOnSinglePage: true, showSizeChanger: false, showTotal: (total) => `共 ${total} 条` }} tableLayout="fixed" scroll={{ x: columns.reduce((total, column) => total + Number(column.width), 0) }}

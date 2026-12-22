@@ -20,7 +20,9 @@ export function WorkspaceTable<T extends object>({ scroll, ...props }: TableProp
         if (!available || !element.clientWidth) return;
         const header = element.querySelector('.ant-table-header')?.getBoundingClientRect().height ?? 40;
         const pagination = element.querySelector('.ant-table-pagination');
-        const pager = pagination ? pagination.getBoundingClientRect().height + 32 : 0;
+        const pagerStyle = pagination && getComputedStyle(pagination);
+        const pager = pagination && pagerStyle ? pagination.getBoundingClientRect().height
+          + parseFloat(pagerStyle.marginTop) + parseFloat(pagerStyle.marginBottom) : 0;
         const body = element.querySelector('.ant-table-body, .ant-table-tbody-virtual-holder');
         const width = body?.clientWidth ?? element.clientWidth;
         if (body) {

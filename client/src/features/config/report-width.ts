@@ -1,3 +1,48 @@
+import { useLayoutEffect, useRef, useState } from 'react'
+
+export function useReportViewport(enabled: boolean, mounted = true) {
+  const surface = useRef<HTMLDivElement>(null)
+  const [viewport, setViewport] = useState({ availableWidth: 0, bodyWidth: 0 })
+  useLayoutEffect(() => {
+    const root = surface.current
+    const body = root?.querySelector('.ant-table-body')
+    if (!enabled || !mounted || !root || !body) return
+    const measure = () => {
+      const availableWidth = root.clientWidth
+      const bodyWidth = body.clientWidth
+      if (!bodyWidth) return
+      setViewport(old => old.availableWidth === availableWidth && old.bodyWidth === bodyWidth
+        ? old : { availableWidth, bodyWidth })
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(body)
+    measure()
+    return () => observer.disconnect()
+  }, [enabled, mounted])
+  return { surface, ...viewport }
+}
+
+// Distribute cumulative shares so integer rounding never adds a horizontal scrollbar.
+export function distributeWidths(base: number[], natural: number[], available: number) {
+  const sum = (values: number[]) => values.reduce((a, b) => a + b, 0)
+  const spare = available - sum(base)
+  if (spare <= 0 || !base.length) return base
+  const deficits = natural.map((width, i) => Math.max(0, width - base[i]))
+  const needed = sum(deficits)
+  const weights = spare < needed ? deficits : natural
+  const total = sum(weights)
+  const amount = spare < needed ? spare : spare - needed
+  let cumulative = 0
+  let allocated = 0
+  return base.map((width, i) => {
+    cumulative += weights[i]
+    const target = Math.round(amount * cumulative / total)
+    const share = target - allocated
+    allocated = target
+    return width + (spare < needed ? 0 : deficits[i]) + share
+  })
+}
+
 // Cache natural widths only. A percentage limit is resolved again on resize.
 const widths = new Map<string, number>()
 let pen: CanvasRenderingContext2D | null | undefined
@@ -5,8 +50,10 @@ let family: string
 
 export function reportSizer(enabled: boolean | undefined, report: unknown, rows?: Record<string, unknown>[]) {
   const prefix = 'rd:report-width:2:' + JSON.stringify(report) + ':'
-  return (maximum: number, field: string, title: string, format: unknown, display: (value: unknown) => string, extra = 0) => {
+  const naturalWidths: number[] = []
+  const size = (maximum: number, field: string, title: string, format: unknown, display: (value: unknown) => string, extra = 0) => {
     if (enabled === false) return maximum
+    const index = naturalWidths.push(maximum) - 1
     const key = prefix + JSON.stringify([field, title, format, extra])
     let natural = widths.get(key)
     if (!natural) {
@@ -37,6 +84,17 @@ export function reportSizer(enabled: boolean | undefined, report: unknown, rows?
       }
       widths.set(key, natural)
     }
+    naturalWidths[index] = natural
     return Math.min(maximum, natural)
   }
+  const fill = (columns: { width?: number | string }[], bodyWidth: number) => {
+    if (!naturalWidths.length || !bodyWidth) return
+    // Trailing action columns are fixed and never participate in distribution.
+    const count = naturalWidths.length
+    const reserved = columns.slice(count).reduce((sum, col) => sum + Number(col.width), 0)
+    const base = columns.slice(0, count).map(col => Number(col.width))
+    const fitted = distributeWidths(base, naturalWidths, bodyWidth - reserved)
+    fitted.forEach((width, i) => { columns[i].width = width })
+  }
+  return { size, fill }
 }

@@ -101,6 +101,7 @@ export async function installNativeMock(page, options = {}) {
   await page.exposeFunction('__rightdataTestNative', async (command, args) => {
     const input = args?.request || args?.input || {};
     control.requests.push({ command, ...input, ...(args?.cancelId ? { cancelId: args.cancelId } : {}) });
+    if (control.reportGate && input?.path?.endsWith('/execute')) await control.reportGate;
     if (command === 'cancel_query') return { ok: true, value: null };
     try {
       if (control.failNext) { const error = control.failNext; control.failNext = undefined; throw error; }

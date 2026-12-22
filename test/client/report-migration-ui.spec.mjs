@@ -240,7 +240,11 @@ test('长表头省略并展示完整名称，缩放和横向滚动后仍与数�
     await page.setViewportSize({ width, height: 720 });
     await expect.poll(() => table.evaluate(root => {
       const limit = Math.round(root.closest('.rd-config-data-surface').clientWidth * 0.08);
-      return root.querySelector('.ant-table-row').children[1].offsetWidth === Math.min(limit, 78);
+      const body = root.querySelector('.ant-table-body');
+      const row = body.querySelector('.ant-table-row');
+      return body.scrollWidth > body.clientWidth
+        ? row.children[1].offsetWidth === Math.min(limit, 78)
+        : row.offsetWidth === body.clientWidth && row.children[1].offsetWidth >= Math.min(limit, 78);
     })).toBe(true);
     const end = await body.evaluate(el => {
       el.scrollLeft = el.scrollWidth;
@@ -296,8 +300,9 @@ test('报表筛选恢复配置的多字段排序，手动排序仅在本次分�
   await expect.poll(query).toMatchObject({orderBy:defaults,clearSort:false,offset:0});
 });
 
-test('自适应列宽按上限对齐，翻页和刷新复用，独立会话重新计算', async ({ page, context }) => {
+test('自适应列宽优先补齐截断列，再按比例铺满，翻页和刷新复用', async ({ page, context }) => {
   const control = await installNativeMock(page);
+  await page.setViewportSize({width:900,height:760});
   const labels = ['统计日期', '省份', '活跃率', '当月截至当日累计客户数量'];
   const report = control.configs.get('daily-report');
   report.body = {
@@ -308,7 +313,7 @@ test('自适应列宽按上限对齐，翻页和刷新复用，独立会话重�
       width: i === 3 ? 110 : 140, widthUnit: 'px', showType: '文本', searchType: '无',
     })),
   };
-  control.rows = Array.from({length: 50}, () => ({统计日期:'2026-12-21', 省份:'贵州', 活跃率:'4.2', 当月截至当日累计客户数量:'12345678'}));
+  control.rows = Array.from({length: 50}, () => ({统计日期:'2026-12-21', 省份:'贵州', 活跃率:'4.2', 当月截至当日累计客户数量:'12345678'.repeat(8)}));
   control.queryTotal = 51;
   await page.addInitScript(() => {
     window.probes = 0;
@@ -331,16 +336,33 @@ test('自适应列宽按上限对齐，翻页和刷新复用，独立会话重�
       Math.abs(l-data[i][0]) < 1 && Math.abs(r-data[i][1]) < 1), widths:data.map(([l,r]) => Math.round(r-l)) };
   });
   await expect(root.getByText('贵州').first()).toBeVisible();
-  await expect.poll(bounds).toMatchObject({aligned:true, widths:[expect.any(Number),expect.any(Number),expect.any(Number),110,120]});
+  const bodyWidth = () => root.locator('.ant-table-body').evaluate(el => el.clientWidth);
+  const filled = async () => {
+    const {aligned,widths} = await bounds();
+    return aligned && widths[4] === 120 && widths.reduce((a,b) => a+b,0) === await bodyWidth();
+  };
+  await expect.poll(filled).toBe(true);
   const initial = await bounds();
   const headerHeight = () => root.locator('.ant-table-header').evaluate(el => el.offsetHeight);
   const initialHeight = await headerHeight();
   const longTitle = root.locator('.rd-report-heading > span').nth(3);
   await expect(longTitle).toHaveCSS('-webkit-line-clamp', '2');
-  expect(await longTitle.evaluate(el => el.clientHeight)).toBe(34);
+  expect(await longTitle.evaluate(el => el.clientHeight)).toBe(17);
   console.log('自适应列宽', initial);
-  expect(initial.widths[1]).toBeLessThan(110);
-  expect(initial.widths[0]).toBeLessThanOrEqual(140);
+  expect(initial.widths.slice(0,3)).toEqual([104,78,91]);
+  expect(initial.widths[3]).toBeGreaterThan(110);
+  await page.getByRole('button',{name:'收起菜单'}).click();
+  await expect.poll(async () => (await bounds()).widths[3]).toBeGreaterThan(initial.widths[3]+100);
+  await expect.poll(filled).toBe(true);
+  await page.getByRole('button',{name:'展开菜单'}).click();
+  await expect.poll(bounds).toEqual(initial);
+  await page.setViewportSize({width:1720,height:760});
+  await expect.poll(filled).toBe(true);
+  const wide = await bounds();
+  expect(wide.widths[1]).toBeGreaterThan(78);
+  expect(Math.abs(wide.widths[0]/104 - wide.widths[1]/78)).toBeLessThan(0.03);
+  await page.setViewportSize({width:900,height:760});
+  await expect.poll(bounds).toEqual(initial);
   expect(await page.evaluate(() => window.probes)).toBe(1);
   control.rows = [{...control.rows[0], 省份:'很长很长的省份名称用于翻页测试'}];
   await root.locator('.ant-pagination-next').click();
@@ -359,9 +381,55 @@ test('自适应列宽按上限对齐，翻页和刷新复用，独立会话重�
   const mock = await installNativeMock(fresh);
   mock.configs.get('daily-report').body = report.body;
   mock.rows = control.rows;
+  await fresh.setViewportSize({width:900,height:760});
   await fresh.goto('/#resource:daily-menu');
-  await expect.poll(() => fresh.locator('.rd-report-runtime .ant-table-row').first().locator('td').nth(1).evaluate(el => el.offsetWidth)).toBe(140);
+  await expect.poll(() => fresh.locator('.rd-report-runtime .ant-table-row').first().locator('td').nth(1).evaluate(el => el.offsetWidth)).toBeGreaterThan(140);
   await fresh.close();
+});
+
+test('慢速翻页保留报表和分页位置，仅主动查询时按钮加载', async ({ page }) => {
+  const control = await installNativeMock(page);
+  control.configs.get('daily-report').body = {
+    definitionIds: [], source: {datasetId:'rights-db', table:'权益明细'}, pageSize:20,
+    fields: [{fieldName:'城市',labelName:'城市',isShow:true,showType:'文本',searchType:'文本精确匹配',width:140}],
+  };
+  control.queryTotal = 43;
+  control.rows = Array.from({length:20}, () => ({城市:'贵阳'}));
+  await page.goto('/#resource:daily-menu');
+  const root = page.locator('.rd-report-runtime');
+  const button = root.getByRole('button',{name:'查询',exact:true});
+  const pager = root.locator('.ant-table-pagination');
+  await expect(pager).toBeVisible();
+  await expect(pager).toHaveCSS('margin-top','6px');
+  await expect(pager).toHaveCSS('margin-bottom','6px');
+  const node = await pager.elementHandle();
+  const geometry = () => root.evaluate(el => ['.ant-table-body','.ant-table-pagination'].map(selector => {
+    const r = el.querySelector(selector).getBoundingClientRect();
+    return [r.y,r.height];
+  }));
+  const before = await geometry();
+  let release;
+  control.reportGate = new Promise(resolve => { release = resolve; });
+  control.rows = [{城市:'遵义'}];
+  try {
+    await pager.locator('.ant-pagination-item-3').click();
+    await expect.poll(() => control.requests.filter(r => r.path?.endsWith('/execute')).at(-1)?.body.offset).toBe(40);
+    await expect(button).toHaveAttribute('aria-busy','false');
+    await expect(root.getByText('贵阳').first()).toBeVisible();
+    expect(await geometry()).toEqual(before);
+    expect(await node.evaluate(el => el.isConnected)).toBe(true);
+  } finally { release(); }
+  await expect(root.getByText('遵义')).toBeVisible();
+  await expect(pager.locator('.ant-pagination-item-3')).toHaveClass(/item-active/);
+  expect(await node.evaluate(el => el.isConnected)).toBe(true);
+  expect(await geometry()).toEqual(before);
+  control.reportGate = new Promise(resolve => { release = resolve; });
+  try {
+    await button.click();
+    await expect(button).toHaveAttribute('aria-busy','true');
+    await expect(button.locator('.ant-btn-loading-icon')).toBeVisible();
+  } finally { release(); }
+  await expect(button).toHaveAttribute('aria-busy','false');
 });
 
 test('自适应列宽性能采样与缓存命中', async ({ page }) => {
@@ -374,8 +442,9 @@ test('自适应列宽性能采样与缓存命中', async ({ page }) => {
     let count = 0;
     const sample = id => {
       const start = performance.now();
-      const size = reportSizer(true, id, rows);
-      for (const k of keys) size(140,k,k,'文本',v => { count++; return String(v); });
+      const { size, fill } = reportSizer(true, id, rows);
+      const columns = keys.map(k => ({width:size(140,k,k,'文本',v => { count++; return String(v); })}));
+      fill(columns, 8000);
       return performance.now()-start;
     };
     const cold = [], warm = [];

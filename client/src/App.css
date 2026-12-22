@@ -134,7 +134,7 @@ button.brand:disabled { cursor:default; }
 .header-menu-toggle { width: 34px; height: 34px; flex-shrink: 0; font-size: 16px; }
 .main-layout { min-width: 0; min-height: 0; height: 100%; }
 .app-header { height: 56px; min-height: 56px; padding: 0 20px; background: white; border-bottom: 1px solid #edf2fa; display: flex; justify-content: space-between; align-items: center; line-height: normal; }
-.app-header .batch-export-trigger { color: var(--rd-primary); padding-inline: 2px; }
+.app-header .ant-btn.batch-export-trigger { color: var(--rd-primary); padding-inline: 2px; font-size: 13px; font-weight: 400; }
 .app-header:has(.batch-export-trigger) > .ant-space:first-child { min-width: 0; overflow: hidden; }
 .app-header:has(.batch-export-trigger) .ant-breadcrumb ol { flex-wrap: nowrap; white-space: nowrap; }
 .resource-header-slot:empty { display: none; }
@@ -174,6 +174,7 @@ button.brand:disabled { cursor:default; }
 .rd-menu-table .ant-table-tbody > .ant-table-row > td { white-space: nowrap; }
 .workspace-table > .ant-table-wrapper { height: 100%; }
 .ant-table-wrapper .ant-table-pagination { padding-inline-end: var(--rd-pagination-end-inset); }
+.rd-report-runtime .workspace-table .ant-table-wrapper .ant-table-pagination.ant-pagination { margin-block: 6px; }
 .workspace-table .ant-table-body { height: var(--workspace-table-body-height); overscroll-behavior: contain; }
 .workspace-table .ant-table-placeholder > td { height: var(--workspace-table-empty-height, var(--workspace-table-body-height)); }
 .workspace-table .ant-table-placeholder .ant-table-expanded-row-fixed { width: var(--workspace-table-body-width) !important; }

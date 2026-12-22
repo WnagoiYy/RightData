@@ -144,7 +144,7 @@ async function setup(page, route) {
   await page.goto('/#' + route);
   await expect(page.getByRole('button', { name: '打开 AI 助手' })).toBeVisible();
   if (route === 'collector') await expect(page.getByRole('button', { name: '新建流程' })).toBeVisible();
-  await expect(page.getByRole('button', { name: '打开 AI 助手' })).toHaveCSS('position', 'fixed');
+  await expect(page.locator('.app-header').getByRole('button', { name: '打开 AI 助手' })).toBeInViewport();
   const width = await page.locator('main.app-content').evaluate(element => element.getBoundingClientRect().width);
   await page.getByRole('button', { name: '打开 AI 助手' }).click();
   await expect(page.getByRole('menuitem', { name: 'AI 助手' })).toHaveCount(0);

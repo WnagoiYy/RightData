@@ -85,7 +85,7 @@ test('旧版报表按当前页计算平均值，忽略空值', async ({ page }) 
 });
 
 test('查询定义报表的长表头保留最小字号、全名和排序', async ({ page }) => {
-  const label = '全省融合产品当月累计办理客户总数（含优选会员及其他融合客户）';
+  const label = '全省融合产品当月累计办理客户总数（含优选会员及其他融合客户）'.repeat(4);
   control.configs.get('daily-report').body.columns[3].title = label;
   await page.setViewportSize({width: 980, height: 680});
   await page.goto('/#resource:daily-menu');

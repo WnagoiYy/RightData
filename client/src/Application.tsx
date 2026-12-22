@@ -515,7 +515,7 @@ function Application() {
     switch (pageRoute) {
       case 'todos': return <ActivePage.Consumer>{active => <PersonalTodos active={active} />}</ActivePage.Consumer>;
       case 'knowledge': case 'tasks': case 'feedback': case 'menu-requests': return <Collaboration api={api} page={pageRoute} user={user} />;
-      case 'overview': return <Overview api={api} menus={menus} preparePage={preparePage} reserveAssistantSpace={agentAllowed} navigate={navigate} openScreen={id => { requestedScreen.current = id; navigate('screens'); }} />;
+      case 'overview': return <Overview api={api} menus={menus} preparePage={preparePage} navigate={navigate} openScreen={id => { requestedScreen.current = id; navigate('screens'); }} />;
       case 'screens': return <ScreenGallery api={api} permissions={user.permissions} requestedScreen={requestedScreen} />;
       case 'data': return <DataWorkspace {...props} />;
       case 'table-info': return <TableInfoWorkspace api={api} />;
@@ -579,7 +579,7 @@ function Application() {
       <Layout className="main-layout">
       {!embedded && <Layout.Header className="app-header"><Space size={12}>{menuToggle}<div className="app-header-location"><Breadcrumb items={[{ title: '工作台' }, { title: pageTitle }]} /></div></Space><div ref={setResourceHeader} className="resource-header-slot" /><Space size={14}>
         {canBatchExport && <Button type="link" className="batch-export-trigger" loading={batchBusy} onClick={() => setBatchOpen(true)}>批量导出</Button>}
-        {agentAllowed && route === 'menu-permissions' && <span ref={setAgentLaunchTarget} />}
+        {agentAllowed && !contextBlocked && <span ref={setAgentLaunchTarget} />}
         {(resources.size > 0 || accessible.has('screens')) && <Button type="text" icon={<SearchOutlined />} title="搜索资源" aria-label="搜索资源" onClick={() => setSearchOpen(true)} />}
         <Button className="connection-button" type="text" onClick={openConnectionSettings}><Badge status={state?.connection.ready ? 'success' : 'default'} />{state?.connection.ready ? state.connection.mode === 'peer' ? '节点中转' : '内网直连' : '连接设置'}</Button>
         <Dropdown trigger={['click']} menu={{

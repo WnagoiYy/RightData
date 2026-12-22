@@ -45,7 +45,6 @@
 .ov-plot .ov-value { fill: #344d73; }
 .ov-news { grid-column: 2; grid-row: 1 / 3; }
 .ov-scroll { min-height: 0; flex: 1; overflow: auto; margin: 10px 12px 12px; border-radius: 8px 8px 0 0; }
-.overview-workspace[data-assistant="true"] .ov-scroll { margin-bottom: 68px; }
 .ov-scroll > :is(.ant-empty,.ant-spin) { display: block; margin: 48px auto; }
 .ov-news table { width: 100%; border-spacing: 0; table-layout: fixed; font-size: 13px; }
 .ov-news table:has(tbody tr:nth-child(10)) { height: 100%; }

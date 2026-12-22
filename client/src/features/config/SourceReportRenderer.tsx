@@ -1,8 +1,8 @@
-import { reportSizer } from './report-width'
+import { reportSizer, useReportViewport } from './report-width'
 import { useEventCallback } from '../../lib/use-event-callback'
 import { Failure } from '../../components/Feedback'
 import { ReportFullExport } from './ReportFullExport'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, Checkbox, DatePicker, Empty, Input, InputNumber, message, Modal, Popconfirm, Select, Space, Switch, Table, Tag } from 'antd'
 import type { ColumnsType } from 'antd/es/table'
 import dayjs from 'dayjs'
@@ -115,7 +115,8 @@ export const searchSizeClasses: Record<string, string> = {
 }
 
 export function SourceReportRenderer({ resource, body, params, initialFilters, analysisFilters, initialOrderBy, onParamsChange, execute, api, permissions, preview, onDrill }: RendererProps & { body: ReportBody }) {
-  const [result, setResult] = useState<QueryResult>()
+  const [snapshot, setSnapshot] = useState<{ key: string; data: QueryResult; page: number; pageSize: number }>()
+  const [submitted, setSubmitted] = useState(false)
   const [error, setError] = useState('')
   const [loading, setLoading] = useState(false)
   const [revision, setRevision] = useState(0)
@@ -131,51 +132,44 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const executor = useRef(execute)
   executor.current = execute
   const fields = body.fields ?? []
+  const activeFilters = useMemo(() => analysisFilters ? [...analysisFilters, ...filters] : filters, [analysisFilters, filters])
+  // Keep the previous page and its pager together until the next response commits.
+  const queryKey = useMemo(() => JSON.stringify([resource.id, body, activeFilters, sorts, revision]), [resource.id, body, activeFilters, sorts, revision])
+  const displayed = snapshot?.key === queryKey ? snapshot : undefined
+  const result = displayed?.data
   const bound = (field: ReportField) => Object.prototype.hasOwnProperty.call(result?.boundValues ?? {}, field.fieldName)
   const visible = fields.filter(field => field.isShow)
-  const surface = useRef<HTMLDivElement>(null)
-  const [availableWidth, setAvailableWidth] = useState(0)
-  const hasPercent = visible.some(field => field.widthUnit === '%')
-  useLayoutEffect(() => {
-    const element = surface.current
-    if (!element || !hasPercent) return
-    const measure = () => { if (element.clientWidth) setAvailableWidth(element.clientWidth) }
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(element)
-    return () => observer.disconnect()
-  }, [hasPercent])
+  const { surface, availableWidth, bodyWidth } = useReportViewport(body.autoColumnWidth !== false || visible.some(field => field.widthUnit === '%'))
   const searchFields = body.canSearch !== false ? fields.filter(field => field.searchType && field.searchType !== '无') : []
   const canExportAll = body.canDownload !== false && !preview && !!api && (permissions?.includes('*') || permissions?.includes('data.export'))
   const canWrite = !preview && !!api
-  const activeFilters = useMemo(() => analysisFilters ? [...analysisFilters, ...filters] : filters, [analysisFilters, filters])
-  const requestKey = useMemo(() => JSON.stringify({ body, activeFilters, sorts, page, pageSize, revision }), [body, activeFilters, sorts, page, pageSize, revision])
   useEffect(() => {
     const controller = new AbortController()
     let active = true
-    setLoading(true); setError(''); setResult(undefined)
+    setLoading(true); setError('')
     const load = async () => {
       try {
         const data = await executor.current('', {}, { signal: controller.signal, visibleOnly: true, filters: activeFilters, orderBy: sorts, clearSort: sorts?.length === 0, offset: (page - 1) * pageSize, limit: pageSize })
-        if (active) setResult(data)
+        if (active) setSnapshot({ key: queryKey, data, page, pageSize })
       } catch (cause) {
         if (active) setError(formatError(cause, '报表查询失败'))
       } finally {
-        if (active) setLoading(false)
+        if (active) { setLoading(false); setSubmitted(false) }
       }
     }
     void load()
     return () => { active = false; controller.abort() }
-  }, [requestKey])
+  }, [queryKey, page, pageSize])
 
   const originalParams = useRef(JSON.stringify(params))
-  const search = (nextFilters: ResourceFilter[]) => {
+  const search = (nextFilters: ResourceFilter[], manual = false) => {
+    setSubmitted(manual)
     setFilters(nextFilters)
     setSorts(undefined)
     setPage(1)
     setRevision(current => current + 1)
   }
-  const submit = () => search(initialFilters && JSON.stringify(params) === originalParams.current ? initialFilters : reportFieldFilters(fields, params))
+  const submit = () => search(initialFilters && JSON.stringify(params) === originalParams.current ? initialFilters : reportFieldFilters(fields, params), true)
   const mutate = useEventCallback(async (action: 'insert' | 'update' | 'delete', token?: string) => {
     if (!api || !canWrite || mutating) return
     const writable = fields.filter(field => !bound(field) && (action === 'insert' ? field.canAdd : field.canEdit))
@@ -200,7 +194,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
   const canEdit = body.canEdit && fields.some(field => field.canEdit && !bound(field))
   // Draft filter and edit values do not change the last submitted result.
   const table = useMemo(() => {
-    const size = reportSizer(body.autoColumnWidth, [resource.id, body.source], result?.rows)
+    const { size, fill } = reportSizer(body.autoColumnWidth, [resource.id, body.source], result?.rows)
     const columns: ColumnsType<Record<string, unknown>> = visible.map(field => ({
       key: field.fieldName, dataIndex: field.fieldName, title: <ReportHeaderLabel label={field.labelName} />, align: field.align,
       width: size(Math.round(reportColumnWidth(field, availableWidth)), field.fieldName, field.labelName,
@@ -218,11 +212,13 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       {canEdit && <Button size="small" type="link" disabled={!result?.rowTokens?.[index] || mutating} onClick={() => setEdit({ action: 'update', token: result?.rowTokens?.[index], values: Object.fromEntries(fields.filter(field => field.canEdit).map(field => [field.fieldName, row[field.fieldName]])) })}>编辑</Button>}
       {body.canDelete && <Popconfirm title="删除这条记录？" okText="删除" cancelText="取消" onConfirm={() => mutate('delete', result?.rowTokens?.[index])}><Button size="small" type="link" danger disabled={!result?.rowTokens?.[index] || mutating}>删除</Button></Popconfirm>}
     </Space> })
-    return <div className="rd-config-data-surface" ref={surface}><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} tableLayout="fixed" scroll={{ x: columns.reduce((total, column) => total + Number(column.width), 0) }} pagination={{ current: page, pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
+    fill(columns, bodyWidth)
+    return <div className="rd-config-data-surface" ref={surface}><WorkspaceTable size="small" rowKey={(_, index) => String(index)} columns={columns} dataSource={result?.rows ?? []} loading={loading} locale={{ emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无数据" /> }} tableLayout="fixed" scroll={{ x: columns.reduce((total, column) => total + Number(column.width), 0) }} pagination={{ current: displayed?.page ?? page, pageSize: displayed?.pageSize ?? pageSize, total: result?.total ?? 0, showSizeChanger: true, showTotal: total => `共 ${total} 条` }} onChange={(pagination, _, sorter, extra) => {
+        setSubmitted(false)
         if (extra.action === 'paginate') { setPage(pagination.current ?? 1); setPageSize(pagination.pageSize ?? 50) }
         else if (extra.action === 'sort') { setPage(1); setSorts((Array.isArray(sorter) ? sorter : [sorter]).filter(item => item.order).map(item => ({ field: String(item.field), direction: item.order === 'ascend' ? 'asc' : 'desc' }))) }
       }} summary={currentRows => body.useSummary && currentRows.length > 0 && visible.some(field => field.canSummary) ? <Table.Summary.Row>{visible.map((field, index) => <Table.Summary.Cell key={field.fieldName} index={index}>{field.canSummary ? `合计：${pageSum(currentRows, field)}` : ''}</Table.Summary.Cell>)}{columns.length > visible.length && <Table.Summary.Cell index={visible.length} />}</Table.Summary.Row> : null} /></div>
-  }, [body, resource.id, availableWidth, sorts, result, loading, page, pageSize, canWrite, canEdit, canDrill, mutating, mutate, drill])
+  }, [body, resource.id, availableWidth, bodyWidth, sorts, displayed, result, loading, page, pageSize, canWrite, canEdit, canDrill, mutating, mutate, drill])
   return <div className="rd-config-runtime rd-report-runtime" data-auto-width={body.autoColumnWidth !== false}>
     <ReportFilterBar fields={searchFields.map(field => ({
       key: field.fieldName,
@@ -231,7 +227,7 @@ export function SourceReportRenderer({ resource, body, params, initialFilters, a
       control: <ReportSearchControl execute={execute} field={field} value={params[field.fieldName]} onChange={value => onParamsChange({ ...params, [field.fieldName]: value })} />,
     }))} actions={<>
       {searchFields.length > 0 && <Button onClick={() => { onParamsChange({}); search([]) }}>重置</Button>}
-      <Button type="primary" aria-label={searchFields.length ? '查询' : '刷新数据'} aria-busy={loading} loading={loading} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>
+      <Button type="primary" aria-label={searchFields.length ? '查询' : '刷新数据'} aria-busy={submitted} loading={submitted} onClick={submit}>{searchFields.length ? '查询' : '刷新数据'}</Button>
       {canWrite && body.canAdd && fields.some(field => field.canAdd || bound(field)) && <Button disabled={!!body.dataPermission?.enabled && !result?.boundValues} onClick={() => setEdit({ action: 'insert', values: Object.fromEntries(fields.filter(field => field.canAdd && field.defaultData !== undefined && field.searchType !== '下拉选项' && field.editType !== '下拉选项').map(field => [field.fieldName, field.defaultData])) })}>新增记录</Button>}
       {canExportAll && api ? <ReportFullExport api={api} resourceId={resource.id} version={resource.version} name={resource.name} options={{ filters: activeFilters, orderBy: sorts }} /> : body.canDownload !== false && (preview || !api) ? <ReportExportButtons name={resource.name} result={result} configuredColumns={visible.map(field => ({ key: field.fieldName, title: field.labelName }))} /> : null}
     </>} />

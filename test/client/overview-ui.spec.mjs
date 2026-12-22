@@ -48,7 +48,7 @@ test('overview renders seven days, locked summaries, refresh and responsive card
   await locked.click();
   await expect(page).toHaveURL(/#overview$/);
   expect(await locked.evaluate(el => el.closest('button,a,[tabindex]'))).toBeNull();
-  await expect(page.locator('.rd-agent-launch')).toBeVisible();
+  await expect(page.locator('.app-header .rd-agent-launch')).toBeVisible();
   await page.evaluate(() => document.fonts.ready);
   await page.screenshot({ path: info.outputPath('overview.png') });
   for (const [width, height] of [[1550, 980], [1350, 680], [1100, 740], [768, 860]]) {
@@ -60,7 +60,7 @@ test('overview renders seven days, locked summaries, refresh and responsive card
       const aligned = Math.abs(box('.ov-stat:nth-child(3)').right - box('.ov-chart').right) < 1 &&
         Math.abs(box('.ov-stat:nth-child(4)').left - box('.ov-news').left) < 1;
       return el.scrollWidth <= el.clientWidth + 1 && box('.ov-plot svg').height > 90 &&
-        (el.clientWidth <= 810 || (aligned && assistant.top > box('.ov-scroll').bottom &&
+        (el.clientWidth <= 810 || (aligned && assistant.bottom <= box('.ov-scroll').top &&
           Math.abs(bottom - box('.ov-news').bottom) < 1 && Math.abs(bottom - el.getBoundingClientRect().bottom) < 1 &&
           el.scrollHeight <= el.clientHeight + 1));
     })).toBeTruthy();
