@@ -18,7 +18,11 @@ function preview(book: ParsedWorkbook, name: string): SheetPreview {
 }
 
 async function csv(book: ParsedWorkbook, name: string, mappings: ImportMapping[]): Promise<CsvUpload> {
-  const file = createImportCsv(book.readSheet(name), mappings)
+  return importCsvPayload(book.readSheet(name), mappings)
+}
+
+export async function importCsvPayload(data: ParsedDataFile, mappings: ImportMapping[]): Promise<CsvUpload> {
+  const file = createImportCsv(data, mappings)
   const buffer = await file.arrayBuffer()
   const digest = await crypto.subtle.digest('SHA-256', buffer)
   const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')

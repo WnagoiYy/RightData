@@ -101,6 +101,18 @@ pub async fn app_environment_update(
     update(&Storage::new(scope)?, input)
 }
 
+pub(crate) async fn for_script(state: &AppState, manager: &DacpManager) -> Result<Environment> {
+    let scope = manager.scope(state).await?;
+    let variables = {
+        let _guard = ENVIRONMENT_LOCK.lock().await;
+        read(&Storage::new(scope.clone())?)?
+    };
+    if manager.scope(state).await? != scope {
+        return Err(TransportError::validation("environment_scope_changed", "登录状态已变更，请重新运行任务"));
+    }
+    Ok(variables)
+}
+
 pub async fn for_workflow(state: &AppState, manager: &DacpManager) -> Result<Environment> {
     let scope = manager.scope(state).await?;
     let mut variables = {

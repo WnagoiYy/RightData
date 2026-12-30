@@ -1,3 +1,4 @@
+import type { ExportStamp } from '../data/export-stamp'
 import type { QueryResult, ReportColumn } from './types'
 
 export type ReportExportColumn = Pick<ReportColumn, 'key' | 'title'>
@@ -53,7 +54,7 @@ export function reportCsvBytes(result: QueryResult, columns: ReportExportColumn[
   return new TextEncoder().encode(`\uFEFF${lines.join('\r\n')}\r\n`)
 }
 
-export async function reportXlsxBytes(result: QueryResult, columns: ReportExportColumn[], sheetTitle: string): Promise<Uint8Array> {
+export async function reportXlsxBytes(result: QueryResult, columns: ReportExportColumn[], sheetTitle: string, stamp?: ExportStamp): Promise<Uint8Array> {
   const module = await import('xlsx/dist/xlsx.full.min.js')
   const XLSX = module.default ?? module
   const rows = [
@@ -73,6 +74,7 @@ export async function reportXlsxBytes(result: QueryResult, columns: ReportExport
   const workbook = XLSX.utils.book_new()
   const safeTitle = sheetTitle.replace(/[\\/*?:[\]]/g, '_').trim().slice(0, 31) || '报表'
   XLSX.utils.book_append_sheet(workbook, sheet, safeTitle)
+  if (stamp) return (await import('../data/secure-workbook')).secureWorkbook(workbook, stamp, result.rows.length)
   const output = XLSX.write(workbook, { bookType: 'xlsx', type: 'buffer', compression: true })
   return output instanceof Uint8Array ? output : new Uint8Array(output)
 }

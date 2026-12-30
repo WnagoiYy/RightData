@@ -91,9 +91,24 @@ test('查询定义报表的长表头保留最小字号、全名和排序', async
   await page.goto('/#resource:daily-menu');
   const header = page.locator('.rd-report-runtime .ant-table-header th').filter({hasText:label});
   await expect(header.locator('.rd-report-heading > span')).toHaveCSS('font-size', '10px');
+  const icon = header.locator('.ant-table-column-sorter');
+  const layout = () => header.evaluate(th => {
+    const title = th.querySelector('.rd-report-heading').getBoundingClientRect();
+    const arrow = th.querySelector('.ant-table-column-sorter').getBoundingClientRect();
+    const cell = th.getBoundingClientRect();
+    return [title.width, cell.width, cell.height, arrow.left >= title.right && arrow.right <= cell.right];
+  });
+  await expect(icon).toHaveCSS('position', 'absolute');
+  await expect(icon).toHaveCSS('opacity', '1');
+  const initial = await layout();
+  expect(initial[3]).toBe(true);
   await header.hover();
   await expect(page.getByRole('tooltip')).toHaveText(label);
   await expect(header).toHaveAttribute('aria-sort', 'descending');
   await header.click();
   await expect(header).not.toHaveAttribute('aria-sort', 'descending');
+  await expect(icon).toHaveCSS('opacity', '1');
+  await page.mouse.move(0, 0);
+  await expect(icon).toHaveCSS('opacity', '0');
+  expect(await layout()).toEqual(initial);
 });

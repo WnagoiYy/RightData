@@ -1061,9 +1061,17 @@
   min-width: 0;
   overflow: hidden;
 }
-.rd-report-runtime .ant-table-column-sorters { align-items: center; }
+.rd-report-runtime .ant-table-column-sorters { align-items: center; position: relative; }
 .rd-report-runtime .rd-report-heading { display: block; text-align: center; }
 .rd-report-runtime .rd-report-heading > span {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+  line-height: 17px;
+}
+.rd-report-runtime .rd-report-heading > span.is-wrapped {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: 2;
@@ -1071,10 +1079,6 @@
   word-break: normal;
   text-wrap: balance;
   overflow-wrap: anywhere;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-size: 13px;
-  line-height: 17px;
 }
 .rd-report-runtime .ant-table-tbody > .ant-table-row > td {
   white-space: nowrap;
@@ -1082,10 +1086,19 @@
   text-overflow: ellipsis;
 }
 .rd-report-runtime .workspace-table .ant-table-thead > tr > th .ant-table-column-sorter {
+  position: absolute;
+  inset-inline-end: -11px;
+  width: 10px;
+  top: 50%;
+  transform: translateY(-50%);
+  margin: 0;
+  pointer-events: none;
   opacity: 0;
   transition: opacity 120ms ease;
 }
+.rd-report-runtime .ant-table-column-sorter .anticon { font-size: 10px; }
 .rd-report-runtime .workspace-table .ant-table-thead > tr > th:hover .ant-table-column-sorter,
+.rd-report-runtime .workspace-table .ant-table-thead > tr > th:focus-visible .ant-table-column-sorter,
 .rd-report-runtime .workspace-table .ant-table-thead > tr > th.ant-table-column-sort .ant-table-column-sorter {
   opacity: 1;
 }

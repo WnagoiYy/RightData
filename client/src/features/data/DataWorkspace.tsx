@@ -1,3 +1,4 @@
+import { createExportStamp, saveStamped } from '../data/export-stamp'
 import { SqlCatalog } from './SqlCatalog'
 import { useDataCatalog } from './use-data-catalog'
 import { WorkspaceTable } from '../../components/WorkspaceTable';
@@ -25,6 +26,7 @@ import type { ColumnsType } from 'antd/es/table'
 import {
   ApiOutlined,
   BarsOutlined,
+  CopyOutlined,
   DatabaseOutlined,
   DeleteOutlined,
   DownloadOutlined,
@@ -164,6 +166,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const [orderField, setOrderField] = useState('')
   const [orderDirection, setOrderDirection] = useState<'ASC' | 'DESC'>('ASC')
   const insertSQL = useRef<((text: string) => void) | undefined>(undefined)
+  const selectedSQL = useRef<(() => string | undefined) | undefined>(undefined)
   const [sql, setSql] = useState('')
   const [result, setResult] = useState<QueryResult | null>(null)
   const [page, setPage] = useState(1)
@@ -182,6 +185,8 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   const [exportSaving, setExportSaving] = useState(false)
   const [exportSubmitting, setExportSubmitting] = useState(false)
   const exportSubmittingRef = useRef(false)
+  const [resultAction, setResultAction] = useState<'copy' | 'export'>()
+  const resultBusy = useRef(false)
   const [recordForm] = Form.useForm<Record<string, unknown>>()
   const [schemaForm] = Form.useForm<{ name: string; dataType: string; nullable: boolean; default?: string }>()
 
@@ -278,7 +283,12 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   [buildStructuredFilters, orderDirection, orderField, page, pageSize, requestRows, selectedFields, tableBasePath])
 
   const runSqlQuery = useCallback(async () => {
-    if (!datasetId || !sql.trim() || loading) return
+    const statement = selectedSQL.current?.() ?? sql
+    if (!datasetId || loading) return
+    if (!statement.trim()) {
+      message.warning('选中内容为空，请重新选择 SQL')
+      return
+    }
     pendingQuery.current?.abort()
     const controller = new AbortController()
     pendingQuery.current = controller
@@ -287,18 +297,18 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
     setLoading(true)
     try {
       type Response = QueryResult & { confirm?: boolean; changed?: boolean }
-      let response = await api.request<Response>(path, { method: 'POST', body: { sql }, signal })
+      let response = await api.request<Response>(path, { method: 'POST', body: { sql: statement }, signal })
       if (signal.aborted) return
       if (response.confirm) {
         const ok = await modal.confirm({
           title: '确认执行写入或结构变更？',
           content: <><p>将修改「{datasets.find(item => item.id === datasetId)?.name}」中的数据或结构，删除和覆盖操作无法撤销。</p>
-            <pre style={{ maxHeight: '32vh', overflow: 'auto', whiteSpace: 'pre-wrap' }}>{sql}</pre></>,
+            <pre style={{ maxHeight: '32vh', overflow: 'auto', whiteSpace: 'pre-wrap' }}>{statement}</pre></>,
           centered: true, okText: '确认执行', cancelText: '取消', okButtonProps: { danger: true },
         })
         if (!ok || signal.aborted) return
-        const operation = stableOperation('sql', { datasetId, sql, taskScope })
-        response = await api.request<Response>(path, { method: 'POST', body: { sql, confirm: true }, idempotencyKey: operation.key, signal })
+        const operation = stableOperation('sql', { datasetId, sql: statement, taskScope })
+        response = await api.request<Response>(path, { method: 'POST', body: { sql: statement, confirm: true }, idempotencyKey: operation.key, signal })
         settleOperation(operation)
       }
       if (signal.aborted) return
@@ -315,6 +325,40 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
   }, [api, datasetId, datasets, loading, message, modal, refreshTables, sql, taskScope])
 
   const runQuery = useCallback(() => queryMode === 'structured' ? runStructuredQuery(1, pageSize) : runSqlQuery(), [pageSize, queryMode, runSqlQuery, runStructuredQuery])
+
+  const saveResult = async (action: 'copy' | 'export') => {
+    if (!canExport || !result?.rows.length || loading || resultBusy.current) return
+    resultBusy.current = true
+    setResultAction(action)
+    try {
+      const names = result.fields.map(field => field.name)
+      const cells = [names, ...result.rows.map(row => names.map(name => {
+        const value = row[name]
+        return value == null ? null : typeof value === 'number' || typeof value === 'boolean' ? value : formatCell(value)
+      }))]
+      if (action === 'copy') {
+        const escape = (value: unknown) => {
+          const text = String(value ?? '')
+          const safe = /^\s*[=+@-]/.test(text) && !/^[+-]?\d+(\.\d+)?$/.test(text) ? "'" + text : text
+          return /["\t\r\n]/.test(safe) ? '"' + safe.replace(/"/g, '""') + '"' : safe
+        }
+        await navigator.clipboard.writeText(cells.map(row => row.map(escape).join('\t')).join('\r\n'))
+        message.success(`已复制 ${result.rows.length} 条数据`)
+      } else {
+        const { batchWorkbookBytes } = await import('./export-runtime')
+        const stamp = createExportStamp('查询结果')
+        const bytes = await batchWorkbookBytes([{ name: '查询结果', cells }], result.rows.length, stamp)
+        await saveStamped(stamp, () => api.saveFile('查询结果.xlsx', bytes), () => notification.warning({ title: '导出编号同步失败' }))
+        notification.success({ title: 'Excel 已保存' })
+      }
+    } catch (cause) {
+      if (cause && typeof cause === 'object' && 'code' in cause && cause.code === 'canceled') notification.info({ title: '已取消保存' })
+      else notification.error({ title: action === 'copy' ? '复制失败' : '导出失败', description: errorMessage(cause) })
+    } finally {
+      resultBusy.current = false
+      setResultAction(undefined)
+    }
+  }
 
   const submitExport = async () => {
     if (!datasetId || !tableName || exportSubmittingRef.current || exportSaving || (exportJob && !terminalJobStates.has(exportJob.state))) return
@@ -614,8 +658,7 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
             </Space>
           </div>
         </div> : <div className="rd-sql-editor">
-          <div className="rd-sql-source"><Suspense fallback={<div className="rd-sql-loading">正在加载编辑器…</div>}><SqlEditor insertRef={insertSQL} value={sql} onChange={setSql} onExecute={() => { if (!loading) void runSqlQuery() }} /></Suspense></div>
-          <div className="rd-sql-status"><span>Ctrl / ⌘ + Enter 执行</span></div>
+          <div className="rd-sql-source"><Suspense fallback={<div className="rd-sql-loading">正在加载编辑器…</div>}><SqlEditor insertRef={insertSQL} selectionRef={selectedSQL} value={sql} onChange={setSql} onExecute={() => { if (!loading) void runSqlQuery() }} /></Suspense></div>
         </div>}
         >
 
@@ -627,6 +670,10 @@ export function DataWorkspace({ api, permissions, taskScope }: DataFeatureProps)
           <div className="rd-result-summary">
             <span><BarsOutlined /> 查询结果</span>
             {result ? <><Tag color="success">已返回</Tag><small>{result.truncated ? '仅显示前 ' : '共 '}{result.total.toLocaleString()} 条</small></> : null}
+            {canExport && <Space size={6} style={{ marginInlineStart: 'auto' }}>
+              <Button type="text" size="small" icon={<CopyOutlined />} loading={resultAction === 'copy'} disabled={loading || !result?.rows.length || resultAction === 'export'} onClick={() => void saveResult('copy')}>复制</Button>
+              <Button type="text" size="small" icon={<DownloadOutlined />} loading={resultAction === 'export'} disabled={loading || !result?.rows.length || resultAction === 'copy'} onClick={() => void saveResult('export')}>{queryMode === 'structured' ? '导出本页' : result?.truncated ? '导出已返回' : '导出'}</Button>
+            </Space>}
           </div>
           <div className="rd-result-table">
             <Spin spinning={loading} className="rd-result-loading">

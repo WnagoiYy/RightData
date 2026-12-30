@@ -105,6 +105,10 @@ export async function installNativeMock(page, options = {}) {
     if (command === 'cancel_query') return { ok: true, value: null };
     try {
       if (control.failNext) { const error = control.failNext; control.failNext = undefined; throw error; }
+      if (control.dataTransport && (command === 'api_request' || command === 'api_upload')) {
+        const response = await control.dataTransport(command, input);
+        if (response) return { ok:true, value:response };
+      }
       if (command === 'development_command') return { ok: true, value: await control.development?.(input) ?? (['list','logs'].includes(input.action)?[]:{}) };
       if (command === 'transport_get_state') return { ok: true, value: state() };
       if (command === 'dacp_status') return { ok: true, value: { saved: Boolean(control.dacpCredential) } };

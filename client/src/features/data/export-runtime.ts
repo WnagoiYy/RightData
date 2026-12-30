@@ -1,9 +1,10 @@
+import type { ExportStamp } from './export-stamp'
 import { startFileWorker } from './file-worker'
 import { batchWorkbook, exportNdjsonToXlsx, type ExportSheet } from './export-utils'
 
-type Input = { bytes: Uint8Array; name: string } | { sheets: ExportSheet[]; maxRows: number }
+type Input = { stamp: ExportStamp } & ({ bytes: Uint8Array; name: string } | { sheets: ExportSheet[]; maxRows: number })
 async function build(input: Input) {
-  return 'sheets' in input ? batchWorkbook(input.sheets, input.maxRows) : (await exportNdjsonToXlsx(input.bytes, input.name)).bytes
+  return 'sheets' in input ? batchWorkbook(input.sheets, input.maxRows, input.stamp) : (await exportNdjsonToXlsx(input.bytes, input.name, { stamp: input.stamp })).bytes
 }
 type Reply = { bytes: Uint8Array } | { error: string }
 
@@ -23,12 +24,12 @@ if (typeof window === 'undefined' && typeof self !== 'undefined') {
 
 // Tabs share the same conversion slot. A failed export must not block the next.
 let available = Promise.resolve()
-export function workbookBytes(bytes: Uint8Array, name: string): Promise<Uint8Array> {
-  return enqueue({ bytes, name })
+export function workbookBytes(bytes: Uint8Array, name: string, stamp: ExportStamp): Promise<Uint8Array> {
+  return enqueue({ bytes, name, stamp })
 }
 
-export function batchWorkbookBytes(sheets: ExportSheet[], maxRows: number, signal?: AbortSignal) {
-  return enqueue({ sheets, maxRows }, signal)
+export function batchWorkbookBytes(sheets: ExportSheet[], maxRows: number, stamp: ExportStamp, signal?: AbortSignal) {
+  return enqueue({ sheets, maxRows, stamp }, signal)
 }
 
 function enqueue(input: Input, signal?: AbortSignal) {

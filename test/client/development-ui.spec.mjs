@@ -49,6 +49,7 @@ test('数据开发支持本地 SQL、十日补数及图标操作', async ({ page
   await expect(page.getByRole('dialog').getByText('删除本机任务？已入库数据将保留。').last()).toBeVisible();
   await page.getByRole('dialog').getByRole('button', { name: /取\s*消/ }).click();
   await button('新建任务').click();
+  await button('添加DACP').click();
   await expect(page.getByText('同步规则')).toBeInViewport();
   await expect(page.getByLabel('数据源类型')).toHaveCount(0);
   await expect(page.getByRole('switch', { name: '定时执行' })).toBeChecked();
@@ -172,6 +173,7 @@ test('账期从目标表选列，日期自动匹配，整数可以选月', async
   ]);
   await page.goto('/#development');
   await page.getByRole('button', { name: /新建任务/ }).click();
+  await page.getByRole('button', { name: '添加DACP' }).click();
   const choose = async (label, value) => {
     await page.getByLabel(label, { exact: true }).click();
     await page
@@ -354,12 +356,12 @@ test('任务监控切换今日记录和等待调度，只停止当前运行实�
   await expect(dialog).toContainText('当前没有正在运行的采集任务');
 });
 
-test('按预览建表识别日期时间，已有表按列顺序转换', async ({ page }) => {
+test('仅建表识别日期时间，已有表按列顺序转换', async ({ page }) => {
   const control = await installNativeMock(page);
   const columns = ['op_time','创建时间','用户编号','月份'];
   control.development = q => q.action === 'preview' ? {
     columns, rows: [{ op_time: 20261220, 创建时间: '20261220153045', 用户编号: 20261220, 月份: 202612 }],
-  } : [];
+  } : q.action === 'prepare_import' ? { columns, rowCount:1, rows:[[20261220,'20261220153045',20261220,202612]] } : [];
   const schema = ['BIGINT','TIMESTAMP','DATE','VARCHAR'].map((dataType,i) => ({ name: '目标'+i, dataType }));
   control.requestHandlers = new Map([
     ['/api/v1/datasets/rights-db/tables', () => ({ tables: ['old_table'] })],
@@ -367,6 +369,7 @@ test('按预览建表识别日期时间，已有表按列顺序转换', async ({
   ]);
   await page.goto('/#development');
   await page.getByRole('button', { name: /新建任务/ }).click();
+  await page.getByRole('button', { name: '添加DACP' }).click();
   await page.getByLabel('目标数据库', {exact:true}).click();
   await page.locator('.ant-select-item-option:visible').filter({hasText:'权益业务库'}).first().click();
   const table = page.getByLabel('目标表',{exact:true});
@@ -378,8 +381,35 @@ test('按预览建表识别日期时间，已有表按列顺序转换', async ({
   await expect(row.locator('td').nth(2)).toHaveText('2026-12-20');
   await table.fill('new_orders');
   await table.press('Escape');
-  await page.getByRole('button',{name:'按预览建表'}).click();
-  await page.locator('.ant-popconfirm .ant-btn-primary').click();
+  await page.getByRole('button',{name:'新建表导入'}).click();
+  await page.getByRole('button',{name:'仅建表'}).click();
   await expect.poll(() => control.requests.find(r => r.path?.endsWith('/schema:mutate'))?.body.fields.map(f=>f.dataType))
     .toEqual(['DATE','TIMESTAMP','BIGINT','BIGINT']);
+});
+
+test('最近账期区分空结果、执行异常、成功和未执行', async ({ page }) => {
+  const control = await installNativeMock(page);
+  const logs = [
+    { state: 'failed', error: '脚本返回 0 行', emptyResult: true },
+    { state: 'failed', error: '查询超时' },
+    { state: 'succeeded', rows: 8 },
+    { state: 'succeeded', rows: 0 },
+  ].map((entry, i) => ({
+    task: 'daily', rows: 0, at: Math.floor(Date.now() / 1000),
+    day: new Date(Date.now() + 8 * 3600000 - (i + 1) * 86400000).toISOString().slice(0, 10).replaceAll('-', ''),
+    ...entry,
+  }));
+  control.development = q => {
+    if (q.action === 'list') return [{ id: 'daily', name: '账期', table: 'daily', mode: 'partition',
+      schedule: { enabled: false, dateOffsetDays: -1 }, days: 10, sources: [] }];
+    if (q.action === 'logs') return logs;
+    return {};
+  };
+  await page.goto('/#development');
+  const cells = page.locator('.dev-days button');
+  await expect(cells.nth(9)).toHaveCSS('background-color', 'rgb(233, 171, 61)');
+  await expect(cells.nth(8)).toHaveCSS('background-color', 'rgb(241, 108, 99)');
+  await expect(cells.nth(7)).toHaveCSS('background-color', 'rgb(88, 181, 132)');
+  await expect(cells.nth(6)).toHaveAttribute('data-state', 'empty');
+  await expect(cells.nth(5)).toHaveAttribute('data-state', '');
 });

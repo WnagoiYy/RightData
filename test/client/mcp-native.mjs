@@ -46,7 +46,7 @@ async function verifyDeliveredWorkbook(reply, expected) {
   }, {timeout:60000}).toBe(true);
   assert.equal(new URL(delivery.fileUri).protocol,'file:');
   const book=XLSX.read(await readFile(new URL(delivery.fileUri)),{type:'buffer'});
-  const rows=XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]],{header:1,raw:false});
+  const rows=XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[1]],{header:1,raw:false});
   assert.deepEqual(rows,expected);
 }
 async function login(username,password){

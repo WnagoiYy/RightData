@@ -2,8 +2,10 @@ import { useRef } from 'react'
 import Editor, { type OnMount } from '@monaco-editor/react'
 import { monaco } from '../../lib/monaco'
 
-export default function SqlEditor({ value, onChange, onExecute, insertRef, wordWrap = 'on', label = 'SQL 查询编辑器' }: {
+export default function SqlEditor({ value, onChange, onExecute, insertRef, selectionRef, wordWrap = 'on', language = 'sql', label = 'SQL 查询编辑器' }: {
+  selectionRef?: { current: (() => string | undefined) | undefined }
   insertRef?: { current?: (text: string) => void }
+  language?: 'sql' | 'javascript' | 'python'
   label?: string
   wordWrap?: 'on' | 'off'
   value: string
@@ -13,6 +15,14 @@ export default function SqlEditor({ value, onChange, onExecute, insertRef, wordW
   const executeRef = useRef(onExecute)
   executeRef.current = onExecute
   const mount: OnMount = editor => {
+    if (selectionRef) {
+      selectionRef.current = () => {
+        const selection = editor.getSelection()
+        if (!selection || selection.isEmpty()) return undefined
+        return editor.getModel()?.getValueInRange(selection)
+      }
+      editor.onDidDispose(() => { selectionRef.current = undefined })
+    }
     if (insertRef) {
       insertRef.current = text => {
         const range = editor.getSelection()
@@ -33,7 +43,7 @@ export default function SqlEditor({ value, onChange, onExecute, insertRef, wordW
   }
   return <Editor
     height="100%"
-    language="sql"
+    language={language}
     theme="vs"
     value={value}
     onChange={next => onChange(next ?? '')}
@@ -48,7 +58,7 @@ export default function SqlEditor({ value, onChange, onExecute, insertRef, wordW
       minimap: { enabled: false },
       lineNumbersMinChars: 3,
       scrollBeyondLastLine: false,
-      padding: { top: 12, bottom: 12 },
+      padding: selectionRef ? { top: 6, bottom: 6 } : { top: 12, bottom: 12 },
       tabSize: 2,
       wordWrap,
       renderLineHighlight: 'line',

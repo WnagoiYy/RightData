@@ -1,3 +1,4 @@
+import { createExportStamp, saveStamped } from '../data/export-stamp'
 import { reportSizer, useReportViewport } from './report-width'
 import { Failure } from '../../components/Feedback'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
@@ -20,8 +21,15 @@ const headingObserver = new ResizeObserver(entries => {
     const label = target.firstElementChild
     if (!(label instanceof HTMLElement) || !contentRect.width || headingWidths.get(target) === contentRect.width) continue
     headingWidths.set(target, contentRect.width)
+    label.classList.remove('is-wrapped')
     labels.push(label)
   }
+  // Try the final column width on one line before allowing a balanced second line.
+  for (let px = 13; px >= 10 && labels.length; px--) {
+    for (const label of labels) label.style.fontSize = px + 'px'
+    labels = labels.filter(label => label.scrollWidth > label.clientWidth)
+  }
+  for (const label of labels) label.classList.add('is-wrapped')
   for (let px = 13; px >= 10 && labels.length; px--) {
     for (const label of labels) label.style.fontSize = px + 'px'
     if (px > 10) labels = labels.filter(label => label.scrollHeight > label.clientHeight || label.scrollWidth > label.clientWidth)
@@ -59,8 +67,9 @@ export function ReportExportButtons({ name, result, configuredColumns }: { name:
     setExporting(true)
     try {
       const columns = reportExportColumns(result, configuredColumns)
-      const bytes = await reportXlsxBytes(result, columns, name)
-      await saveLocalFile(reportExportFileName(name, 'xlsx'), bytes)
+      const stamp = createExportStamp(name)
+      const bytes = await reportXlsxBytes(result, columns, name, stamp)
+      await saveStamped(stamp, () => saveLocalFile(reportExportFileName(name, 'xlsx'), bytes), () => notification.warning({ title: '导出编号同步失败' }))
       notification.success({ title: 'Excel 已保存' })
     } catch (cause) {
       const canceled = typeof cause === 'object' && cause && 'code' in cause && cause.code === 'canceled'

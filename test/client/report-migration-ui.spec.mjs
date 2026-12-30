@@ -160,7 +160,7 @@ test('长表头省略并展示完整名称，缩放和横向滚动后仍与数�
   await page.setViewportSize({ width: 1240, height: 720 });
   const control = await installNativeMock(page);
   const labels = ['地市ID', '地市', '黔心系会员日新增', '黔心系会员累计新增', '黔心系会员本月累计退订客户数及当日退订客户数合计',
-    '黔心系会员月累计退订', '黔心系会员当日在订', '黔心系会员当月累计在订', '黔心系会员当月累计办理'];
+    '黔心系会员月累计退订', '黔心系会员当日在订', '黔心系会员当月累计在订人数', '黔心系会员当月累计办理'];
   control.configs.get('daily-report').body = {
     enabled: true, definitionIds: [], source: { datasetId: 'rights-db', table: '权益明细' },
     autoColumnWidth: false, pageSize: 50, canSearch: true, canEdit: true, canDelete: true,
@@ -209,7 +209,11 @@ test('长表头省略并展示完整名称，缩放和横向滚动后仍与数�
     }
     return [...counts.values()];
   };
-  expect(await fitted.evaluate(lines)).toEqual([6, 5]);
+  expect(await fitted.evaluate(lines)).toEqual([7, 6]);
+  await expect(labelsInTable.nth(8)).toHaveCSS('font-size', '10px');
+  expect(await labelsInTable.nth(8).evaluate(lines)).toEqual([11]);
+  await expect(labelsInTable.nth(3)).toHaveCSS('font-size', '12px');
+  expect(await labelsInTable.nth(3).evaluate(lines)).toEqual([9]);
   expect(await labelsInTable.nth(1).evaluate(lines)).toEqual([2]);
   await table.locator('.ant-table-header').screenshot({ path: '../test/results/report-fit-header.png' });
   await title.hover();
@@ -243,8 +247,8 @@ test('长表头省略并展示完整名称，缩放和横向滚动后仍与数�
       const body = root.querySelector('.ant-table-body');
       const row = body.querySelector('.ant-table-row');
       return body.scrollWidth > body.clientWidth
-        ? row.children[1].offsetWidth === Math.min(limit, 78)
-        : row.offsetWidth === body.clientWidth && row.children[1].offsetWidth >= Math.min(limit, 78);
+        ? row.children[1].offsetWidth === Math.min(limit, 64)
+        : row.offsetWidth === body.clientWidth && row.children[1].offsetWidth >= Math.min(limit, 64);
     })).toBe(true);
     const end = await body.evaluate(el => {
       el.scrollLeft = el.scrollWidth;
@@ -346,10 +350,11 @@ test('自适应列宽优先补齐截断列，再按比例铺满，翻页和刷�
   const headerHeight = () => root.locator('.ant-table-header').evaluate(el => el.offsetHeight);
   const initialHeight = await headerHeight();
   const longTitle = root.locator('.rd-report-heading > span').nth(3);
-  await expect(longTitle).toHaveCSS('-webkit-line-clamp', '2');
+  await expect(longTitle).toHaveCSS('white-space', 'nowrap');
+  await expect(longTitle).toHaveCSS('font-size', '13px');
   expect(await longTitle.evaluate(el => el.clientHeight)).toBe(17);
   console.log('自适应列宽', initial);
-  expect(initial.widths.slice(0,3)).toEqual([104,78,91]);
+  expect(initial.widths.slice(1,3)).toEqual([64,67]);
   expect(initial.widths[3]).toBeGreaterThan(110);
   await page.getByRole('button',{name:'收起菜单'}).click();
   await expect.poll(async () => (await bounds()).widths[3]).toBeGreaterThan(initial.widths[3]+100);
@@ -359,8 +364,8 @@ test('自适应列宽优先补齐截断列，再按比例铺满，翻页和刷�
   await page.setViewportSize({width:1720,height:760});
   await expect.poll(filled).toBe(true);
   const wide = await bounds();
-  expect(wide.widths[1]).toBeGreaterThan(78);
-  expect(Math.abs(wide.widths[0]/104 - wide.widths[1]/78)).toBeLessThan(0.03);
+  expect(wide.widths[1]).toBeGreaterThan(64);
+  expect(Math.abs(wide.widths[0]/initial.widths[0] - wide.widths[1]/64)).toBeLessThan(0.03);
   await page.setViewportSize({width:900,height:760});
   await expect.poll(bounds).toEqual(initial);
   expect(await page.evaluate(() => window.probes)).toBe(1);

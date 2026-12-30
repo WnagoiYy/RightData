@@ -25,10 +25,13 @@ const ChatMessage = memo(function ChatMessage({ item, route, onDrill, onSave, on
   item: Chat; route: string; onDrill: (selection: ReportDrill) => void;
   onSave?: (reports: ReportArtifact[]) => void; onCopy: (text: string) => void;
 }) {
+  const script = route === 'development' && item.role === 'assistant'
+    ? item.text?.match(/\x60{3}(?:javascript|js|python|py)\s*\n([\s\S]*?)\x60{3}/i)?.[1]
+    : undefined;
   return <div className="rd-agent-turn">
     {!!item.activities?.length && <AgentActivities activities={item.activities} route={route} onDrill={onDrill} onSave={onSave} />}
     {item.text && <Bubble placement={item.role === 'user' ? 'end' : 'start'}
-      footer={<Tooltip title="复制消息"><Button size="small" type="text" icon={<CopyOutlined />} aria-label="复制消息" onClick={() => onCopy(item.text)} /></Tooltip>}
+      footer={<>{script && <Button size="small" type="link" onClick={() => onCopy(script)}>复制脚本</Button>}<Tooltip title="复制消息"><Button size="small" type="text" icon={<CopyOutlined />} aria-label="复制消息" onClick={() => onCopy(item.text)} /></Tooltip></>}
       content={item.role === 'assistant' ? <XMarkdown dompurifyConfig={markdownOptions} escapeRawHtml openLinksInNewTab>{item.text}</XMarkdown> : item.text} />}
   </div>;
 });

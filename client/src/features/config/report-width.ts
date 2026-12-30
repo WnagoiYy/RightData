@@ -49,7 +49,7 @@ let pen: CanvasRenderingContext2D | null | undefined
 let family: string
 
 export function reportSizer(enabled: boolean | undefined, report: unknown, rows?: Record<string, unknown>[]) {
-  const prefix = 'rd:report-width:2:' + JSON.stringify(report) + ':'
+  const prefix = 'rd:report-width:3:' + JSON.stringify(report) + ':'
   const naturalWidths: number[] = []
   const size = (maximum: number, field: string, title: string, format: unknown, display: (value: unknown) => string, extra = 0) => {
     if (enabled === false) return maximum
@@ -68,12 +68,9 @@ export function reportSizer(enabled: boolean | undefined, report: unknown, rows?
           family = getComputedStyle(document.body).fontFamily
         }
         if (!pen) return maximum
-        // Include cell padding, border, sorter and its gap at the default 13px size.
+        // The overlay sorter uses the cell padding, not the title's text area.
         pen.font = '600 13px ' + family
-        const titleWidth = pen.measureText(title).width
-        // Keep short labels intact. Round up to a whole CJK character for odd lengths.
-        const heading = titleWidth <= 52 ? titleWidth : Math.ceil(titleWidth / 26) * 13
-        let width = Math.max(64, heading + 52)
+        let width = Math.max(64, pen.measureText(title).width + 28)
         pen.font = '13px ' + family
         for (let i = 0; i < Math.min(50, rows.length); i++) {
           const text = display(rows[i][field])

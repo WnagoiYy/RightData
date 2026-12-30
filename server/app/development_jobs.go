@@ -50,13 +50,19 @@ func (c *CollectorController) UploadDevelopment(ctx context.Context, r *Developm
 	}
 	var job struct {
 		ID, Name, SQL, Table, DatasetID string
-		Sources                         []struct{ Type string }
+		Sources                         []struct{ Type, Language, Script string }
 		Schedule                        *struct{ Enabled bool }
 	}
 	if len(r.Definition) > 2<<20 || json.Unmarshal([]byte(r.Definition), &job) != nil || job.ID == "" || len(job.ID) > 100 || strings.TrimSpace(job.Name) == "" || job.Schedule == nil || job.Sources == nil || job.Table == "" || job.DatasetID == "" {
 		return nil, Error(400, "invalid_job", "任务定义不完整")
 	}
 	for _, src := range job.Sources {
+		if src.Type == "script" {
+			if (src.Language != "javascript" && src.Language != "python") || strings.TrimSpace(src.Script) == "" || len(src.Script) > 512*1024 {
+				return nil, Error(400, "invalid_job", "采集脚本配置无效")
+			}
+			continue
+		}
 		if src.Type != "file" && src.Type != "dacp" && src.Type != "sql" {
 			return nil, Error(400, "invalid_job", "任务来源无效")
 		}

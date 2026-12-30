@@ -125,7 +125,9 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 	}
 
 	applied := true
-	if input.Category == "client_export" {
+	// Standalone workbook receipts never update server job state.
+	workbook := input.Category == "client_export" && strings.HasPrefix(input.TargetID, "RD-") && clientEventUUID.MatchString(strings.TrimPrefix(input.TargetID, "RD-"))
+	if input.Category == "client_export" && !workbook {
 		var ownerID, kind string
 		err = tx.QueryRowContext(ctx, `SELECT actor_id,kind FROM jobs WHERE id=?`, input.TargetID).Scan(&ownerID, &kind)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -168,7 +170,7 @@ func (a *App) AcceptClientEvent(ctx context.Context, user *User, input ClientEve
 	if err != nil {
 		return ClientEventReceipt{}, err
 	}
-	if input.Category == "client_export" && applied {
+	if input.Category == "client_export" && !workbook && applied {
 		_, err = tx.ExecContext(ctx, `INSERT INTO rdlog.main.client_event_latest(actor_id,target_id,stage,event_id,occurred_at) VALUES(?,?,?,?,?) ON CONFLICT(actor_id,target_id,stage) DO UPDATE SET event_id=excluded.event_id,occurred_at=excluded.occurred_at`,
 			user.ID, input.TargetID, input.Action, input.EventID, occurredAt.Format(time.RFC3339Nano))
 		if err != nil {

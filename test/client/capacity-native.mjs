@@ -210,7 +210,7 @@ try {
       const input = new Uint8Array(file);
       const bytes = input.length;
       const received = performance.now();
-      const output = await workbookBytes(input, '测试');
+      const output = await workbookBytes(input, '测试', { name:'测试', company:'', position:'', source:'测试', id:'RD-'+crypto.randomUUID(), actor:'capacity', time:new Date().toISOString(), png:Uint8Array.from(atob(document.createElement('canvas').toDataURL().split(',')[1]),c=>c.charCodeAt(0)) });
       const finished = performance.now();
       const { openImportSession } = await import('/assets/' + reader);
       const controller = new AbortController();
@@ -241,7 +241,7 @@ try {
   assert.ok(excel.transferred);
   const { body, ...stats } = excel;
   const workbook = XLSX.read(Buffer.from(body, 'base64'), { type: 'buffer', raw: true, dense: true });
-  assert.deepEqual(workbook.SheetNames, ['测试']);
+  assert.deepEqual(workbook.SheetNames, ['数据安全','测试']);
   const cells = XLSX.utils.sheet_to_json(workbook.Sheets['测试'], { header: 1, raw: true });
   assert.equal(cells.length, 16001);
   for (let i = 0; i < 16000; i++) assert.deepEqual(cells[i + 1], [String(9007199254740993n + BigInt(i)), i, '华南地区，销售部门']);

@@ -250,7 +250,7 @@ pub(super) fn input_files(kind: &str, config: &Value) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn cell_value(cell: &Data) -> Result<Value> {
+pub(super) fn cell_value(cell: &Data) -> Result<Value> {
     Ok(match cell {
         Data::Int(v) => json!(v),
         Data::Float(v) => json!(v),

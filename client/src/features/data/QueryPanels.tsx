@@ -7,11 +7,12 @@ export function QueryPanels({ mode, query, children }: { mode: QueryMode; query:
   const drag = useRef<{ y: number; height: number } | null>(null)
   const [bounds, setBounds] = useState({ available: 600, width: 900 })
   const [sizes, setSizes] = useState<Partial<Record<QueryMode, number>>>({})
+  const divider = mode === 'sql' ? 8 : 12
   useLayoutEffect(() => {
     const element = container.current
     if (!element) return
     const measure = () => setBounds(current => {
-      const available = Math.max(0, element.clientHeight - 12)
+      const available = Math.max(0, element.clientHeight - divider)
       const width = element.clientWidth
       return current.available === available && current.width === width ? current : { available, width }
     })
@@ -19,15 +20,15 @@ export function QueryPanels({ mode, query, children }: { mode: QueryMode; query:
     observer.observe(element)
     measure()
     return () => observer.disconnect()
-  }, [])
+  }, [divider])
   const { available, width } = bounds
-  const defaultSize = mode === 'sql' ? 184 : width < 460 ? 184 : width < 620 ? 144 : 112
+  const defaultSize = mode === 'sql' ? Math.round(available * .6) : width < 460 ? 184 : width < 620 ? 144 : 112
   const minimum = Math.min(mode === 'sql' ? 112 : 76, Math.floor(available * .35))
-  const reservedResult = Math.min(mode === 'sql' ? 200 : 240, Math.max(0, available - minimum))
+  const reservedResult = Math.min(mode === 'sql' ? 192 : 240, Math.max(0, available - minimum))
   const maximum = Math.max(minimum, available - reservedResult)
   const height = Math.max(minimum, Math.min(maximum, sizes[mode] ?? defaultSize))
   const resize = (next: number) => setSizes(current => ({ ...current, [mode]: Math.round(Math.max(minimum, Math.min(maximum, next))) }))
-  return <div ref={container} className="rd-query-panels" style={{ gridTemplateRows: `${height}px 12px minmax(0, 1fr)` }}>
+  return <div ref={container} className="rd-query-panels" data-mode={mode} style={{ gridTemplateRows: `${height}px ${divider}px minmax(0, 1fr)` }}>
     <div className="rd-query-input">{query}</div>
     <div
       className="rd-query-resizer"

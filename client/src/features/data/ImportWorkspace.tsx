@@ -43,6 +43,7 @@ import {
 } from './data-utils'
 import { DataJobHistory, useRecoverableJob } from './job-recovery'
 import { JobNotice } from './JobNotice'
+import { importCsvPayload } from './import-runtime'
 import type { ImportSession, SheetPreview } from './import-runtime'
 import type {
   DataFeatureProps,
@@ -98,19 +99,27 @@ function cacheUpload(taskScope: string | undefined, fingerprint: string, receipt
   }
 }
 
-export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProps) {
+export type ImportedTarget = {
+  datasetId: string; table: string; mappings: ImportMapping[]; rows: number; jobId?: string
+}
+export type ResultSource = {
+  data: SheetPreview; datasetId: string; table: string
+  onFinish: (target: ImportedTarget) => void
+  onBusy: (active: boolean) => void
+}
+export function ImportWorkspace({ api, permissions, taskScope, source }: DataFeatureProps & { source?: ResultSource }) {
   const { message } = App.useApp()
-  const [targetMode, setTargetMode] = useState<ImportTargetMode>('existing')
+  const [targetMode, setTargetMode] = useState<ImportTargetMode>(source ? 'create' : 'existing')
   const { datasets, datasetId, setDatasetId, tables, tableName, setTableName, fields: targetFields } =
-    useDataCatalog(api, true, targetMode === 'existing')
-  const [newTableName, setNewTableName] = useState('')
+    useDataCatalog(api, true, targetMode === 'existing', source?.datasetId)
+  const [newTableName, setNewTableName] = useState(source?.table ?? '')
   const [importMode, setImportMode] = useState<ImportMode>('append')
   const [keyFields, setKeyFields] = useState<string[]>([])
   const [conditionField, setConditionField] = useState('')
   const [conditionValue, setConditionValue] = useState('')
   const [workbook, setWorkbook] = useState<ImportSession | null>(null)
   const [sheetName, setSheetName] = useState('')
-  const [parsed, setParsed] = useState<SheetPreview | null>(null)
+  const [parsed, setParsed] = useState<SheetPreview | null>(() => source ? { ...source.data, rows: source.data.rows.slice(0, 50) } : null)
   const [mappings, setMappings] = useState<ImportMapping[]>([])
   const [parsing, setParsing] = useState(false)
   const fileSequence = useRef(0)
@@ -230,8 +239,32 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
   const selectedMappings = useMemo(() => mappings.filter((mapping) => mapping.included && mapping.target), [mappings])
   const availableTargetNames = targetMode === 'create' ? selectedMappings.map((mapping) => mapping.target) : targetFields.map((field) => field.name)
 
-  const submitImport = async () => {
-    if (!parsed || !workbook || !datasetId) return
+  const pending = useRef<ImportedTarget | null>(null)
+  const createdSchema = useRef(new Map<string, string>())
+  const [locked, setLocked] = useState(false)
+  useEffect(() => {
+    const active = pending.current
+    if (!source || !active || !job || active.jobId !== job.id || !terminalStates.has(job.state)) return
+    pending.current = null
+    setLocked(false)
+    source.onBusy(false)
+    if (job.state !== 'succeeded') return
+    const rows = Number(parseJobResult(job.result)?.insertedRows)
+    if (rows !== active.rows) {
+      message.error('实际写入行数与采集结果不一致，请核对新表，勿重复导入')
+      setLocked(true)
+      return
+    }
+    source.onFinish(active)
+  }, [job, source, message])
+
+  const submitImport = async (schemaOnly = false) => {
+    if (!parsed || (!workbook && !source) || !datasetId || submitting || locked) return
+    if (source && (!canSchema || !canWrite)) return
+    if (source && mappings.some(m => m.included && !m.target.trim())) {
+      message.warning('请填写目标字段名')
+      return
+    }
     const target = targetMode === 'create' ? newTableName.trim() : tableName
     if (!target) {
       message.warning('请选择或输入目标数据表')
@@ -243,6 +276,10 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
         return
       }
       const valid = /^[\p{L}_][\p{L}\p{Nd}_]*$/u
+      if (new Set(selectedMappings.map(m => m.target.toLowerCase())).size !== selectedMappings.length) {
+        message.warning('目标字段名不能重复')
+        return
+      }
       const bad = selectedMappings.find(m => !valid.test(m.target))
       if (!valid.test(target) || bad) {
         message.warning((!valid.test(target) ? '表名' : `目标字段「${bad?.target}」`) + '只能包含文字、数字和下划线，且不能以数字开头')
@@ -262,9 +299,12 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       return
     }
     setSubmitting(true)
+    source?.onBusy(true)
     let schemaOperation: ReturnType<typeof stableOperation> | undefined
     try {
-      const csv = await workbook.csv(parsed.sheetName, effectiveMappings)
+      let uploadId = ''
+      if (!schemaOnly) {
+      const csv = source ? await importCsvPayload(source.data, effectiveMappings) : await workbook!.csv(parsed.sheetName, effectiveMappings)
       const fingerprint = csv.sha256
       let receipt = uploadCache.current?.fingerprint === fingerprint && usableUpload(uploadCache.current.receipt)
         ? uploadCache.current.receipt
@@ -275,6 +315,8 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
         cacheUpload(taskScope, fingerprint, receipt)
       }
       uploadCache.current = { fingerprint, receipt }
+      uploadId = receipt.uploadId
+      }
       if (targetMode === 'create') {
         const compositeKey = keyFields.length > 1 ? keyFields : []
         const schemaBody = {
@@ -290,12 +332,19 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
         }
         schemaOperation = stableOperation('import-table', { datasetId, body: schemaBody })
         const path = `/api/v1/datasets/${encodePath(datasetId)}`
-        try {
+        const schemaKey = JSON.stringify(schemaBody)
+        const identity = JSON.stringify([datasetId, target])
+        const previousSchema = createdSchema.current.get(identity)
+        if (source && previousSchema && previousSchema !== schemaKey) {
+          throw new Error('新表已创建，请恢复原字段配置或更换表名')
+        }
+        if (!source || previousSchema !== schemaKey) try {
           await api.request(path + '/schema:mutate', {
             method: 'POST',
             idempotencyKey: schemaOperation.key,
             body: schemaBody,
           })
+          if (source) createdSchema.current.set(identity, schemaKey)
         } catch (error) {
           const catalog = await api.request<{ tables: string[] }>(path + '/tables').catch(() => undefined)
           if (catalog?.tables.some(name => name.toLowerCase() === target.toLowerCase())) {
@@ -304,10 +353,15 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
           throw error
         }
       }
+      if (schemaOnly && source) {
+        if (schemaOperation) settleOperation(schemaOperation)
+        source.onFinish({ datasetId, table: target, mappings: selectedMappings, rows: 0 })
+        return
+      }
       const jobBody = {
         datasetId,
         table: target,
-        uploadId: receipt.uploadId,
+        uploadId,
         mode: importMode,
         columns: selectedMappings.map((mapping) => mapping.target),
         keyFields: importMode === 'merge' || importMode === 'skip_existing' ? keyFields : [],
@@ -330,13 +384,18 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
         progress: { phase: created.state },
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        expiresAt: receipt.expiresAt,
+        expiresAt: uploadCache.current!.receipt.expiresAt,
       } satisfies DataJob
+      if (source) {
+        pending.current = { datasetId, table: target, mappings: selectedMappings, rows: source.data.rowCount, jobId: created.jobId }
+        setLocked(true)
+      }
       rememberSubmitted(submitted, target)
     } catch (error) {
       message.error(errorMessage(error))
     } finally {
       setSubmitting(false)
+      if (!pending.current) source?.onBusy(false)
     }
   }
 
@@ -382,7 +441,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
     }
   }) ?? [], [parsed, effectiveMappings])
 
-  if (!canWrite) {
+  if (!canWrite || (source && !canSchema)) {
     return <div className="rd-workspace rd-permission-empty"><Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="没有数据写入权限" /></div>
   }
 
@@ -390,15 +449,15 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
   const result = parseJobResult(job?.result)
 
   return <section className="rd-workspace rd-import-workspace">
-    <aside className="rd-import-config">
-      <div className="rd-import-target-switch">
+    <aside className="rd-import-config" inert={!!source && (submitting || locked)}>
+      {!source && <div className="rd-import-target-switch">
         <Segmented<ImportTargetMode>
           block
           value={targetMode}
           options={[{ value: 'existing', label: '导入已有表' }, { value: 'create', label: '新建表导入', disabled: !canSchema }]}
           onChange={(value) => { setTargetMode(value); setKeyFields([]); clearJob() }}
         />
-      </div>
+      </div>}
       <label className="rd-control-label">数据集</label>
       <Select showSearch optionFilterProp="label" value={datasetId || undefined} placeholder="选择数据集" options={datasets.map((item) => ({ value: item.id, label: item.name }))} onChange={setDatasetId} />
       {targetMode === 'existing' ? <>
@@ -409,6 +468,11 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
         <Input value={newTableName} placeholder="例如 monthly_sales" onChange={(event) => setNewTableName(event.target.value)} />
       </>}
 
+      {source ? <div style={{display:'flex', gap:8, marginTop:'auto', justifyContent:'flex-end'}}>
+        <Button disabled={locked || submitting || !datasetId || !selectedMappings.length} onClick={() => void submitImport(true)}>仅建表</Button>
+        <Button type="primary" loading={submitting || !!pending.current} disabled={locked || !datasetId || !selectedMappings.length || !parsed?.rowCount}
+          onClick={() => void submitImport()}>建表并导入</Button>
+      </div> : <>
       <label className="rd-control-label">导入方式</label>
       <Radio.Group className="rd-import-modes" value={importMode} onChange={(event) => setImportMode(event.target.value as ImportMode)}>
         <Radio value="append">追加</Radio>
@@ -449,19 +513,19 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
       </div>}
       {workbook && workbook.sheetNames.length > 1 && <Select aria-label="工作表" value={sheetName} options={workbook.sheetNames.map((name) => ({ value: name, label: name }))} onChange={(name) => void parseSheet(workbook, name)} />}
 
-      <Button type="primary" block icon={<CloudUploadOutlined />} loading={submitting} disabled={!parsed || !datasetId || !selectedMappings.length || Boolean(job && !terminalStates.has(job.state))} onClick={() => void submitImport()}>提交导入任务</Button>
+      <Button type="primary" block icon={<CloudUploadOutlined />} loading={submitting} disabled={!parsed || !datasetId || !selectedMappings.length || Boolean(job && !terminalStates.has(job.state))} onClick={() => void submitImport()}>提交导入任务</Button></>}
     </aside>
 
     <main className="rd-import-stage">
       <div className="rd-import-stage-head">
         <span><b>{parsed ? `${parsed.sheetName} · 字段映射` : '字段映射'}</b>{parsed && <small>{selectedMappings.length}/{parsed.headers.length} 个字段参与导入</small>}</span>
-      <DataJobHistory
+      {!source && <DataJobHistory
         kind="import"
         api={api}
         datasets={datasets}
         taskScope={taskScope}
         references={jobReferences}
-      /></div>
+      />}</div>
 
 
 
@@ -482,7 +546,7 @@ export function ImportWorkspace({ api, permissions, taskScope }: DataFeatureProp
 
       {!parsed ? <Empty className="rd-import-empty" image={Empty.PRESENTED_IMAGE_SIMPLE} description="选择文件后在此预览和映射字段" /> : <Spin spinning={parsing}>
         {targetMode === 'existing' && !targetFields.length && <Alert type="warning" showIcon title="目标表结构尚未加载，暂不能完成字段映射" />}
-        <div className="rd-mapping-table"><Table<ImportMapping> rowKey="source" size="small" bordered pagination={false} columns={mappingColumns} dataSource={mappings} scroll={{ x: 660, y: 236 }} /></div>
+        <div className="rd-mapping-table" inert={!!source && (submitting || locked)}><Table<ImportMapping> rowKey="source" size="small" bordered pagination={false} columns={mappingColumns} dataSource={mappings} scroll={{ x: 660, y: 236 }} /></div>
         <div className="rd-preview-head"><b>数据预览</b><span>显示前 {Math.min(parsed.rowCount, 50)} 行，共 {parsed.rowCount.toLocaleString()} 行</span></div>
         <Table<Record<string, unknown>>
           className="rd-preview-table"

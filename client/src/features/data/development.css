@@ -20,7 +20,7 @@
 .dev-days [data-state='ok'] {
   background: #58b584;
 }
-.dev-days [data-state='waiting'] {
+.dev-days [data-state='empty'] {
   background: #e9ab3d;
 }
 .dev-days [data-state='failed'] {
@@ -80,8 +80,11 @@
   border: 1px solid var(--rd-line);
   overflow: hidden;
 }
+.dev-import-bar { display: flex; justify-content: flex-end; margin-bottom: 4px; }
+.dev-preview > .workspace-table { min-height: 0; flex: 1; }
 .dev-preview {
   display: flex;
+  flex-direction: column;
   min-height: 100px;
   height: 32%;
   margin-top: 12px;

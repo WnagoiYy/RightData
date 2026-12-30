@@ -211,7 +211,7 @@ export async function verifyDailyFlow({call,invoke,db,runtime,page,login,session
     },{timeout:60000}).toBe(true);
     const bytes=await readFile(new URL(delivery.fileUri));
     const book=XLSX.read(bytes,{type:'buffer'});
-    const cells=XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[0]],{header:1});
+    const cells=XLSX.utils.sheet_to_json(book.Sheets[book.SheetNames[1]],{header:1});
     assert.equal(cells.length,report.total+1);
     assert.ok(cells.slice(1).every(row=>String(row[cells[0].indexOf('账期')])===date.replaceAll('-','')));
     await writeFile(new URL('渠道日报_'+date.replaceAll('-','')+'.xlsx',results),bytes);

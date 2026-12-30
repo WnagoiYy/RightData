@@ -1,5 +1,7 @@
 import { Channel } from '@tauri-apps/api/core';
-import { dateCell, inferColumnType } from './data-utils';
+import { ImportWorkspace, type ImportedTarget } from './ImportWorkspace';
+import type { SheetPreview } from './import-runtime';
+import { dateCell, inferColumnType, inferImportTypes, hasPermission } from './data-utils';
 import type { DataField } from './types';
 import { TaskLocation } from './TaskLocation';
 import { StringPicker } from '../../components/StringPicker';
@@ -42,11 +44,12 @@ import {
 import dayjs from 'dayjs';
 import { saveLocalFile, native, errorMessage, type Api } from '../../lib/api';
 import { WorkspaceTable } from '../../components/WorkspaceTable';
+import ScriptSource, { defaultScript, type ScriptConfig } from './ScriptSource';
 import SqlEditor from './SqlEditor';
 import './development.css';
 
-type Source = {
-  type: 'file' | 'dacp' | 'sql';
+type Source = ScriptConfig & {
+  type: 'file' | 'dacp' | 'sql' | 'script';
   alias: string;
   path: string;
   sheet: string;
@@ -77,6 +80,7 @@ type Job = {
   id: string;
   name: string;
   sources: Source[];
+  importMapping?: { source: string; target: string }[];
   sql: string;
   datasetId: string;
   table: string;
@@ -89,6 +93,7 @@ type Job = {
   schedule: Schedule;
 };
 type Log = {
+  emptyResult?: boolean;
   id: string;
   task: string;
   name: string;
@@ -244,12 +249,12 @@ function BackfillDialog({ tasks, day, close, refresh }: {
   </Modal>;
 }
 
-type Preview = { rows: Record<string, unknown>[]; columns: string[]; types?: string[] };
+type Preview = { cacheKey?: string; rows: Record<string, unknown>[]; columns: string[]; types?: string[] };
 type Option = { name: string; datasetId: string };
 const call = <T,>(action: string, options: object = {}) =>
   native<T>('development_command', { request: { action, ...options } });
 const options = (names: string[]) => names.map((value) => ({ value, label: value }));
-const sourceLabels = { dacp: 'DACP', file: '文件直传', sql: '本地 SQL' };
+const sourceLabels = { dacp: 'DACP', file: '文件直传', sql: '本地 SQL', script: '脚本' };
 const checkExamples = {
   dacp: [
     '-- 取消注释后逐条检查，全部大于 0 或为 TRUE 才采集',
@@ -285,7 +290,8 @@ const source = (type: Source['type'], alias = 'DACP'): Source => ({
       : type === 'dacp'
         ? "-- SELECT * FROM orders WHERE stat_date = '${taskid}' AND airline = '东方航空';"
         : '',
-  checkSql: type === 'file' ? undefined : checkExamples[type],
+  ...(type === 'script' ? defaultScript : {}),
+  checkSql: type === 'file' || type === 'script' ? undefined : checkExamples[type],
   dsName: 'VERTICA_MKT_9Z999_1',
   dsSchema: 'gz999',
   env: 'prod',
@@ -298,7 +304,7 @@ const fresh = (): Job => ({
   id: '',
   name: '',
   sql: '',
-  sources: [source('dacp')],
+  sources: [],
   datasetId: '',
   table: '',
   mode: 'partition',
@@ -316,7 +322,7 @@ const fresh = (): Job => ({
     dateOffsetDays: -1,
   },
 });
-const jobFields = new Set(Object.keys(fresh()));
+const jobFields = new Set([...Object.keys(fresh()), 'importMapping']);
 function jobDefinition(job: Job): Job {
   return Object.fromEntries(Object.entries(job).filter(([key]) => jobFields.has(key))) as Job;
 }
@@ -335,9 +341,14 @@ function formatsFor(field?: DataField) {
 const today = () => dayjs(Date.now() + 8 * 3600000).subtract(-new Date().getTimezoneOffset(), 'minute');
 const isMonthly = (job?: Job) => job?.mode === 'partition' && job.periodFormat === 'month';
 const stamp = (log: Log) => new Date(log.at * 1000).toLocaleString('zh-CN', { hour12: false });
+const emptyPeriod = (log?: Log) => log?.emptyResult || (log?.state === 'succeeded' && log.rows === 0);
 const badge = (log?: Log) =>
   !log ? (
     <Tag>未执行</Tag>
+  ) : emptyPeriod(log) ? (
+    <Tooltip title={log.error}>
+      <Tag color="warning">0 行</Tag>
+    </Tooltip>
   ) : log.state === 'waiting' ? (
     <Tooltip title={log.error}>
       <Tag color="warning">待就绪</Tag>
@@ -462,7 +473,7 @@ function TaskMonitor({ close }: { close: () => void }) {
   </Modal>;
 }
 
-export default function Development({ api, logsOnly }: { api: Api; logsOnly: boolean }) {
+export default function Development({ api, logsOnly, agentAllowed, permissions, taskScope }: { api: Api; logsOnly: boolean; agentAllowed?: boolean; permissions?: string[]; taskScope?: string }) {
   const { notification, modal } = App.useApp();
   const [monitorOpen, setMonitorOpen] = useState(false);
   const [scope, setScope] = useState<'local' | 'cloud'>('local');
@@ -583,7 +594,15 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
   const targetFields = schema?.path === schemaPath ? schema.fields : [];
   const initial = useRef('');
   const upload = useRef<HTMLInputElement>(null);
+  const [importData, setImportData] = useState<SheetPreview>();
+  const [importBusy, setImportBusy] = useState(false);
+  const initialImport = useRef<{date:string; datasetId:string; table:string; rows:number; jobId:string} | undefined>(undefined);
   const previewTicket = useRef(0);
+  useEffect(() => {
+    const cacheKey = preview?.cacheKey;
+    return () => { if (cacheKey) void call('discard_preview', {cacheKey}).catch(() => {}); };
+  }, [preview?.cacheKey]);
+  useEffect(() => () => { previewTicket.current++; }, []);
   const resetPreview = () => {
     previewTicket.current++;
     setPreview(undefined);
@@ -596,6 +615,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
     ) {
       job = { ...job, sources: [{ ...source('sql'), sql: job.sql }], sql: '' };
     }
+    initialImport.current = undefined;
     initial.current = JSON.stringify(job);
     setDraft(job);
     setActive(0);
@@ -698,7 +718,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
   };
   const save = (job: Job) =>
     perform('save', async () => {
-      await call('save', { job });
+      await call('save', { job, initialImport: draft ? initialImport.current : undefined });
       setDraft(undefined);
       notification.success({ title: '任务已保存', placement: 'bottomRight' });
       await load();
@@ -727,7 +747,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       typeof definition.name !== 'string' ||
       typeof definition.sql !== 'string' ||
       definition.sources.some(
-        (x: Source) => !x || !['file', 'dacp', 'sql'].includes(x.type) || typeof x.alias !== 'string',
+        (x: Source) => !x || !['file', 'dacp', 'sql', 'script'].includes(x.type) || typeof x.alias !== 'string',
       )
     )
       throw Error('无效的数据开发任务');
@@ -738,7 +758,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       id: '',
       datasetId: '',
       schedule: { ...defaults.schedule, ...definition.schedule, enabled: false },
-      sources: definition.sources.map((x: Source) => ({ ...source(x.type), ...x })),
+      sources: definition.sources.map((x: Source) => ({ ...source(x.type), ...x, ...(x.type === 'script' ? { variables: [] } : {}) })),
     });
   };
   const exportDefinition = (job: Job) =>
@@ -790,16 +810,16 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       });
     });
   const saveChecked = (job: Job) => {
+    if (!job.sources.length && !job.sql.trim()) {
+      notification.warning({ title: '请添加数据源', placement: 'bottomRight' });
+      return;
+    }
     if (
       draft &&
       job.mode === 'partition' &&
       (!job.periodField?.trim() || (schemaPath && !targetFields.some((f) => f.name === job.periodField)))
     ) {
       notification.warning({ title: '请选择目标表的账期字段', placement: 'bottomRight' });
-      return;
-    }
-    if (!job.sources.length && !job.sql.trim()) {
-      notification.warning({ title: '请添加数据源', placement: 'bottomRight' });
       return;
     }
     if (job.schedule.enabled && job.mode === 'replace') {
@@ -1017,7 +1037,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                           title={
                             key +
                             ' · ' +
-                            (log?.error || (n ?? log?.rows ?? '—') + ' 行') +
+                            (log?.error || (emptyPeriod(log) ? '0 行' : (n ?? log?.rows ?? '—') + ' 行')) +
                             (log ? ' · ' + stamp(log) : '')
                           }
                         >
@@ -1025,11 +1045,13 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                             disabled={!!busy}
                             aria-label={'重新采集 ' + key}
                             data-state={
-                              log?.state === 'failed' || log?.state === 'waiting'
-                                ? log.state
-                                : n || log?.state === 'succeeded'
-                                  ? 'ok'
-                                  : ''
+                              emptyPeriod(log)
+                                ? 'empty'
+                                : log?.state === 'failed' || log?.state === 'waiting'
+                                  ? 'failed'
+                                  : n || log?.state === 'succeeded'
+                                    ? 'ok'
+                                    : ''
                             }
                             onClick={() => setBackfill({ tasks: [j], day: d })}
                           />
@@ -1118,6 +1140,8 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
   const formats = formatsFor(targetFields.find((f) => f.name === j.periodField));
   const format = formats.find((f) => f.value === j.periodFormat) ?? formats[0];
   const patch = (p: Partial<Job>) => {
+    if (p.datasetId !== undefined || p.table !== undefined) p.importMapping = undefined;
+    if (p.datasetId !== undefined || p.table !== undefined || p.sources || p.sql !== undefined) initialImport.current = undefined;
     setDraft({ ...j, ...p });
     if (p.sources || p.sql !== undefined) resetPreview();
     else if (
@@ -1191,7 +1215,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         }
       }
       if (ticket !== previewTicket.current) return;
-      const written = [...output.columns];
+      const written = j.importMapping?.map(m => m.target) ?? [...output.columns];
       if (j.mode === 'partition' && j.addPeriod && j.periodField) written.push(j.periodField);
       if (written.length !== fields.length) {
         notification.warning({
@@ -1231,7 +1255,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
       );
       patch(item ? { sources } : { sql: '' });
     };
-    if (item && !item.path && !item.sql && !item.checkSql) return apply();
+    if (item && !item.path && !item.sql && !item.checkSql && !item.script) return apply();
     modal.confirm({
       centered: true,
       title: '移除“' + (item?.alias || '合并 SQL') + '”？',
@@ -1266,26 +1290,45 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
     }
     patch({ sources: j.sources.map((item, i) => (i === rename.index ? { ...item, alias } : item)) });
   };
-  const create = async () => {
-    if (!preview?.columns.length || !j.datasetId || !j.table) return;
-    await api.request('/api/v1/datasets/' + encodeURIComponent(j.datasetId) + '/schema:mutate', {
-      method: 'POST',
-      idempotencyKey: crypto.randomUUID(),
-      body: {
-        action: 'create_table',
-        table: j.table,
-        fields: [
-          ...preview.columns,
-          ...(j.mode === 'partition' && j.addPeriod ? [j.periodField] : []),
-        ].map((name, index) => ({
-          name,
-          dataType: preview.types?.[index] ?? (j.periodFormat === 'iso' ? 'DATE' : 'BIGINT'),
-          nullable: true,
-        })),
-      },
+  const prepareImport = () => perform('prepare_import', async () => {
+    const ticket = previewTicket.current;
+    const full = await call<{ columns:string[]; rows:unknown[][]; rowCount:number }>('prepare_import', {
+      job:j, date:date.format('YYYYMMDD'), cacheKey:preview?.cacheKey,
     });
-    setTables([...tables, j.table]);
-    notification.success({ title: '已创建目标表', placement: 'bottomRight' });
+    if (ticket !== previewTicket.current) return;
+    if (!full.columns?.length || !Array.isArray(full.rows) || full.rowCount !== full.rows.length ||
+        full.rows.some(row => !Array.isArray(row) || row.length !== full.columns.length)) {
+      throw Error('采集结果不完整，已停止导入');
+    }
+    const headers = [...full.columns];
+    const inferredTypes = inferImportTypes(headers,full.rows);
+    if (autoPeriod) {
+      const field = j.periodField.trim();
+      if (!field || headers.includes(field)) throw Error('请指定不与结果字段重名的自动账期列');
+      headers.push(field);
+      inferredTypes.push(j.periodFormat === 'iso' ? 'DATE' : 'BIGINT');
+      const period = date.format(format.label);
+      for (const row of full.rows) row.push(period);
+    }
+    setImportData({name:j.name || '采集结果',sheetName:j.sources.length>1 ? '全部来源合并结果' : '采集结果',
+      headers, rows:full.rows, rowCount:full.rowCount,inferredTypes});
+  });
+  const finishImport = (target:ImportedTarget) => {
+    const { datasetId, table, mappings, rows, jobId } = target;
+    const generated = autoPeriod ? mappings.find(m => m.source === j.periodField.trim()) : undefined;
+    const period = generated ?? mappings.find(m => m.source === j.periodField || m.target === j.periodField)
+      ?? mappings.find(m => /^(stat_date|op_time|taskid|数据日期|账期|数据月份|统计日期|month_id)$/i.test(m.source))
+      ?? mappings.find(m => m.dataType === 'DATE');
+    const periodFormat = period?.dataType === 'DATE' ? 'iso'
+      : period && /月份|month_id/i.test(period.source) ? 'month' : j.periodFormat;
+    if (jobId) initialImport.current = {datasetId,table,rows,jobId,date:date.format('YYYYMMDD')};
+    setDraft({...j, datasetId, table, name:j.name.trim() ? j.name : table,
+      periodField:period?.target ?? '', periodFormat, addPeriod:!!generated,
+      importMapping:mappings.filter(m => m !== generated).map(({source,target}) => ({source,target})),
+    });
+    if (datasetId===j.datasetId) setTables(prev => [...new Set([...prev,table])]);
+    setImportData(undefined);
+    notification.success({title:jobId ? '已建表并导入 ' + rows.toLocaleString() + ' 行' : '已创建目标表',placement:'bottomRight'});
   };
   return (
     <div className="workspace-stack dev-workspace">
@@ -1333,8 +1376,23 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
         </Button>
       </div>
       <div className="dev-split">
+        {importData && <Modal title="新建表导入" centered open width="min(1100px, 94vw)" footer={null}
+          closable={!importBusy} maskClosable={false} keyboard={!importBusy} onCancel={() => setImportData(undefined)}
+          styles={{body:{height:'min(68vh, 680px)',overflow:'hidden'}}}>
+          <ImportWorkspace api={api} permissions={permissions} taskScope={taskScope} source={{
+            data:importData, datasetId:j.datasetId, table:tables.includes(j.table) ? '' : j.table,
+            onFinish:finishImport, onBusy:setImportBusy,
+          }} />
+        </Modal>}
         <section className="dev-body" aria-label="数据源">
-          <Tabs
+          {!j.sources.length && !j.sql ? (
+            <Space wrap className="dev-first">
+              {Object.entries(sourceLabels).map(([key, label]) => (
+                <Button key={key} icon={<PlusOutlined />} aria-label={'添加' + label}
+                  onClick={() => add(key as Source['type'])}>{label}</Button>
+              ))}
+            </Space>
+          ) : <Tabs
             type="line"
             size="small"
             tabBarGutter={18}
@@ -1402,13 +1460,8 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                   ]
                 : []),
             ]}
-          />
+          />}
           <div className="dev-content">
-            {!s && !legacy && (
-              <Button className="dev-first" icon={<PlusOutlined />} onClick={() => add('dacp')}>
-                添加 DACP 数据源
-              </Button>
-            )}
             {s?.type === 'file' && (
               <div className="dev-grid">
                 <label className="dev-wide">
@@ -1491,7 +1544,9 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                 )}
               </div>
             )}
-            {s && s.type !== 'file' && (
+            {s?.type === 'script' && <ScriptSource key={active} source={s} date={date.format('YYYYMMDD')} change={setSource}
+              busy={busy} test={() => void test()} agentAllowed={agentAllowed} />}
+            {s && s.type !== 'file' && s.type !== 'script' && (
               <>
                 <strong className="dev-sql-heading">前置检查 SQL</strong>
                 <div className="dev-sql dev-check">
@@ -1567,7 +1622,8 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
             )}
           </div>
           {preview && (
-            <div className="dev-preview" style={{ height: preview.rows.length < 3 ? 110 : undefined }}>
+            <div className="dev-preview" style={{ height: preview.rows.length < 3 ? 144 : undefined }}>
+              {hasPermission(permissions, 'data.write') && hasPermission(permissions, 'schema.manage') && <div className="dev-import-bar"><Button size="small" loading={busy === 'prepare_import'} disabled={!!busy} onClick={prepareImport}>新建表导入</Button></div>}
               <WorkspaceTable
                 size="small"
                 rowKey={(row) => String(preview.rows.indexOf(row))}
@@ -1798,12 +1854,8 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
             {preview && (!j.sql || legacy) && (
               <>
                 <Space>
-                  <strong>按顺序写入</strong>
-                  <Popconfirm title="按预览字段和识别类型建表？" onConfirm={() => perform('create', create)}>
-                    <Button disabled={!j.table || !j.datasetId || tables.includes(j.table)}>
-                      按预览建表
-                    </Button>
-                  </Popconfirm>
+                  <strong>{j.importMapping?.length ? '按字段映射写入' : '按顺序写入'}</strong>
+
                 </Space>
                 <div className="dev-grid">
                   {preview.columns.map((k, index) => (
@@ -1811,7 +1863,7 @@ export default function Development({ api, logsOnly }: { api: Api; logsOnly: boo
                       {k}
                       <Input
                         readOnly
-                        value={schemaPath ? orderedTargets[index]?.name ?? '' : k}
+                        value={j.importMapping?.length ? j.importMapping.find(m => m.source === k)?.target ?? '不导入' : schemaPath ? orderedTargets[index]?.name ?? '' : k}
                         suffix={schemaPath ? undefined : preview.types?.[index]}
                         placeholder="无对应列"
                       />

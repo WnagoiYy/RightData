@@ -1,5 +1,32 @@
 use super::*;
 #[test]
+fn imported_mappings_survive_reordering_and_skip_excluded_fields() {
+    let job = json!({
+        "mode":"partition", "addPeriod":true, "periodField":"stat_date",
+        "importMapping":[{"source":"编号","target":"id"},{"source":"办理日","target":"日期"}]
+    });
+    let schema=json!({"fields":[{"name":"日期","dataType":"DATE"},{"name":"id","dataType":"VARCHAR"},{"name":"stat_date","dataType":"BIGINT"}]});
+    let mut data=json!({"columns":["备注","编号","办理日"],"rows":[{"编号":"001","备注":"skip","办理日":20261001}]});
+    align_columns(&mut data,&job,&schema).unwrap();
+    assert_eq!(data["columns"],json!(["日期","id"]));
+    assert_eq!(data["rows"],json!([{"日期":"2026-10-01","id":"001"}]));
+    assert!(align_columns(&mut data,&job,&schema).is_err());
+}
+#[test]
+fn standalone_script_source() {
+    let mut job = json!({
+        "name":"脚本采集", "datasetId":"rights-db", "table":"orders",
+        "mode":"partition", "periodField":"stat_date", "sql":"", "sources":[]
+    });
+    assert!(validate(&job).is_err());
+    job["sources"] = json!([{
+        "type":"script", "alias":"脚本", "language":"javascript",
+        "script":"function main(ctx) { return [{stat_date:ctx.taskdate}]; }"
+    }]);
+    validate(&job).unwrap();
+}
+
+#[test]
 fn calendar_and_period() {
     let job = json!({"mode":"partition","periodField":"day","addPeriod":true});
     let days = date_window(
@@ -96,10 +123,13 @@ fn direct_text_and_daily_retry() {
             [body.to_string()],
         )
         .unwrap();
-    assert!(completed(&folder, &job, "20260228", &sig).unwrap());
+    let now = OffsetDateTime::now_utc();
     let mut record = json!({"task":"retry","id":"empty","day":"20260228","signature":sig,"rows":0,"state":"succeeded","at":OffsetDateTime::now_utc().unix_timestamp()});
     record_day(&folder, &record).unwrap();
     assert!(empty_completed(&folder, &job, "20260228", &sig).unwrap());
+    let script_job = json!({"id":"retry","sources":[{"type":"script"}]});
+    assert!(!empty_completed(&folder, &script_job, "20260228", &sig).unwrap());
+    assert!(successful_today(&db(&folder).unwrap(), &job, now).unwrap().is_empty());
     assert!(!empty_completed(&folder, &job, "20260228", "changed").unwrap());
     record["id"] = json!("positive");
     record["rows"] = json!(3);
@@ -108,7 +138,11 @@ fn direct_text_and_daily_retry() {
     fs::write(&path, b"id|city\n").unwrap();
     assert_eq!(files(&cfg, false).unwrap()["rowCount"], 0);
     fs::write(&path, b"new").unwrap();
-    assert!(!completed(&folder, &job, "20260228", &signature(&job, day).unwrap()).unwrap());
+    assert_ne!(sig, signature(&job, day).unwrap());
+    let conn = db(&folder).unwrap();
+    assert!(successful_today(&conn, &job, now).unwrap().contains("20260228"));
+    assert!(successful_today(&conn, &job, now + time::Duration::DAY).unwrap().is_empty());
+    drop(conn);
     fs::remove_dir_all(folder).unwrap();
 }
 
@@ -189,4 +223,40 @@ fn collection_uses_query_order_and_reserves_period() {
     ] {
         assert!(align_columns(&mut bad, &job, &schema).is_err());
     }
+}
+
+#[test]
+fn scheduled_success_is_scoped_to_task_period_and_local_day() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test/results")
+        .join(uuid::Uuid::new_v4().to_string());
+    let conn = db(&folder).unwrap();
+    let now = OffsetDateTime::now_utc();
+    let local = super::super::local_time(now);
+    let midnight = local.date().midnight().assume_offset(local.offset());
+    let job = json!({"id":"a"});
+    conn.execute("INSERT INTO tasks VALUES('a','{}',42)", []).unwrap();
+    let green = json!({"task":"a","id":"good","day":"01","state":"succeeded","rows":3,"at":now.unix_timestamp()});
+    let empty = json!({"task":"a","id":"empty","day":"02","state":"failed","rows":0,"emptyResult":true,"at":now.unix_timestamp()});
+    for entry in [&green, &empty] {
+        record_day(&folder, entry).unwrap();
+    }
+    assert!(scheduled_run(&json!({"scheduled":true})));
+    assert!(!scheduled_run(&json!({"manual":true,"force":true})));
+    assert!(!scheduled_run(&json!({"scheduled":true,"force":true})));
+    assert_eq!(successful_today(&conn, &job, now).unwrap(), HashSet::from(["01".to_owned()]));
+    assert!(successful_today(&conn, &json!({"id":"b"}), now).unwrap().is_empty());
+    finish_schedule(&conn, &job, 42, now, &[green.clone(), empty]).unwrap();
+    assert!(!done_today(&conn, "a", now).unwrap());
+    finish_schedule(&conn, &job, 42, now, &[json!({"state":"waiting"})]).unwrap();
+    assert!(!done_today(&conn, "a", now).unwrap());
+    finish_schedule(&conn, &job, 42, now, &[green]).unwrap();
+    assert!(done_today(&conn, "a", now).unwrap());
+    assert!(!done_today(&conn, "a", midnight + Duration::days(1)).unwrap());
+    assert!(successful_today(&conn, &job, midnight + Duration::days(1)).unwrap().is_empty());
+    conn.execute("UPDATE tasks SET body='{}',slot=NULL", []).unwrap();
+    finish_schedule(&conn, &job, 42, now, &[]).unwrap();
+    assert!(!done_today(&conn, "a", now).unwrap());
+    drop(conn);
+    fs::remove_dir_all(folder).unwrap();
 }

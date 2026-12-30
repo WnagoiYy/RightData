@@ -1,3 +1,4 @@
+import { createExportStamp, saveStamped } from '../data/export-stamp'
 import { App, Button, Progress } from 'antd'
 import { useEffect, useId, useRef } from 'react'
 import { errorMessage, jobStateText, parseJobProgress } from './data-utils'
@@ -54,9 +55,10 @@ export function ExcelExportNotice({ api, job, revision, name, fileName, onBusy, 
       try {
         const bytes = await api.readDownload(`/api/v1/jobs/${encodeURIComponent(job.id)}/download`, excelDownloadLimit)
         const { workbookBytes } = await import('./export-runtime')
-        const workbook = await workbookBytes(bytes, name)
+        const stamp = createExportStamp(name)
+        const workbook = await workbookBytes(bytes, name, stamp)
         if (onSettled && !mounted.current) return
-        await api.saveFile(fileName, workbook)
+        await saveStamped(stamp, () => api.saveFile(fileName, workbook), () => notification.warning({ title: '导出编号同步失败' }))
         if (current.current === attempt) notification.success({ key, title: 'Excel 已保存', description, duration: 5 })
       } catch (error) {
         outcome = typeof error === 'object' && error && 'code' in error && error.code === 'canceled' ? 'canceled' : 'failed'

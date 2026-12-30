@@ -11,6 +11,10 @@ mod components;
 mod monitor;
 #[path = "development_dates.rs"]
 mod dates;
+#[path = "development_script.rs"]
+mod script;
+#[path = "development_import.rs"]
+mod import;
 #[path = "development_engine.rs"]
 pub(crate) mod engine;
 fn io_error(err: impl std::fmt::Display) -> crate::error::TransportError {
@@ -23,6 +27,9 @@ fn db(root: &Path) -> Result<Connection> {
     let db = Connection::open(root.join("development.sqlite")).map_err(io_error)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS tasks(id TEXT PRIMARY KEY,body TEXT NOT NULL,slot INTEGER);CREATE TABLE IF NOT EXISTS logs(id TEXT PRIMARY KEY,task TEXT,day TEXT,ts INTEGER,body TEXT);CREATE INDEX IF NOT EXISTS log_days ON logs(task,day,ts);CREATE INDEX IF NOT EXISTS logs_ts ON logs(ts);CREATE TRIGGER IF NOT EXISTS trim_logs AFTER INSERT ON logs BEGIN DELETE FROM logs WHERE ts<unixepoch()-2592000;END;").map_err(io_error)?;
     db.execute_batch("CREATE TABLE IF NOT EXISTS empty_periods(task TEXT,day TEXT,signature TEXT NOT NULL,PRIMARY KEY(task,day));CREATE TRIGGER IF NOT EXISTS remove_empty_periods AFTER DELETE ON tasks BEGIN DELETE FROM empty_periods WHERE task=OLD.id; END;").map_err(io_error)?;
+    db.execute_batch("CREATE TABLE IF NOT EXISTS schedule_done(task TEXT PRIMARY KEY, today TEXT NOT NULL);
+        CREATE TRIGGER IF NOT EXISTS reset_schedule AFTER UPDATE OF body ON tasks BEGIN DELETE FROM schedule_done WHERE task=OLD.id; END;
+        CREATE TRIGGER IF NOT EXISTS delete_schedule AFTER DELETE ON tasks BEGIN DELETE FROM schedule_done WHERE task=OLD.id; END;").map_err(io_error)?;
     Ok(db)
 }
 fn list(root: &Path, logs: bool) -> Result<Vec<Value>> {
@@ -345,19 +352,22 @@ fn report_progress(progress: Progress<'_>, day: &str, stage: &str) {
     }
 }
 
+#[derive(Clone,Copy,PartialEq)]
+enum CollectMode { Preview, Listagg, Import, Run }
+
 async fn collect(
     state: &AppState,
     manager: &DacpManager,
     root: &Path,
     job: &Value,
     date: time::Date,
-    preview: bool,
-    direct_preview: bool,
+    mode: CollectMode,
     progress: Progress<'_>,
 ) -> Result<Value> {
+    let preview = matches!(mode, CollectMode::Preview | CollectMode::Listagg);
     let calendar = DateVariables::new(date);
     let period = day_str(date, job);
-    if !preview { monitor::stage(&period, "检查数据源"); }
+    if mode == CollectMode::Run { monitor::stage(&period, "检查数据源"); }
     report_progress(progress, &period, "检查数据源");
     check_sources(state, manager, root, job, &calendar).await?;
     let sql = calendar.sql(string(job, "sql"))?;
@@ -372,9 +382,13 @@ async fn collect(
         }
         let alias = string(source, "alias");
         let stage = format!("正在采集 · {alias}");
-        if !preview { monitor::stage(&period, &stage); }
+        if mode == CollectMode::Run { monitor::stage(&period, &stage); }
         report_progress(progress, &period, &stage);
         let result: Result<Value> = async {
+            if source["type"] == "script" {
+                let data = script::run(state, manager, root, job, source, &calendar, preview).await?;
+                return checked_script(data);
+            }
             let mut config = source.clone();
             calendar.expand_values(&mut config)?;
             if matches!(string(source, "type"), "dacp" | "sql") && !has_query(string(source, "sql"))
@@ -383,7 +397,7 @@ async fn collect(
             }
             let data = if source["type"] == "dacp" {
                 config["sql"] = json!(calendar.sql(string(source, "sql"))?);
-                collector::run_dacp_mode(manager, state, config, preview && direct_preview).await?
+                collector::run_dacp_mode(manager, state, config, mode == CollectMode::Preview).await?
             } else if source["type"] == "sql" {
                 let query = calendar.sql(string(source, "sql"))?;
                 let dir = components_dir(root);
@@ -424,7 +438,7 @@ async fn collect(
         request["sources"] = Value::Array(inputs);
         inputs = vec![components::run(&dir, request).await?];
     }
-    if !preview
+    if mode == CollectMode::Run
         && inputs
             .iter()
             .any(|v| v["rows"].as_array().is_some_and(|r| !r.is_empty()))
@@ -437,7 +451,10 @@ async fn collect(
             align_columns(data, job, &schema)?;
         }
     }
-    merge_sources(inputs)
+    let preview_read = inputs.iter().any(|v| v["previewRead"] == true);
+    let mut result = merge_sources(inputs)?;
+    if preview_read { result["previewRead"] = json!(true); }
+    Ok(result)
 }
 
 // Only the query metadata preserves SELECT order. JSON object keys may be sorted.
@@ -456,6 +473,26 @@ fn align_columns(data: &mut Value, job: &Value, schema: &Value) -> Result<()> {
         .collect();
     if auto && targets.len() + 1 != fields.len() {
         return Err(invalid("目标表缺少指定的账期字段"));
+    }
+    if let Some(mapping) = job["importMapping"].as_array().filter(|m| !m.is_empty()) {
+        let mut keys = Vec::new();
+        for target in &targets {
+            let src = mapping.iter().find(|m| string(m,"target")==*target).ok_or_else(||invalid("目标表结构已变化，请重新确认字段映射"))?;
+            keys.push(string(src,"source"));
+        }
+        if keys.len()!=mapping.len() || keys.iter().collect::<HashSet<_>>().len()!=keys.len() {
+            return Err(invalid("导入字段映射与目标表不匹配"));
+        }
+        for row in data["rows"].as_array_mut().ok_or_else(||invalid("缺少结果行"))? {
+            let mut old=row.take();
+            let mut output=serde_json::Map::new();
+            for (key,target) in keys.iter().zip(&targets) {
+                output.insert((*target).to_owned(),old.get_mut(*key).ok_or_else(||invalid(format!("缺少已映射字段 {key}")))?.take());
+            }
+            *row=Value::Object(output);
+        }
+        data["columns"]=json!(targets);
+        return dates::convert(data,fields);
     }
     let columns = data["columns"].take();
     let names = columns
@@ -530,7 +567,7 @@ async fn run_day(
     run: &str,
     progress: Progress<'_>,
 ) -> Result<Value> {
-    let data = tokio::select! {r=collect(state,manager,root,job,date,false,false,progress)=>r?,_=async{while !CANCEL.load(std::sync::atomic::Ordering::Relaxed){tokio::time::sleep(std::time::Duration::from_millis(250)).await}}=>return Err(invalid("已取消采集"))};
+    let data = tokio::select! {r=collect(state,manager,root,job,date,CollectMode::Run,progress)=>r?,_=async{while !CANCEL.load(std::sync::atomic::Ordering::Relaxed){tokio::time::sleep(std::time::Duration::from_millis(250)).await}}=>return Err(invalid("已取消采集"))};
     if data["rows"].as_array().is_some_and(Vec::is_empty) {
         // A valid empty batch must never reach replace/delete operations.
         return Ok(json!({"rowCount":0}));
@@ -605,6 +642,9 @@ fn validate(job: &Value) -> Result<()> {
             .sql(string(src, "checkSql"))?;
         crate::workflow_sql::checks(&expanded)?;
     }
+    for src in job["sources"].as_array().into_iter().flatten().filter(|s| s["type"] == "script") {
+        script::validate(src)?;
+    }
     if collector::reject_sensitive(job) {
         return Err(invalid("请勿保存凭据"));
     }
@@ -617,6 +657,7 @@ fn validate(job: &Value) -> Result<()> {
             let field = match string(src, "type") {
                 "dacp" | "sql" => "sql",
                 "file" => "path",
+                "script" => "script",
                 _ => return Err(invalid("未知数据源类型")),
             };
             if string(src, field).trim().is_empty()
@@ -681,10 +722,52 @@ fn signature(job: &Value, day: time::Date) -> Result<String> {
     }
     Ok(hex::encode(hash.finalize()))
 }
-fn completed(root: &Path, job: &Value, period: &str, signature: &str) -> Result<bool> {
-    db(root)?.query_row("SELECT EXISTS(SELECT 1 FROM logs WHERE task=? AND day=? AND json_extract(body,'$.state')='succeeded' AND json_extract(body,'$.signature')=?)",params![string(job,"id"),period,signature],|r|r.get(0)).map_err(io_error)
+fn checked_script(data: Value) -> Result<Value> {
+    if data["rows"].as_array().is_some_and(Vec::is_empty) {
+        return Err(crate::error::TransportError::validation(
+            "development_script_empty", "脚本返回 0 行，数据可能尚未就绪",
+        ));
+    }
+    Ok(data)
 }
+
+fn scheduled_run(request: &Value) -> bool {
+    request["scheduled"] == true && request["force"] != true && request["manual"] != true
+}
+
+fn successful_today(conn: &Connection, job: &Value, now: OffsetDateTime) -> Result<HashSet<String>> {
+    let local = super::local_time(now);
+    let start = local.date().midnight().assume_offset(local.offset()).unix_timestamp();
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT day FROM logs WHERE task=? AND ts>=? AND ts<?
+         AND json_extract(body,'$.state')='succeeded' AND json_extract(body,'$.rows')>0"
+    ).map_err(io_error)?;
+    stmt.query_map(params![string(job,"id"), start, start + 86400], |row| row.get(0))
+        .map_err(io_error)?.collect::<rusqlite::Result<_>>().map_err(io_error)
+}
+
+fn done_today(conn: &Connection, id: &str, now: OffsetDateTime) -> Result<bool> {
+    conn.query_row("SELECT EXISTS(SELECT 1 FROM schedule_done WHERE task=? AND today=?)",
+        params![id, super::local_time(now).date().to_string()], |r| r.get(0)).map_err(io_error)
+}
+
+fn finish_schedule(conn: &Connection, job: &Value, slot: i64, now: OffsetDateTime, results: &[Value]) -> Result<()> {
+    if results.iter().any(|r| r["state"] != "succeeded" || r["rows"] == 0) {
+        return Ok(());
+    }
+    // An edit clears the slot while a run is in progress. Don't finish the new schedule.
+    conn.execute(
+        "INSERT OR REPLACE INTO schedule_done(task,today) SELECT id,? FROM tasks WHERE id=? AND slot=?",
+        params![super::local_time(now).date().to_string(), string(job,"id"), slot],
+    ).map_err(io_error)?;
+    Ok(())
+}
+
 fn empty_completed(root: &Path, job: &Value, period: &str, signature: &str) -> Result<bool> {
+    // Older clients recorded empty scripts as successful empty periods.
+    if job["sources"].as_array().is_some_and(|sources| sources.iter().any(|s| s["type"] == "script")) {
+        return Ok(false);
+    }
     db(root)?
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM empty_periods WHERE task=? AND day=? AND signature=?)",
@@ -752,10 +835,17 @@ async fn execute(
     }
     monitor::stage("", "核对待采集账期");
     report_progress(progress, "", "核对待采集账期");
-    let existing = if request["force"] == true {
+    let scheduled = scheduled_run(request);
+    let completed = if scheduled {
+        successful_today(&db(root)?, job, now)?
+    } else {
+        Default::default()
+    };
+    let pending: Vec<_> = days.iter().copied().filter(|day| !completed.contains(&day_str(*day, job))).collect();
+    let existing = if request["force"] == true || pending.is_empty() {
         json!({})
     } else {
-        counts(state, job, &days).await?
+        counts(state, job, &pending).await?
     };
     let mut result = Vec::new();
     let refresh = job["refreshDays"].as_u64().unwrap_or(0) as usize;
@@ -765,7 +855,17 @@ async fn execute(
             break;
         }
         let period = day_str(*day, job);
+        if completed.contains(&period) { continue; }
         let sig = signature(job, *day);
+        if request["force"] != true && job["mode"] == "append"
+            && let Ok(key) = &sig
+            && db(root)?.query_row(
+                "SELECT EXISTS(SELECT 1 FROM logs WHERE task=? AND day=? AND json_extract(body,'$.initialImport')=1 AND json_extract(body,'$.signature')=?)",
+                params![string(job,"id"),period,key], |r| r.get::<_,bool>(0),
+            ).map_err(io_error)?
+        {
+            continue;
+        }
         if request["force"] != true
             && job["mode"] == "partition"
             && (request["manual"] == true
@@ -796,17 +896,6 @@ async fn execute(
         {
             continue;
         }
-        if !changed
-            && request["scheduled"] == true
-            && job["schedule"]["mode"] == "daily-until-success"
-            && (job["mode"] != "partition" || existing[&period].as_u64().unwrap_or(0) > 0)
-        {
-            if let Ok(key) = &sig {
-                if completed(root, job, &period, key)? {
-                    continue;
-                }
-            }
-        }
         let run = uuid::Uuid::new_v4().to_string();
         let started = std::time::Instant::now();
         let res = match &sig {
@@ -822,7 +911,8 @@ async fn execute(
             Err(e) if e.code == "development_waiting" => ("waiting", 0, e.message.clone()),
             Err(e) => ("failed", 0, e.message.clone()),
         };
-        let record = json!({"signature":sig.ok(),"id":run,"task":job["id"],"name":job["name"],"table":job["table"],"day":period,"state":status,"rows":n,"error":error,"ms":started.elapsed().as_millis(),"at":OffsetDateTime::now_utc().unix_timestamp()});
+        let empty_result = res.as_ref().is_err_and(|e| e.code == "development_script_empty");
+        let record = json!({"emptyResult":empty_result,"signature":sig.ok(),"id":run,"task":job["id"],"name":job["name"],"table":job["table"],"day":period,"state":status,"rows":n,"error":error,"ms":started.elapsed().as_millis(),"at":OffsetDateTime::now_utc().unix_timestamp()});
         record_day(root, &record)?;
         if let Some(channel) = progress {
             let _ = channel.send(
@@ -841,6 +931,9 @@ async fn execute(
     if CANCEL.load(std::sync::atomic::Ordering::Relaxed) {
         return Err(invalid("已停止采集，已提交的账期保留"));
     }
+    if scheduled && let Some(slot) = request["slot"].as_i64() && root == manager.scope(state).await? {
+        finish_schedule(&db(root)?, job, slot, now, &result)?;
+    }
     Ok(Value::Array(result))
 }
 #[tauri::command]
@@ -853,10 +946,15 @@ pub async fn development_command(
 ) -> Result<Value> {
     crate::dacp::require_main(&window)?;
     let action = string(&request, "action");
+    if action == "discard_preview" { import::clear(string(&request,"cacheKey")); return Ok(Value::Null); }
     let root = manager.scope(&state).await?;
     allowed(&state, action == "logs").await?;
     let id = string(&request, "id");
     match action {
+        "script_dates" => {
+            let date = super::parse_date(string(&request, "date"))?;
+            Ok(json!(DateVariables::new(date).script_values()))
+        }
         "components" => {
             let dir = components_dir(&root);
             components::ensure(&dir, true).await?;
@@ -879,12 +977,24 @@ pub async fn development_command(
             if string(&job, "id").is_empty() {
                 job["id"] = json!(uuid::Uuid::new_v4().to_string());
             }
-            db(&root)?
-                .execute(
+            let mut conn=db(&root)?;
+            let tx=conn.transaction().map_err(io_error)?;
+            tx.execute(
                     "INSERT INTO tasks(id,body) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET body=excluded.body,slot=NULL",
                     params![string(&job, "id"), job.to_string()],
                 )
                 .map_err(io_error)?;
+            let receipt=&request["initialImport"];
+            if receipt["datasetId"]==job["datasetId"] && receipt["table"]==job["table"]
+                && receipt["rows"].as_u64().is_some_and(|n|n>0) {
+                let date=super::parse_date(string(receipt,"date"))?;
+                let day=day_str(date,&job);
+                let id=format!("import:{}",string(receipt,"jobId"));
+                let at=OffsetDateTime::now_utc().unix_timestamp();
+                let record=json!({"id":id,"task":job["id"],"name":job["name"],"table":job["table"],"day":day,"state":"succeeded","rows":receipt["rows"],"at":at,"error":"","ms":0,"signature":signature(&job,date).ok(),"initialImport":true});
+                tx.execute("INSERT OR IGNORE INTO logs VALUES(?,?,?,?,?)",params![id,string(&job,"id"),day,at,record.to_string()]).map_err(io_error)?;
+            }
+            tx.commit().map_err(io_error)?;
             Ok(job)
         }
         "check" => {
@@ -905,7 +1015,7 @@ pub async fn development_command(
                 Err(e) => Err(e),
             }
         }
-        "preview" => {
+        "prepare_import" | "preview" => {
             if request["job"]["sources"]
                 .as_array()
                 .into_iter()
@@ -921,21 +1031,22 @@ pub async fn development_command(
             } else {
                 super::parse_date(string(&request, "date"))?
             };
-            let mut data = collect(
+            let importing = action == "prepare_import";
+            if importing && let Some(data) = import::cached(&root,&request,date) {
+                return import::for_import(data);
+            }
+            let data = collect(
                 &state,
                 &manager,
                 &root,
                 &request["job"],
                 date,
-                true,
-                request["listagg"] != true,
+                if importing { CollectMode::Import } else if request["listagg"] == true { CollectMode::Listagg } else { CollectMode::Preview },
                 None,
             )
             .await?;
-            if let Some(rows) = data["rows"].as_array_mut() {
-                rows.truncate(100)
-            }
-            Ok(data)
+            if manager.scope(&state).await? != root {return Err(invalid("登录用户已变更"));}
+            if importing { import::for_import(data) } else { Ok(import::preview(&root,&request,date,data)) }
         }
         "run" | "counts" => {
             let job = list(&root, false)?
@@ -977,6 +1088,7 @@ pub(crate) async fn tick(state: &AppState, manager: &DacpManager) {
         };
         let id = string(&job, "id");
         if !db(&root).is_ok_and(|db| {
+            if done_today(&db, id, now).unwrap_or(false) { return false; }
             db.query_row(
                 "SELECT COALESCE(slot,-1)<>? FROM tasks WHERE id=?",
                 params![slot, id],

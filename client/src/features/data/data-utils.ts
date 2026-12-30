@@ -273,7 +273,11 @@ export function normalizeParsedRows(name: string, sheetName: string, matrix: unk
     }
   }
   if (!rows.length) throw new Error('文件只有表头，没有数据行')
-  const inferredTypes = headers.map((header, index) => {
+  return { name, sheetName, headers, rows, inferredTypes: inferImportTypes(headers, rows) }
+}
+
+export function inferImportTypes(headers: string[], rows: unknown[][]) {
+  return headers.map((header, index) => {
     // Historical reports often introduce new metrics hundreds of rows into the file.
     const sample: unknown[] = []
     let cursor = 0
@@ -288,7 +292,6 @@ export function normalizeParsedRows(name: string, sheetName: string, matrix: unk
     }
     return type
   })
-  return { name, sheetName, headers, rows, inferredTypes }
 }
 
 function csvValue(value: unknown): string {

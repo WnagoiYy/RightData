@@ -1,5 +1,6 @@
 import { test, expect } from '../../client/node_modules/@playwright/test/index.mjs';
 import { installNativeMock } from './mock-native.mjs';
+import XLSX from '../../client/node_modules/xlsx/dist/xlsx.full.min.js';
 
 const fields = [
   ['order_id', 'BIGINT'], ['order_date', 'DATE'], ['region', 'VARCHAR'], ['product', 'VARCHAR'],
@@ -17,7 +18,72 @@ async function setup(page, count = 1000) {
   return control;
 }
 
+test('查询结果复制和导出包含表头及全部已返回行，不重跑 SQL', async ({page}) => {
+  await page.addInitScript(() => Object.defineProperty(navigator, 'clipboard', {value:{writeText: async text => { window.copied = text; }}}));
+  const control = await setup(page, 100);
+  control.rows[0].order_id = '9007199254740993';
+  await page.getByText('SQL', {exact:true}).click();
+  const editor = page.getByLabel('SQL 查询编辑器');
+  await editor.focus();
+  await page.keyboard.press('Control+A');
+  await page.keyboard.insertText('SELECT * FROM "权益明细"');
+  await page.keyboard.press('Control+Enter');
+  const bar = page.locator('.rd-result-summary');
+  await bar.getByRole('button',{name:'复制'}).click();
+  const text = await page.evaluate(() => window.copied);
+  expect(text.split('\r\n')).toHaveLength(101);
+  expect(text).toContain('order_id\torder_date');
+  expect(text).toContain('无线鼠标 100');
+  await bar.getByRole('button',{name:'导出'}).click();
+  await expect.poll(() => control.saves.length).toBe(1);
+  const book = XLSX.read(Uint8Array.from(control.saves[0].bytes), {type:'array'});
+  const rows = XLSX.utils.sheet_to_json(book.Sheets['查询结果']);
+  expect(rows).toHaveLength(100);
+  expect(rows[0].order_id).toBe('9007199254740993');
+  expect(rows[99].product).toBe('无线鼠标 100');
+  expect(control.requests.filter(r=>r.path?.endsWith('/sql:execute'))).toHaveLength(1);
+});
+
+test('SQL 单面板优先执行选区，确认写入沿用选区，空白选区不回退全文', async ({page}) => {
+  const control = await setup(page, 3);
+  await page.getByText('SQL', {exact:true}).click();
+  const editor = page.getByLabel('SQL 查询编辑器');
+  await editor.focus();
+  const run = page.getByRole('button',{name:/search 执行$/});
+  const calls = () => control.requests.filter(r => r.path?.endsWith('/sql:execute')).map(r=>r.body.sql);
+  const keys = key => page.keyboard.press(key);
+  const write = 'UPDATE orders SET amount = 2';
+  await keys('Control+A');
+  await page.keyboard.insertText('SELECT 1;\n' + write);
+  await keys('Shift+Home');
+  control.sqlConfirm = true;
+  await run.click();
+  await expect(page.getByRole('dialog').locator('pre')).toHaveText(write);
+  await page.getByRole('button',{name:'确认执行',exact:true}).click();
+  await expect.poll(calls).toEqual([write,write]);
+  control.sqlConfirm = false;
+  await expect(run).toBeEnabled();
+  await editor.focus();
+  await keys('Control+Home');
+  await keys('Shift+End');
+  await keys('Control+Enter');
+  await expect.poll(calls).toEqual([write,write,'SELECT 1;']);
+  await expect(run).toBeEnabled();
+  await editor.focus();
+  await keys('Control+Home');
+  for (let i=0; i<6; i++) await keys('ArrowRight');
+  await keys('Shift+ArrowRight');
+  await run.click();
+  await expect(page.getByText('选中内容为空，请重新选择 SQL')).toBeVisible();
+  expect(calls()).toHaveLength(3);
+  await expect(page.locator('.rd-sql-status')).toHaveCount(0);
+  const split = page.locator('.rd-query-panels');
+  expect(await split.evaluate(el => el.querySelector('.rd-sql-source').clientHeight / el.clientHeight)).toBeGreaterThan(.55);
+});
+
 async function expectResultFilled(page) {
+  const row = page.locator('.rd-result-table .ant-table-row').first();
+  if (await row.count()) await expect(row).toHaveCSS('height', '28px');
   await expect.poll(() => page.locator('.rd-result-panel').evaluate(panel => {
     const body = panel.querySelector('.ant-table-tbody-virtual-holder, .ant-table-body');
     if (!body) return Infinity;
@@ -46,6 +112,7 @@ test('SQL uses a local light editor and resizes without losing the current query
   await page.keyboard.press('Control+Enter');
   await expect.poll(() => control.requests.filter(request => request.path?.endsWith('/sql:execute')).at(-1)?.body.sql).toBe(sql);
   await expect(page.locator('.rd-result-cell').filter({ hasText: /^无线鼠标 1$/ })).toBeVisible();
+  await expect(page.locator('.rd-result-cell').first()).toHaveCSS('font-size', '12px');
   await expect(page.locator('.rd-sql-source .monaco-editor')).toHaveCSS('background-color', /^rgb\(25[0-5], 25[0-5], 25[0-5]\)$/);
   await expect.poll(() => page.locator('.rd-sql-source .view-line span').evaluateAll(nodes => new Set(nodes.map(node => getComputedStyle(node).color)).size)).toBeGreaterThan(1);
   await expectResultFilled(page);

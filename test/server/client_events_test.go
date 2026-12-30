@@ -263,3 +263,20 @@ func TestClientEventLatestReportIsDeterministicForOutOfOrderDelivery(t *testing.
 		t.Fatalf("late-event retry did not retain original ack: first=%#v retry=%#v", older, olderRetry)
 	}
 }
+
+func TestClientEventWorkbookReceipt(t *testing.T) {
+	a, base, client := startClientEventServer(t)
+	user := loginHTTP(t, client, base, "admin", testAdminPassword)
+	id := "RD-9977c8a8-19c2-4ef4-8cde-c14d99336f93"
+	body := map[string]any{"eventId": "018f47d2-bb75-7b64-8f12-7bb36b975b60", "occurredAt": "2026-12-30T12:00:00+08:00", "category": "client_export", "action": "file_generation", "targetId": id, "outcome": "success"}
+	for range 2 {
+		postClientEvent(t, client, base, user.AccessToken, body, http.StatusOK)
+	}
+	var n int
+	if err := a.DB.QueryRow("select count(*) from rdlog.main.client_events where actor_id=? and target_id=?", user.User.ID, id).Scan(&n); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	body["targetId"] = "RD-invalid"
+	body["eventId"] = "018f47d2-bb75-7b64-8f12-7bb36b975b61"
+	postClientEvent(t, client, base, user.AccessToken, body, http.StatusNotFound)
+}

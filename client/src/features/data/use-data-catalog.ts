@@ -12,7 +12,7 @@ type Selection =
 
 // One request chain owns the current selection. Optional metadata is used
 // only for the response that supplied it, never when revisiting a table.
-export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true) {
+export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true, preferredDataset = '') {
   const { message } = App.useApp()
   const [datasets, setDatasets] = useState<DatasetSummary[]>([])
   const [datasetId, setDataset] = useState('')
@@ -40,7 +40,7 @@ export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true
         })
         if (signal.aborted) return
         setDatasets(result.datasets ?? [])
-        id = result.datasets?.[0]?.id ?? ''
+        id = result.datasets?.some(item => item.id === preferredDataset) ? preferredDataset : result.datasets?.[0]?.id ?? ''
         listing = result.first
       } else id = request.datasetId
 
@@ -79,7 +79,7 @@ export function useDataCatalog(api: DataApi, enabled: boolean, withFields = true
     } finally {
       if (!signal.aborted) setLoading(false)
     }
-  }, [api, message])
+  }, [api, message, preferredDataset])
 
   useEffect(() => {
     if (!enabled) return

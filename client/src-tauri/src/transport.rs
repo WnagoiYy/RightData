@@ -384,7 +384,9 @@ impl AppState {
         let payload = LoginPayload {
             username: &input.username,
             password: &input.password,
-            remember: input.remember,
+            // The API flag selects the 30-day refresh window. The desktop
+            // login's local remember flag stays false, including on refresh.
+            remember: true,
         };
         let response = self
             .http_client()
@@ -1324,6 +1326,52 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn long_session_is_memory_only() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../test/runtime").join(uuid::Uuid::new_v4().to_string());
+        let state = AppState::new(root.clone()).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        {
+            let mut runtime = state.inner.lock().await;
+            runtime.settings.server_url = format!("http://{}", listener.local_addr().unwrap());
+            runtime.connection.mode = ConnectionMode::Direct;
+            runtime.connection.ready = true;
+        }
+        let serve = tokio::spawn(async move {
+            for login in [true, false] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut bytes = Vec::new();
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    bytes.push(socket.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(bytes).unwrap().to_lowercase();
+                let len = headers.lines().find_map(|line| line.strip_prefix("content-length: ")).unwrap().parse::<usize>().unwrap();
+                let mut data = vec![0; len];
+                socket.read_exact(&mut data).await.unwrap();
+                let json: Value = serde_json::from_slice(&data).unwrap();
+                if login {
+                    assert_eq!(json["remember"], true);
+                } else {
+                    assert_eq!(json["refreshToken"], "test-refresh");
+                }
+                let body = serde_json::json!({"code":"ok","data":{"accessToken":"test-access","refreshToken":"test-refresh","expiresIn":900,"user":{"id":"a"}}}).to_string();
+                let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body);
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        let auth = state.login(LoginInput { username: "a".into(), password: "test".into(), remember: false }).await.unwrap();
+        assert!(!auth.remember);
+        assert!(state.storage.load_session().unwrap().is_none());
+        state.refresh_after_unauthorized().await.unwrap();
+        serve.await.unwrap();
+        assert!(state.storage.load_session().unwrap().is_none());
+        drop(state);
+        let restarted = AppState::new(root.clone()).unwrap();
+        assert!(restarted.inner.lock().await.session.is_none());
+        drop(restarted);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[tokio::test]
     async fn login_navigation_is_shared_until_reload_or_logout() {

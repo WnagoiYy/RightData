@@ -132,6 +132,9 @@ pub(crate) struct DateVariables {
 }
 
 impl DateVariables {
+    pub(crate) fn script_values(&self) -> &BTreeMap<String, String> {
+        self.values.get_or_init(|| calendar(self.date))
+    }
     pub(crate) fn new(date: Date) -> Self {
         Self {
             date,

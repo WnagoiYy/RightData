@@ -435,18 +435,26 @@ async fn generate(
         .build()
         .map_err(|_| invalid("无法初始化 AI 接口"))?;
     let is_report = data::is_report(&request.page, menus);
+    let script_page = request.page.route == "development" && request.page.details["sourceType"] == "script";
     let context = if is_report || request.page.details["report"].is_object() {
         json!({
             "title":request.page.title,
             "report":request.page.details["report"]["name"].as_str(),
             "appliedQueryAvailable":request.page.details["report"]["applied"].is_object(),
         })
-    } else if request.page.route == "collector" {
+    } else if script_page || request.page.route == "collector" {
         json!({"page": request.page, "calendar": crate::workflow::agent_workflow_calendar()})
     } else {
         serde_json::to_value(&request.page).map_err(|_| invalid("页面上下文无效"))?
     };
-    let guidance = if is_report {
+    let guidance = if script_page {
+        concat!(
+            "在数据开发页生成采集脚本。按页面 language 返回一个完整 javascript 或 python Markdown 代码块，入口 function main(ctx) 或 def main(ctx)，返回字段一致的扁平对象数组或 {columns:字段名数组,rows:对象数组}。",
+            "ctx 顶层包含页面 dates 中的所有账期变量、taskmonth、taskname、preview 和 env。Python 用 ctx['taskdate'] 和 ctx['env']['KEY']，QuickJS 用 ctx.taskdate 和 ctx.env.KEY。",
+            "Rust 提供同步 http.get(url,options)、http.post(url,body,options) 返回 JSON，http.download(url,options) 返回 UTF8 文本，http.xlsx(url,options) 下载并解析 Excel 返回 {columns,rows}，可在 options 指定 sheet 表名与 headerRow 表头行号（从1开始），默认第一张表第一行。报表服务导出优先 format=xlsx，options 可省略或含 headers 和 caPem。csv.parse(text,sep) 默认逗号，返回 columns 和 rows。sleep(ms) 最多60000毫秒。",
+            "QuickJS 无浏览器、Node 或 fetch。凭据只引用环境变量，缺少时列出需配置的变量名，不索取密钥，不打印或返回密钥。不要执行脚本或调用流程工具，交给用户审核和测试。"
+        )
+    } else if is_report {
         "当前是业务报表，菜单名不代表数据来源。分析或追问当前数据先用 analyze_current_report，概览传空对象。注明报表、筛选及统计范围。失败说明原因，只有用户指定文件时才查文件。"
     } else if request.page.route == "collector" {
         concat!(

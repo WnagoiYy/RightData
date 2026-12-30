@@ -1,7 +1,8 @@
+import { setExportUser } from './features/data/export-stamp';
 import { TodoProvider } from './features/collaboration/TodoStore';
 import { onDemand } from './components/onDemand';
 import { ResourceHeaderTarget } from './lib/resource-header';
-import { Component, lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Component, lazy, memo, Suspense, useLayoutEffect, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { App as AntApp, Avatar, Input, Modal, Badge, Breadcrumb, Button, ConfigProvider, Drawer, Dropdown, Layout, Menu, Progress, Result, Space, Spin, Tooltip } from 'antd';
 import type { MenuProps, ThemeConfig } from 'antd';
 import zhCN from 'antd/locale/zh_CN';
@@ -221,6 +222,7 @@ function Application() {
   const previewId = new URLSearchParams(window.location.search).get('preview');
   const startupUpdate = import.meta.env.PROD && isTauri() && !previewId;
   const [user, setUser] = useState<User>();
+  useLayoutEffect(() => { setExportUser(user); return () => setExportUser(); }, [user]);
   const [state, setState] = useState<TransportState>();
   const [booting, setBooting] = useState(true);
   const [slowBoot, setSlowBoot] = useState(false);
@@ -522,7 +524,7 @@ function Application() {
       case 'dacp': return <ActivePage.Consumer>{active => <DacpWorkspace active={active} onSettings={() => setSystemSettingsOpen(true)} />}</ActivePage.Consumer>;
       case 'import': return <ImportWorkspace {...props} />;
       case 'databases': return <DatabaseWorkspace {...props} userId={user.id} />;
-      case 'development': case 'collection-log': return <Development key={pageRoute} api={api} logsOnly={pageRoute === 'collection-log'} />;
+      case 'development': case 'collection-log': return <Development agentAllowed={agentAllowed} key={pageRoute} {...props} logsOnly={pageRoute === 'collection-log'} />;
       case 'collector': return <CollectorWorkspace api={api} permissions={user.permissions} />;
       case 'collector-log': return <WorkflowLogs />;
       case 'users': return <UsersWorkspace api={api} currentUser={user} onChanged={updateProfile} />;

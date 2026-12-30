@@ -1,3 +1,5 @@
+import { secureWorkbook } from './secure-workbook'
+import type { ExportStamp } from './export-stamp'
 import * as XLSX from 'xlsx/dist/xlsx.full.min.js'
 import type { DataField } from './types'
 
@@ -15,6 +17,7 @@ export type ExportWorkbook = {
 }
 
 export type ExportWorkbookOptions = {
+  stamp?: ExportStamp
   maxRowsPerSheet?: number
 }
 
@@ -196,28 +199,31 @@ async function appendReport(
 
 export type ExportSheet = { name: string; bytes: Uint8Array } | { name: string; cells: unknown[][] }
 
-export async function batchWorkbook(sheets: ExportSheet[], maxRows: number): Promise<Uint8Array> {
+export async function batchWorkbook(sheets: ExportSheet[], maxRows: number, stamp?: ExportStamp): Promise<Uint8Array> {
   const workbook = XLSX.utils.book_new()
+  let total = 0
   for (const sheet of sheets) {
     try {
       if ('cells' in sheet) {
+        total += Math.max(0, sheet.cells.length - 1)
         const page = XLSX.utils.aoa_to_sheet(sheet.cells, { dense: true })
         appendSheet(workbook, page, sheet.name)
         continue
       }
       const stats = await appendReport(workbook, sheet.bytes, sheet.name)
+      total += stats.rowCount
       if (stats.rowCount > maxRows) throw new Error('服务端返回的数据超过所选行数上限，请更新服务端')
     } catch (cause) {
       throw new Error(sheet.name + '：' + (cause instanceof Error ? cause.message : '数据转换失败'))
     }
   }
-  return writeWorkbook(workbook)
+  return stamp ? secureWorkbook(workbook, stamp, total) : writeWorkbook(workbook)
 }
 
 export async function exportNdjsonToXlsx(bytes: Uint8Array, tableName: string, options: ExportWorkbookOptions = {}): Promise<ExportWorkbook> {
   const workbook = XLSX.utils.book_new()
   const stats = await appendReport(workbook, bytes, tableName, options)
-  return { bytes: writeWorkbook(workbook), ...stats }
+  return { bytes: options.stamp ? secureWorkbook(workbook, options.stamp, stats.rowCount) : writeWorkbook(workbook), ...stats }
 }
 
 function writeWorkbook(workbook: ReturnType<typeof XLSX.utils.book_new>): Uint8Array {

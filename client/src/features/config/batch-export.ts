@@ -1,3 +1,4 @@
+import { createExportStamp, saveStamped } from '../data/export-stamp'
 import { api, errorMessage } from '../../lib/api'
 import { excelDownloadLimit } from '../data/ExcelExportNotice'
 import { stableOperation, settleOperation } from '../data/data-utils'
@@ -76,10 +77,11 @@ export async function exportBatch(items: BatchItem[], maxRows: number, signal: A
     signal.throwIfAborted()
     progress('正在合并工作表', true)
     const { batchWorkbookBytes } = await import('../data/export-runtime')
-    const bytes = await batchWorkbookBytes(sheets, maxRows, signal)
+    const stamp = createExportStamp(items.map(item => item.name).join('、'))
+    const bytes = await batchWorkbookBytes(sheets, maxRows, stamp, signal)
     signal.throwIfAborted()
     progress('正在保存 Excel', false)
-    await api.saveFile('批量导出.xlsx', bytes)
+    await saveStamped(stamp, () => api.saveFile('批量导出.xlsx', bytes), onRecordError)
     outcome = 'success'
     return outcome
   } catch (error) {

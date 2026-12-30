@@ -40,7 +40,7 @@ try {
   });
   await page.exposeFunction('__fixEvent', async input => {
     await api('/api/v1/client-events', { token, method: 'POST', body: { eventId: randomUUID(), occurredAt: new Date().toISOString(), category: 'client_export', action: 'file_generation', targetId: input.jobId, outcome: input.outcome } });
-    events.push(input);
+    if (!input.jobId.startsWith('RD-')) events.push(input);
     return {};
   });
   await page.addInitScript(() => {
@@ -60,7 +60,7 @@ try {
   assert.equal(events[0].outcome, 'success');
   assert.equal(saves.length, 1);
   const workbook = XLSX.read(Buffer.from(saves[0].bytes), { type: 'buffer' });
-  const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[0]]);
+  const rows = XLSX.utils.sheet_to_json(workbook.Sheets[workbook.SheetNames[1]]);
   assert.equal(rows.length, 125);
   const completed = await api('/api/v1/jobs/' + events[0].jobId, { token });
   assert.equal(completed.clientReport.outcome, 'success');

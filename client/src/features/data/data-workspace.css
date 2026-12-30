@@ -169,7 +169,7 @@
 .rd-query-resizer:hover::after, .rd-query-resizer:focus-visible::after { background: var(--rd-link); }
 
 .rd-query-builder,
-.rd-sql-editor,
+.rd-query-panels[data-mode="sql"],
 .rd-result-panel {
   border: 1px solid var(--rd-line);
   border-radius: 8px;
@@ -206,7 +206,15 @@
 .rd-sql-editor { display: flex; flex-direction: column; overflow: hidden; }
 .rd-sql-source { flex: 1; min-height: 0; }
 .rd-sql-loading { height: 100%; display: flex; align-items: center; justify-content: center; color: var(--rd-ink-soft); font-size: 12px; }
-.rd-sql-status { height: 26px; flex-shrink: 0; display: flex; align-items: center; justify-content: flex-end; padding: 0 12px; color: #64748b; background: var(--rd-inset); border-top: 1px solid var(--rd-line); font-size: 11px; }
+.rd-query-panels[data-mode="sql"] { overflow: hidden; }
+.rd-query-panels[data-mode="sql"] .rd-result-panel { border: 0; border-radius: 0; box-shadow: none; }
+.rd-query-panels[data-mode="sql"] .rd-query-resizer {
+  border-radius: 0;
+  background-image: linear-gradient(var(--rd-line), var(--rd-line));
+  background-size: 100% 1px;
+  background-repeat: no-repeat;
+  background-position: center;
+}
 
 .rd-result-panel {
   min-height: 0;
@@ -236,14 +244,15 @@
 .rd-result-table .ant-table { font-size: 13px; }
 .rd-result-table .ant-table-thead > tr > th { height: 44px; padding: 5px 10px !important; }
 .rd-result-table .ant-table-tbody > tr > td,
-.rd-result-table .ant-table-tbody-virtual .ant-table-row > .ant-table-cell { height: 34px; padding: 5px 10px !important; color: var(--rd-ink-soft); }
+.rd-result-table .ant-table-tbody-virtual .ant-table-row > .ant-table-cell { height: 28px; padding: 1px 10px !important; color: var(--rd-ink-soft); }
+.rd-result-table .ant-table-tbody-virtual .ant-table-row > .ant-table-cell { display: flex; align-items: center; }
 .rd-result-table .ant-table-tbody-virtual-holder { height: var(--workspace-table-body-height); overscroll-behavior: contain; }
 /* Virtual rows use overlay scrollbars; retain the same thin, always-visible overflow thumb. */
 .rd-result-table .ant-table-tbody-virtual-scrollbar { visibility: visible !important; background: transparent !important; }
 .rd-result-table .ant-table-tbody-virtual-scrollbar-vertical { width: var(--rd-scrollbar-size) !important; }
 .rd-result-table .ant-table-tbody-virtual-scrollbar-horizontal { height: var(--rd-scrollbar-size) !important; }
 .rd-result-table .ant-table-tbody-virtual-scrollbar-thumb { background: var(--rd-scrollbar-thumb) !important; border-radius: 6px !important; }
-.rd-result-cell { display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rd-result-cell { display: block; min-width: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .rd-column-heading { display: flex; flex-direction: column; align-items: flex-start; gap: 1px; }
 .rd-column-heading b { max-width: 100%; overflow: hidden; text-overflow: ellipsis; line-height: 18px; font-weight: 600; }
 .rd-column-heading small { max-width: 100%; overflow: hidden; text-overflow: ellipsis; color: var(--rd-link); font-size: 10px; line-height: 12px; font-weight: 500; }

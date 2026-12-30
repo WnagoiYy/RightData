@@ -121,3 +121,38 @@ test('批量工作簿保留十万行、空表和重名工作表，拒绝超限�
   assert.equal(book.Sheets['汇总_a_2']['!ref'],'A1:B1')
   await assert.rejects(batchWorkbook([{name:'明细',bytes:await fixture()}],1),/超过所选行数上限/)
 })
+test('security cover preserves split sheets and number formats, background and print identity', async () => {
+  const stamp = { name: '张&三', actor: 'user', company: '某公司', position: '运营', source: '测试<表>', time: '2026-12-30 11:22:33', id: 'RD-9977c8a8-19c2-4ef4-8cde-c14d99336f93', png: new Uint8Array([137,80,78,71,13,10,26,10]) }
+  const bytes = await fixture(false, '数据'.repeat(500))
+  const output = await exportNdjsonToXlsx(bytes, "订单'A", { stamp, maxRowsPerSheet: 1 })
+  const book = XLSX.read(output.bytes, {type:'array'})
+  assert.deepEqual(book.SheetNames,['数据安全',"订单'A","订单'A_2"])
+  const cover = book.Sheets['数据安全']
+  assert.equal(cover.B3.v,stamp.name)
+  assert.equal(cover.B7.v,stamp.source)
+  assert.equal(cover.B8.v,'2 条')
+  assert.equal(cover.B10.v,stamp.id)
+  assert.equal(cover.A17.l.Target,"#'订单''A'!A1")
+  assert.equal(book.Sheets["订单'A"].A2.v,'9007199254740993')
+  assert.equal(book.Sheets["订单'A"].E2.v,'数据'.repeat(500))
+  const zip = XLSX.CFB.read(output.bytes,{type:'buffer'})
+  const get = (p:string) => new TextDecoder().decode(XLSX.CFB.find(zip,'/'+p).content)
+  assert.doesNotMatch(get("xl/workbook.xml"), /<workbookProtection/ )
+  for (let i=1;i<=3;i++){
+    const xml = get('xl/worksheets/sheet'+i+'.xml')
+    if (i === 1) {
+      assert.match(xml, /<sheetProtection[^>]*sheet="1"/)
+      assert.match(xml, /<sheetProtection[^>]*password="[0-9A-F]+"/i)
+      assert.ok(xml.indexOf('<sheetProtection') < xml.indexOf('<mergeCells'))
+    } else assert.doesNotMatch(xml, /<sheetProtection/)
+    assert.ok(xml.includes(stamp.id))
+    assert.ok(xml.includes('张&amp;&amp;三'))
+    assert.ok(xml.includes('picture r:id="rIdBackground"'))
+    assert.ok(get('xl/worksheets/_rels/sheet'+i+'.xml.rels').includes('../media/export.png'))
+  }
+  assert.equal(XLSX.CFB.find(zip,'/xl/media/export.png').content.length,stamp.png.length)
+  const batch = XLSX.read(await batchWorkbook([{name:'数据安全',cells:[['标头'],[0],[false]]},{name:'明细',bytes}], 10, stamp),{type:'array'})
+  assert.deepEqual(batch.SheetNames,['数据安全_2','数据安全','明细'])
+  assert.equal(batch.Sheets['数据安全_2'].B8.v,'4 条')
+  assert.equal(batch.Sheets['数据安全'].A3.v,false)
+})

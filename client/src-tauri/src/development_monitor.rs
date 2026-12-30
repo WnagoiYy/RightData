@@ -146,7 +146,7 @@ pub(super) fn snapshot(root: &Path, tab: &str) -> Result<Value> {
         for row in rows {
             let (body, last) = row.map_err(io_error)?;
             let job: Value = serde_json::from_str(&body).map_err(io_error)?;
-            if job["id"] == running["id"] {
+            if job["id"] == running["id"] || super::done_today(&db, super::string(&job, "id"), now)? {
                 continue;
             }
             if let Some(at) = next(&job["schedule"], last, now) {
